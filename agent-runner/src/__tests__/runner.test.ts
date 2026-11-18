@@ -86,6 +86,90 @@ describe('假 agent（fake 模式）', () => {
     expect(events.findIndex((e) => e.type === 'waiting.user')).toBe(events.length - 2)
   })
 
+  it('流程引擎派的工作：照部門的交付格式送出 deliverable（退件、問題、規劃書方案）', async () => {
+    const base = {
+      departmentName: '規劃',
+      formatId: 'plan',
+      formatName: '規劃書',
+      sections: [
+        '方案（2～3 個，標出建議哪一個）',
+        '工作項目清單與先後順序',
+        '做了什麼',
+        '還缺什麼',
+        '要注意什麼',
+      ],
+    }
+    // 過：3 個方案、一個建議、帶工作項目
+    let c = collector()
+    await runFake(
+      job,
+      fakeScriptSchema.parse({
+        steps: 1,
+        stepMs: 0,
+        result: {
+          ...base,
+          decision: 'pass',
+          options: 3,
+          workItems: [{ id: 'wi-1', title: '主要功能', doneWhen: '測試通過' }],
+        },
+      }),
+      c.out,
+      new AbortController().signal,
+      { sleep: instantSleep },
+    )
+    let events = c.events()
+    const d = events.find((e) => e.type === 'deliverable')
+    expect(d?.type).toBe('deliverable')
+    if (d?.type !== 'deliverable') throw new Error('沒有交付')
+    expect(d.deliverable.decision).toBe('pass')
+    expect(d.deliverable.options).toHaveLength(3)
+    expect(d.deliverable.options.filter((o) => o.recommended)).toHaveLength(1)
+    expect(d.deliverable.workItems).toEqual([
+      { id: 'wi-1', title: '主要功能', doneWhen: '測試通過' },
+    ])
+    // 必要三段放在 done／missing／notes，其餘段落照格式
+    expect(d.deliverable.sections.map((s) => s.title)).toEqual([
+      '方案（2～3 個，標出建議哪一個）',
+      '工作項目清單與先後順序',
+    ])
+    expect(d.deliverable.done).toContain('規劃')
+    expect(events.at(-1)).toMatchObject({ type: 'session.finished', outcome: 'ok' })
+
+    // 問題：交付之後送 waiting.user（不管 outcome 設什麼）
+    c = collector()
+    await runFake(
+      job,
+      fakeScriptSchema.parse({
+        steps: 1,
+        stepMs: 0,
+        result: { ...base, decision: 'question', question: '要給誰用？' },
+      }),
+      c.out,
+      new AbortController().signal,
+      { sleep: instantSleep },
+    )
+    events = c.events()
+    const types = events.map((e) => e.type)
+    expect(types.slice(-3)).toEqual(['deliverable', 'waiting.user', 'session.finished'])
+    expect(events.find((e) => e.type === 'waiting.user')).toMatchObject({ question: '要給誰用？' })
+
+    // 退件：帶退件原因
+    c = collector()
+    await runFake(
+      job,
+      fakeScriptSchema.parse({
+        steps: 1,
+        stepMs: 0,
+        result: { ...base, decision: 'reject', rejectReason: '少了費用估計' },
+      }),
+      c.out,
+      new AbortController().signal,
+      { sleep: instantSleep },
+    )
+    const r = c.events().find((e) => e.type === 'deliverable')
+    expect(r).toMatchObject({ deliverable: { decision: 'reject', rejectReason: '少了費用估計' } })
+  })
+
   it('失敗：最後一個工具失敗、error、session.finished failed', async () => {
     const c = collector()
     await runFake(

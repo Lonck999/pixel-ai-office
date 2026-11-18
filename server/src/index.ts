@@ -14,6 +14,9 @@ import { REPO_ROOT, loadServerConfig } from './config.ts'
 import { loadCompanyConfigDir } from './configLoader.ts'
 import { execFileRunner } from './docker/commandRunner.ts'
 import { DockerManager } from './docker/dockerManager.ts'
+import { CaseStore } from './flow/caseStore.ts'
+import { StoreFlowDirectory } from './flow/flowDirectory.ts'
+import { FlowEngine } from './flow/flowEngine.ts'
 
 async function main(): Promise<void> {
   const config = loadServerConfig()
@@ -75,15 +78,27 @@ async function main(): Promise<void> {
       beforeArchive: (id) => manager.archiveCompany(id),
     },
   })
+  // 流程引擎（#64）
+  const engine = new FlowEngine({
+    manager,
+    bus,
+    directory: new StoreFlowDirectory(store),
+    store: new CaseStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`)),
+    settings: { ...config.flow, mode: agentCfg.defaultMode },
+    log: (level, message, data) => logAgent(level, message, data),
+  })
   const app = buildApp({
     service,
     version: pkg.version,
     dockerEnabled: docker.enabled,
     logger: { level: config.logLevel },
     agents: { manager, bus, devRoutes: agentCfg.devRoutes },
+    flow: { engine, devRoutes: agentCfg.devRoutes },
   })
   logAgent = (level, message, data) => app.log[level](data ?? {}, message)
   await manager.init()
+  // 流程引擎要在 agent 執行層之後啟動：重新啟動時接續上次的案件
+  await engine.init()
 
   app.log.info(
     {
@@ -97,6 +112,7 @@ async function main(): Promise<void> {
       claudeAuth: agentCfg.auth,
       maxConcurrentAgents: agentCfg.maxConcurrent,
       quotaPausePercent: agentCfg.quotaPausePercent,
+      flow: config.flow,
     },
     '設定載入完成',
   )
@@ -108,6 +124,7 @@ async function main(): Promise<void> {
 
   const shutdown = async (signal: string) => {
     app.log.info(`收到 ${signal}，關閉伺服器`)
+    await engine.close()
     await manager.close()
     await app.close()
     process.exit(0)

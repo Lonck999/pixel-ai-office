@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { CONFIG_FILES, formatConfigErrors, formatPath, validateCompanyConfig } from '../index.ts'
+import {
+  CONFIG_FILES,
+  checkPlanForGate,
+  formatConfigErrors,
+  formatPath,
+  validateCompanyConfig,
+} from '../index.ts'
 import type { ConfigFileKey } from '../index.ts'
 
 const defaultsDir = new URL('../../../config/defaults/', import.meta.url)
@@ -227,6 +233,47 @@ describe('錯誤的設定', () => {
     ;(raw.company as Loose).setings = {}
     const result = validateCompanyConfig(raw)
     expect(result.ok).toBe(false)
+  })
+})
+
+describe('工作項目拆分與匯合（#64）', () => {
+  it('預設流程：專案經理分派是拆分節點、回報是匯合節點', () => {
+    const result = validateCompanyConfig(loadDefaults())
+    if (!result.ok) throw new Error(formatConfigErrors(result.errors))
+    const f = result.config.flows.flows[1]!
+    const byId = new Map(f.nodes.map((n) => [n.id, n]))
+    expect(byId.get('pm-dispatch')).toMatchObject({ workItems: 'split' })
+    expect(byId.get('pm-report')).toMatchObject({ workItems: 'join' })
+  })
+
+  it('拆分節點沒有交給部門的邊、兩個拆分節點都會被擋下', () => {
+    const raw = loadDefaults()
+    const f = (raw.flows as Loose).flows[1]
+    f.nodes.find((n: Loose) => n.id === 'dev').workItems = 'split'
+    f.edges = f.edges.filter((e: Loose) => e.id !== 'e-dev-verify')
+    f.edges.push({ id: 'e-dev-end', from: 'dev', to: 'done', kind: 'handoff' })
+    // verify 還要從起點走得到
+    f.edges.push({ id: 'e-dev-verify2', from: 'dev', to: 'verify', kind: 'notify' })
+    const msgs = messages(raw)
+    expect(msgs.some((m) => m.includes('最多只能有一個 workItems=split'))).toBe(true)
+    expect(msgs.some((m) => m.includes('拆分節點「dev」要有一條交下一關'))).toBe(true)
+  })
+})
+
+describe('規劃書檢查（#64）', () => {
+  const opt = (id: string, recommended: boolean) => ({ id, title: id, summary: '', recommended })
+  const wi = [{ id: 'wi-1', title: 'a', doneWhen: '' }]
+  it('2～3 個方案、剛好一個建議、有工作項目才過', () => {
+    expect(
+      checkPlanForGate({ options: [opt('a', true), opt('b', false)], workItems: wi }),
+    ).toBeNull()
+    expect(checkPlanForGate({ options: [opt('a', true)], workItems: wi })).toContain('2～3 個方案')
+    expect(
+      checkPlanForGate({ options: [opt('a', true), opt('b', true)], workItems: wi }),
+    ).toContain('剛好標出一個建議')
+    expect(
+      checkPlanForGate({ options: [opt('a', true), opt('b', false)], workItems: [] }),
+    ).toContain('工作項目')
   })
 })
 

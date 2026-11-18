@@ -25,6 +25,7 @@ describe('agent 事件格式', () => {
       'usage',
       'rate_limit',
       'error',
+      'deliverable',
       'session.finished',
     ])
   })

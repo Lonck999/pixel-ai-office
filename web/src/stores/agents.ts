@@ -42,6 +42,8 @@ export function describeEvent(e: AgentEvent): string {
       return `額度狀況：${e.status}`
     case 'error':
       return `錯誤：${e.message}`
+    case 'deliverable':
+      return `交付（${e.deliverable.decision}）：${e.deliverable.done}`
     case 'session.finished':
       return `結束（${e.outcome}）：${e.summary}`
   }

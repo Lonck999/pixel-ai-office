@@ -31,6 +31,11 @@ export const flowNodeSchema = z.discriminatedUnion(
         department: idSchema,
         /** 部門裡指定的 agent；不填表示整個部門 */
         agent: idSchema.optional(),
+        /**
+         * 工作項目（#64）：split = 這個節點把確認過的規劃書工作項目拆成一張張工作單，
+         * 之後每個工作項目各自往下走；join = 等所有工作項目都走到這裡才做一次（例如完成報告）
+         */
+        workItems: z.enum(['split', 'join']).optional(),
       })
       .strict(),
     z.object({ type: z.literal('user'), id: idSchema, label: labelSchema }).strict(),

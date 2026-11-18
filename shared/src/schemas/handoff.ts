@@ -1,0 +1,201 @@
+import { z } from 'zod'
+import { idSchema } from './common.ts'
+
+/**
+ * 交付與交接格式（#64 流程引擎）。
+ *
+ * agent 記憶不互通，部門之間只能靠交付內容接手；所以每份交付固定有
+ * 「做了什麼／還缺什麼／要注意什麼」三段，加上該部門交付格式（departments.json 的
+ * deliverableFormats）規定的段落。
+ *
+ * - Deliverable：agent 做完一件工作交出的結構化結果（runner 用 `deliverable` 事件回報）
+ * - Handoff（見 flowCase.ts）：平台把交付變成一份交接單，寫明從誰到誰、哪個案件、哪個工作項目
+ */
+
+/** 交付的結論：pass = 過／做完交下一關；reject = 退件；question = 有問題要問使用者 */
+export const HANDOFF_DECISIONS = ['pass', 'reject', 'question'] as const
+export type HandoffDecision = (typeof HANDOFF_DECISIONS)[number]
+
+/**
+ * 交付裡可以順便提出的請求（不經過專案經理，部門之間直接找）：
+ * - query：查詢單（例如需求 → 需求資料蒐集、規劃 → 技術資料蒐集），對方做完交回
+ * - discuss：來回討論（例如規劃 ⇄ 設計），對方做完交回
+ * - notify：通知（例如需求要有畫面 → 通知設計），不等回覆
+ * - skill：技能需求單，任何部門都能找有 reachableFromAnyDepartment 的部門（技能部門）
+ * query／discuss／notify 必須是流程圖上這個節點有的邊；skill 不畫在圖上。
+ */
+export const REQUEST_KINDS = ['query', 'discuss', 'notify', 'skill'] as const
+export type RequestKind = (typeof REQUEST_KINDS)[number]
+
+const shortText = z.string().max(4000)
+const longText = z.string().max(20_000)
+
+export const deliverableSectionSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200),
+    body: longText,
+  })
+  .strict()
+export type DeliverableSection = z.infer<typeof deliverableSectionSchema>
+
+export const handoffRequestSchema = z
+  .object({
+    kind: z.enum(REQUEST_KINDS),
+    /** 找哪個部門 */
+    to: idSchema,
+    /** 部門裡指定哪個 agent（不填就照流程圖節點，或部門第一個有空的） */
+    agent: idSchema.optional(),
+    /** 要問什麼、為什麼問 */
+    ask: shortText.min(1),
+  })
+  .strict()
+export type HandoffRequest = z.infer<typeof handoffRequestSchema>
+
+/** 規劃書的方案（每份規劃書 2～3 個，剛好一個標「建議」） */
+export const planOptionSchema = z
+  .object({
+    id: idSchema,
+    title: z.string().trim().min(1).max(200),
+    summary: shortText,
+    recommended: z.boolean(),
+  })
+  .strict()
+export type PlanOption = z.infer<typeof planOptionSchema>
+
+/** 規劃書的工作項目（之後由專案經理變成給開發的工作單） */
+export const workItemSpecSchema = z
+  .object({
+    id: idSchema,
+    title: z.string().trim().min(1).max(200),
+    /** 怎樣算做完 */
+    doneWhen: shortText,
+  })
+  .strict()
+export type WorkItemSpec = z.infer<typeof workItemSpecSchema>
+
+/** agent 交出的結構化交付 */
+export const deliverableSchema = z
+  .object({
+    decision: z.enum(HANDOFF_DECISIONS),
+    /** 用哪種交付格式（departments.json 的 deliverableFormats id） */
+    formatId: idSchema,
+    /** 做了什麼 */
+    done: longText,
+    /** 還缺什麼 */
+    missing: longText,
+    /** 要注意什麼 */
+    notes: longText,
+    /** 交付格式規定的其他段落 */
+    sections: z.array(deliverableSectionSchema).max(50).default([]),
+    /** decision=reject 時：退件原因（缺了什麼、哪裡不對） */
+    rejectReason: shortText.nullable().default(null),
+    /** decision=question 時：要問使用者的問題（一次只問一題） */
+    question: shortText.nullable().default(null),
+    requests: z.array(handoffRequestSchema).max(10).default([]),
+    /** 需求部門判斷這個案件要不要畫面（要的話設計部門參與） */
+    needsUi: z.boolean().nullable().default(null),
+    /** 規劃書的方案（交給使用者確認關卡時必填 2～3 個） */
+    options: z.array(planOptionSchema).max(5).default([]),
+    /** 規劃書的工作項目清單 */
+    workItems: z.array(workItemSpecSchema).max(50).default([]),
+  })
+  .strict()
+export type Deliverable = z.infer<typeof deliverableSchema>
+
+/** 規劃書要給使用者確認時的檢查：2～3 個方案、剛好一個建議、至少一個工作項目；回傳錯誤說明或 null */
+export function checkPlanForGate(d: Pick<Deliverable, 'options' | 'workItems'>): string | null {
+  if (d.options.length < 2 || d.options.length > 3) {
+    return `規劃書要給 2～3 個方案（現在 ${d.options.length} 個）`
+  }
+  const rec = d.options.filter((o) => o.recommended).length
+  if (rec !== 1) return `規劃書要剛好標出一個建議方案（現在 ${rec} 個）`
+  if (new Set(d.options.map((o) => o.id)).size !== d.options.length) return '方案 id 重複'
+  if (d.workItems.length === 0) return '規劃書要有工作項目清單'
+  return null
+}
+
+/* ───────── 假 agent 的交付劇本（fake 模式） ───────── */
+
+/**
+ * 平台送給假 agent 的「這次要交出什麼」：流程引擎依案件的假劇本決定 decision 等，
+ * 假 agent 照部門的交付格式產生一份像樣的交付（composeFakeDeliverable）。
+ */
+export const fakeResultSpecSchema = z
+  .object({
+    decision: z.enum(HANDOFF_DECISIONS),
+    departmentName: z.string().min(1).max(100),
+    formatId: idSchema,
+    formatName: z.string().min(1).max(100),
+    /** 交付格式的段落標題（從 departments.json 帶過來） */
+    sections: z.array(z.string().min(1).max(200)).max(50),
+    rejectReason: shortText.optional(),
+    question: shortText.optional(),
+    requests: z.array(handoffRequestSchema).max(10).optional(),
+    needsUi: z.boolean().optional(),
+    /** 規劃書要給幾個方案（0 = 不給） */
+    options: z.number().int().min(0).max(5).optional(),
+    /** 交付裡要列的工作項目 */
+    workItems: z.array(workItemSpecSchema).max(50).optional(),
+    /** 這次處理的工作項目名稱（給內容用） */
+    workItemTitle: z.string().max(200).optional(),
+  })
+  .strict()
+export type FakeResultSpec = z.infer<typeof fakeResultSpecSchema>
+
+const REQUIRED = new Set(['做了什麼', '還缺什麼', '要注意什麼'])
+
+/** 假 agent 照劇本產生一份交付（內容是示範文字，但格式與真的一樣） */
+export function composeFakeDeliverable(spec: FakeResultSpec): Deliverable {
+  const who = spec.departmentName
+  const item = spec.workItemTitle ? `（工作項目：${spec.workItemTitle}）` : ''
+  const options: PlanOption[] = Array.from({ length: spec.options ?? 0 }, (_, i) => ({
+    id: `option-${i + 1}`,
+    title: ['方案 A：最簡單先做', '方案 B：平衡', '方案 C：完整但較貴'][i] ?? `方案 ${i + 1}`,
+    summary:
+      [
+        '用現成套件、單機存檔，最快完成，之後要擴充需要改架構。',
+        '前後端分開、資料存資料庫，時間與費用中等，之後好擴充。',
+        '完整架構加上監控與自動部署，最穩但時間與費用最高。',
+      ][i] ?? '（假 agent 產生的方案說明）',
+    // 第二個方案是建議（只有一個方案時就是它）
+    recommended: (spec.options ?? 0) === 1 ? true : i === 1,
+  }))
+  const decisionText =
+    spec.decision === 'reject'
+      ? `退件：${spec.rejectReason ?? '有缺'}`
+      : spec.decision === 'question'
+        ? `需要使用者回答：${spec.question ?? ''}`
+        : '完成，交下一關'
+  const sections: DeliverableSection[] = spec.sections
+    .filter((s) => !REQUIRED.has(s))
+    .map((title) => ({
+      title,
+      body:
+        title.includes('方案') && options.length > 0
+          ? options
+              .map((o) => `- ${o.title}${o.recommended ? '（建議）' : ''}：${o.summary}`)
+              .join('\n')
+          : title.includes('工作項目') && spec.workItems && spec.workItems.length > 0
+            ? spec.workItems.map((w, i) => `${i + 1}. ${w.title}`).join('\n')
+            : `${who}的「${title}」（假 agent 範例內容）${item}`,
+    }))
+  return {
+    decision: spec.decision,
+    formatId: spec.formatId,
+    done: `${who}依「${spec.formatName}」完成這一關${item}：${decisionText}`,
+    missing:
+      spec.decision === 'reject'
+        ? (spec.rejectReason ?? '有缺，請補上')
+        : spec.decision === 'question'
+          ? '等使用者回答後再補完'
+          : '沒有',
+    notes: '這是假 agent（fake 模式）產生的示範內容，沒有呼叫 AI',
+    sections,
+    rejectReason: spec.decision === 'reject' ? (spec.rejectReason ?? '有缺，請補上') : null,
+    question: spec.decision === 'question' ? (spec.question ?? '請回答一題') : null,
+    requests: spec.requests ?? [],
+    needsUi: spec.needsUi ?? null,
+    options,
+    workItems: spec.workItems ?? [],
+  }
+}

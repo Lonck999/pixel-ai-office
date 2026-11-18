@@ -17,6 +17,12 @@ export const CONFIG_FILES = {
 } as const
 export type ConfigFileKey = keyof typeof CONFIG_FILES
 
+/** 選用的設定檔：有就一起複製（開新公司時），沒有也可以 */
+export const OPTIONAL_CONFIG_FILES = {
+  /** 假 agent 的預設案件劇本（fake 模式，#64） */
+  fakeScenario: 'fake-scenario.json',
+} as const
+
 export interface CompanyConfig {
   company: CompanyTemplate
   departments: DepartmentsFile
@@ -259,6 +265,33 @@ function checkFlow(
           })
         }
       }
+    }
+  })
+
+  // 工作項目拆分／匯合（#64）：每張流程圖最多各一個；拆分節點要有交下一關（handoff）到部門的邊
+  for (const mode of ['split', 'join'] as const) {
+    const list = flow.nodes
+      .map((n, ni) => ({ n, ni }))
+      .filter(({ n }) => n.type === 'department' && n.workItems === mode)
+    if (list.length > 1) {
+      errors.push({
+        file: f,
+        path: `${base}.nodes[${list[1]!.ni}].workItems`,
+        message: `${where}最多只能有一個 workItems=${mode} 的節點`,
+      })
+    }
+  }
+  flow.nodes.forEach((n, ni) => {
+    if (n.type !== 'department' || n.workItems !== 'split') return
+    const ok = flow.edges.some(
+      (e) => e.from === n.id && e.kind === 'handoff' && nodes.get(e.to)?.type === 'department',
+    )
+    if (!ok) {
+      errors.push({
+        file: f,
+        path: `${base}.nodes[${ni}].workItems`,
+        message: `${where}的拆分節點「${n.id}」要有一條交下一關（handoff）到部門的邊`,
+      })
     }
   })
 

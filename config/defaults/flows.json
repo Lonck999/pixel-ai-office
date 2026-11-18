@@ -143,7 +143,8 @@
           "type": "department",
           "id": "pm-dispatch",
           "label": "專案經理：拆工作、分派、追進度",
-          "department": "pm"
+          "department": "pm",
+          "workItems": "split"
         },
         {
           "type": "department",
@@ -167,7 +168,8 @@
           "type": "department",
           "id": "pm-report",
           "label": "專案經理：回報給你",
-          "department": "pm"
+          "department": "pm",
+          "workItems": "join"
         },
         { "type": "end", "id": "done", "label": "完成（你點頭結案）" }
       ],

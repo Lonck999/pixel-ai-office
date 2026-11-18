@@ -339,6 +339,59 @@ export class AgentRunManager {
     return this.setIdleOrHandoff(key, 'waiting_handoff', waitingFor)
   }
 
+  /** 流程引擎（#64）用：不丟錯地找一件工作 */
+  peekRun(runId: string): AgentRun | undefined {
+    return this.findRun(runId)
+  }
+
+  /** 這個 agent 有沒有進行中的工作（排隊／執行／暫停）；同一個 agent 一次只能一件 */
+  hasActiveRun(key: AgentKey): boolean {
+    const k = agentKeyOf(key)
+    return this.state.runs.some(
+      (r) =>
+        agentKeyOf(r) === k &&
+        (r.status === 'queued' || r.status === 'running' || r.status === 'paused'),
+    )
+  }
+
+  /** 流程引擎用：平台記錄的等待狀態（沒有紀錄就是 null） */
+  agentWaitState(
+    key: AgentKey,
+  ): { state: AgentMeta['state']; question: string | null; waitingFor: string | null } | null {
+    const m = this.state.agents[agentKeyOf(key)]
+    return m ? { state: m.state, question: m.question, waitingFor: m.waitingFor } : null
+  }
+
+  /**
+   * 流程引擎用：設定等使用者／等交付／閒置（不佔名額）。
+   * agent 有進行中的工作時不動（回 false），工作結束後流程引擎會再設一次。
+   */
+  applyWaitState(
+    key: AgentKey,
+    desired: { state: AgentMeta['state']; question: string | null; waitingFor: string | null },
+  ): boolean {
+    if (this.hasActiveRun(key)) return false
+    const k = agentKeyOf(key)
+    const cur = this.state.agents[k]
+    if (
+      cur &&
+      cur.state === desired.state &&
+      cur.question === desired.question &&
+      cur.waitingFor === desired.waitingFor
+    ) {
+      return true
+    }
+    // 只取這三個欄位（呼叫端可能傳更多東西進來）
+    this.setMeta(k, {
+      state: desired.state,
+      question: desired.question,
+      waitingFor: desired.waitingFor,
+    })
+    this.persist()
+    this.emitStatuses()
+    return true
+  }
+
   async setIdle(key: AgentKey): Promise<AgentStatus> {
     return this.setIdleOrHandoff(key, 'idle', null)
   }

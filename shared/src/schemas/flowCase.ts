@@ -1,0 +1,481 @@
+import { z } from 'zod'
+import { idSchema } from './common.ts'
+import {
+  HANDOFF_DECISIONS,
+  REQUEST_KINDS,
+  deliverableSectionSchema,
+  handoffRequestSchema,
+  planOptionSchema,
+  workItemSpecSchema,
+} from './handoff.ts'
+
+/**
+ * 流程引擎（#64）的資料格式：案件、交接單、工作項目、步驟、問題、確認關卡、時間軸。
+ * 存在 <資料目錄>/companies/<公司 id>/cases/<案件 id>.json，完整歷史都留著。
+ */
+
+const iso = z.iso.datetime()
+const text = (max: number) => z.string().max(max)
+
+/* ───────── 交接單 ───────── */
+
+/** 交接單的一端：部門（可含 agent、流程節點）、使用者、或平台自己 */
+export const handoffPartySchema = z
+  .object({
+    kind: z.enum(['department', 'user', 'platform']),
+    departmentId: idSchema.nullable(),
+    agentId: idSchema.nullable(),
+    /** 流程圖上的節點 id（不在圖上的，例如技能部門、文件副本，是 null） */
+    nodeId: idSchema.nullable(),
+  })
+  .strict()
+export type HandoffParty = z.infer<typeof handoffPartySchema>
+
+/**
+ * 交接單種類：
+ * handoff = 交下一關；reject = 退件；request = 查詢單／討論／技能需求單；reply = 查詢的回覆；
+ * notify = 通知；copy = 給文件部門的副本；question = 問使用者；answer = 使用者的回答；
+ * relay = 專案經理轉達；gate = 使用者在確認關卡的決定；work-order = 專案經理給開發的工作單；
+ * docs = 文件部門更新文件
+ */
+export const HANDOFF_KINDS = [
+  'handoff',
+  'reject',
+  'request',
+  'reply',
+  'notify',
+  'copy',
+  'question',
+  'answer',
+  'relay',
+  'gate',
+  'work-order',
+  'docs',
+] as const
+export type HandoffKind = (typeof HANDOFF_KINDS)[number]
+
+export const attachmentRefSchema = z
+  .object({
+    /** run = 某次工作的完整事件紀錄；handoff = 另一份交接單；file = 公司工作區裡的檔案 */
+    kind: z.enum(['run', 'handoff', 'file']),
+    ref: z.string().min(1).max(500),
+    label: z.string().max(200),
+  })
+  .strict()
+export type AttachmentRef = z.infer<typeof attachmentRefSchema>
+
+export const handoffSchema = z
+  .object({
+    id: z.string().min(1).max(100),
+    caseId: z.string().min(1).max(100),
+    companyId: idSchema,
+    kind: z.enum(HANDOFF_KINDS),
+    from: handoffPartySchema,
+    to: handoffPartySchema,
+    /** 工作項目（圖 2 才有） */
+    workItemId: idSchema.nullable(),
+    decision: z.enum(HANDOFF_DECISIONS),
+    /** 交付格式 id（departments.json）；使用者與平台產生的是 null */
+    formatId: idSchema.nullable(),
+    /** 做了什麼 */
+    done: text(20_000),
+    /** 還缺什麼 */
+    missing: text(20_000),
+    /** 要注意什麼 */
+    notes: text(20_000),
+    sections: z.array(deliverableSectionSchema),
+    rejectReason: text(4000).nullable(),
+    question: text(4000).nullable(),
+    answer: text(20_000).nullable(),
+    requests: z.array(handoffRequestSchema),
+    options: z.array(planOptionSchema),
+    workItems: z.array(workItemSpecSchema),
+    attachments: z.array(attachmentRefSchema),
+    /** 產生這份交接單的工作（run id） */
+    runId: z.string().nullable(),
+    createdAt: iso,
+  })
+  .strict()
+export type Handoff = z.infer<typeof handoffSchema>
+
+/* ───────── 工作項目、步驟 ───────── */
+
+/** 工作項目：open = 進行中；done = 走完圖 2 各關（審查合併）；cancelled = 取消 */
+export const WORK_ITEM_STATUSES = ['open', 'done', 'cancelled'] as const
+export const workItemSchema = z
+  .object({
+    id: idSchema,
+    title: z.string().min(1).max(200),
+    doneWhen: text(4000),
+    status: z.enum(WORK_ITEM_STATUSES),
+    /** 被退件總次數 */
+    rejects: z.number().int().min(0),
+    /** 結案前使用者試用發現問題而加的 */
+    fromUserReturn: z.boolean(),
+    createdAt: iso,
+    updatedAt: iso,
+  })
+  .strict()
+export type WorkItem = z.infer<typeof workItemSchema>
+
+/**
+ * 步驟 = 派給某部門的一件事（可能跑好幾次 run：查詢回來、使用者回答後都會用新對話重派）
+ * - main：流程圖上的主線節點
+ * - request：別的部門發的查詢單／討論／技能需求單（做完交回發出的部門）
+ * - copy：給文件部門的副本
+ */
+export const STEP_KINDS = ['main', 'request', 'copy'] as const
+export type StepKind = (typeof STEP_KINDS)[number]
+
+/**
+ * 步驟狀態：
+ * pending = 等派出（該 agent 還有別的工作時先等）；dispatched = 已派出（排隊或執行中）；
+ * waiting_user = 等使用者回答；waiting_handoff = 等別的部門交回；
+ * held = 退件太多次／卡住／失敗，等使用者決定；done／cancelled
+ */
+export const STEP_STATUSES = [
+  'pending',
+  'dispatched',
+  'waiting_user',
+  'waiting_handoff',
+  'held',
+  'done',
+  'cancelled',
+] as const
+export type StepStatus = (typeof STEP_STATUSES)[number]
+
+export const flowStepSchema = z
+  .object({
+    id: z.string().min(1).max(100),
+    kind: z.enum(STEP_KINDS),
+    flowId: idSchema.nullable(),
+    nodeId: idSchema.nullable(),
+    departmentId: idSchema,
+    agentId: idSchema.nullable(),
+    workItemId: idSchema.nullable(),
+    /** request 步驟：是誰發的（等它交回的步驟） */
+    parentStepId: z.string().nullable(),
+    requestKind: z.enum(REQUEST_KINDS).nullable(),
+    /** 這一步要讀的交接單（依時間順序；每次重派都帶全部） */
+    inputHandoffIds: z.array(z.string()),
+    status: z.enum(STEP_STATUSES),
+    runIds: z.array(z.string()),
+    currentRunId: z.string().nullable(),
+    /** 等哪些 request 步驟交回 */
+    waitingForStepIds: z.array(z.string()),
+    /** 卡住已經找過使用者（同一次 run 只找一次） */
+    stuckEscalatedRunId: z.string().nullable(),
+    /** 使用者回答卡住的問題後：取消正在跑的 run，取消完重派 */
+    redispatchAfterCancel: z.boolean(),
+    createdAt: iso,
+    updatedAt: iso,
+  })
+  .strict()
+export type FlowStep = z.infer<typeof flowStepSchema>
+
+/* ───────── 問題、確認關卡 ───────── */
+
+/**
+ * 問題種類：
+ * agent = 部門的問題（需求部門直接問；其他部門由專案經理轉）；
+ * escalation-reject = 同一項退件太多次；escalation-stuck = 卡住太久；failure = 工作失敗或沒照格式交付
+ */
+export const QUESTION_KINDS = ['agent', 'escalation-reject', 'escalation-stuck', 'failure'] as const
+export type QuestionKind = (typeof QUESTION_KINDS)[number]
+export const QUESTION_STATUSES = ['open', 'answered', 'resolved', 'cancelled'] as const
+export type QuestionStatus = (typeof QUESTION_STATUSES)[number]
+
+export const caseQuestionSchema = z
+  .object({
+    id: z.string().min(1).max(100),
+    caseId: z.string().min(1).max(100),
+    companyId: idSchema,
+    kind: z.enum(QUESTION_KINDS),
+    /** 提出問題的部門與 agent */
+    askedBy: z.object({ departmentId: idSchema, agentId: idSchema.nullable() }).strict(),
+    /** 由哪個部門轉給使用者（null = 提問的部門自己可以直接找使用者） */
+    via: z.object({ departmentId: idSchema, agentId: idSchema.nullable() }).strict().nullable(),
+    text: text(4000).min(1),
+    status: z.enum(QUESTION_STATUSES),
+    answer: text(20_000).nullable(),
+    stepId: z.string().nullable(),
+    workItemId: idSchema.nullable(),
+    /** 回答後要接著做的事的補充（例如退件要送回哪個部門） */
+    note: text(2000).nullable(),
+    createdAt: iso,
+    answeredAt: iso.nullable(),
+    lastReminderAt: iso.nullable(),
+    reminderCount: z.number().int().min(0),
+  })
+  .strict()
+export type CaseQuestion = z.infer<typeof caseQuestionSchema>
+
+/** 確認關卡：plan = 規劃書確認（userGate）；close = 結案確認 */
+export const GATE_KINDS = ['plan', 'close'] as const
+export const GATE_STATUSES = ['open', 'approved', 'returned', 'cancelled'] as const
+export const caseGateSchema = z
+  .object({
+    id: z.string().min(1).max(100),
+    caseId: z.string().min(1).max(100),
+    companyId: idSchema,
+    kind: z.enum(GATE_KINDS),
+    flowId: idSchema.nullable(),
+    nodeId: idSchema.nullable(),
+    /** 要確認的那份交接單（規劃書／完成報告） */
+    handoffId: z.string().nullable(),
+    options: z.array(planOptionSchema),
+    status: z.enum(GATE_STATUSES),
+    chosenOptionId: idSchema.nullable(),
+    comment: text(20_000).nullable(),
+    /** 公司設定不用確認時自動通過 */
+    auto: z.boolean(),
+    createdAt: iso,
+    resolvedAt: iso.nullable(),
+    lastReminderAt: iso.nullable(),
+    reminderCount: z.number().int().min(0),
+  })
+  .strict()
+export type CaseGate = z.infer<typeof caseGateSchema>
+
+/* ───────── 案件 ───────── */
+
+/**
+ * 案件狀態：
+ * active = 進行中（可能有部門在等使用者回答，看 questions）；
+ * waiting_plan_approval = 規劃書等使用者確認；waiting_close_approval = 完成報告等使用者點頭結案；
+ * closed = 已結案；cancelled = 已取消
+ */
+export const CASE_STATUSES = [
+  'active',
+  'waiting_plan_approval',
+  'waiting_close_approval',
+  'closed',
+  'cancelled',
+] as const
+export type CaseStatus = (typeof CASE_STATUSES)[number]
+
+export const timelineEntrySchema = z
+  .object({
+    at: iso,
+    type: z.string().min(1).max(50),
+    message: text(4000),
+    handoffId: z.string().nullable(),
+    questionId: z.string().nullable(),
+    gateId: z.string().nullable(),
+    stepId: z.string().nullable(),
+    runId: z.string().nullable(),
+  })
+  .strict()
+export type TimelineEntry = z.infer<typeof timelineEntrySchema>
+
+/* ───────── 假 agent 的案件劇本 ───────── */
+
+/** 假劇本的一條規則：第幾次派給某部門（可限定工作項目）時交出什麼 */
+export const fakeRuleSchema = z
+  .object({
+    department: idSchema,
+    agent: idSchema.optional(),
+    /** 這個部門在這個案件（同一工作項目）第幾次被派到（1 起算）；不填 = 每次 */
+    nth: z.number().int().min(1).optional(),
+    /** 第幾個工作項目（1 起算）；不填 = 不限 */
+    workItem: z.number().int().min(1).optional(),
+    /** 只在案件需要畫面時才套用 */
+    when: z.enum(['needsUi']).optional(),
+    /** 限定步驟種類（main／request／copy） */
+    stepKind: z.enum(STEP_KINDS).optional(),
+    decision: z.enum(HANDOFF_DECISIONS).default('pass'),
+    rejectReason: text(4000).optional(),
+    question: text(4000).optional(),
+    requests: z.array(handoffRequestSchema).max(10).optional(),
+    needsUi: z.boolean().optional(),
+    /** 規劃書給幾個方案（測試不合格的規劃書用） */
+    options: z.number().int().min(0).max(5).optional(),
+    /** 這次 run 失敗（測試用） */
+    fail: z.boolean().optional(),
+  })
+  .strict()
+export type FakeRule = z.infer<typeof fakeRuleSchema>
+
+export const fakeCaseScriptSchema = z
+  .object({
+    /** 每個假 agent 用幾次工具 */
+    steps: z.number().int().min(1).max(20).default(2),
+    /** 每步幾毫秒 */
+    stepMs: z.number().int().min(0).max(600_000).default(300),
+    /** 規劃書的方案數（預設 3） */
+    options: z.number().int().min(0).max(5).default(3),
+    /** 規劃書的工作項目 */
+    workItems: z
+      .array(
+        z
+          .object({ title: z.string().trim().min(1).max(200), doneWhen: text(4000).default('') })
+          .strict(),
+      )
+      .min(1)
+      .max(20)
+      .default([
+        { title: '工作項目 1：主要功能', doneWhen: '功能可以操作、自動測試通過' },
+        { title: '工作項目 2：畫面與說明', doneWhen: '畫面與設計稿一致、說明寫好' },
+      ]),
+    rules: z.array(fakeRuleSchema).max(200).default([]),
+  })
+  .strict()
+export type FakeCaseScript = z.infer<typeof fakeCaseScriptSchema>
+/** 劇本檔（公司設定資料夾裡選用的 fake-scenario.json） */
+export const fakeScenarioFileSchema = fakeCaseScriptSchema.extend({
+  schemaVersion: z.literal(1),
+})
+export type FakeScenarioFile = z.infer<typeof fakeScenarioFileSchema>
+
+export const flowCaseSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    id: z.string().min(1).max(100),
+    companyId: idSchema,
+    title: z.string().min(1).max(200),
+    /** 使用者提出的想法或工作 */
+    idea: text(20_000).min(1),
+    status: z.enum(CASE_STATUSES),
+    /** 目前在哪張流程圖（flows.json 的 flow id） */
+    flowId: idSchema,
+    needsUi: z.boolean(),
+    /** 使用者在規劃確認選的方案 */
+    chosenOptionId: idSchema.nullable(),
+    /** 使用者確認過的規劃書 */
+    approvedPlanHandoffId: z.string().nullable(),
+    mode: z.enum(['fake', 'claude']),
+    fake: fakeCaseScriptSchema.nullable(),
+    steps: z.array(flowStepSchema),
+    workItems: z.array(workItemSchema),
+    handoffs: z.array(handoffSchema),
+    questions: z.array(caseQuestionSchema),
+    gates: z.array(caseGateSchema),
+    timeline: z.array(timelineEntrySchema),
+    /** 退件次數（key = 工作項目 id，或 `flow:<流程 id>`）；找過使用者後歸零 */
+    rejectCounts: z.record(z.string(), z.number().int().min(0)),
+    /** 每個部門（＋工作項目）被派到幾次（假劇本的 nth 用） */
+    dispatchCounts: z.record(z.string(), z.number().int().min(0)),
+    nextSeq: z.number().int().min(1),
+    createdAt: iso,
+    updatedAt: iso,
+    closedAt: iso.nullable(),
+  })
+  .strict()
+export type FlowCase = z.infer<typeof flowCaseSchema>
+
+export interface CaseSummary {
+  id: string
+  companyId: string
+  title: string
+  status: CaseStatus
+  flowId: string
+  openQuestions: number
+  openGates: number
+  workItems: { total: number; done: number }
+  createdAt: string
+  updatedAt: string
+}
+
+export const caseSummarySchema = z
+  .object({
+    id: z.string(),
+    companyId: idSchema,
+    title: z.string(),
+    status: z.enum(CASE_STATUSES),
+    flowId: idSchema,
+    openQuestions: z.number().int().min(0),
+    openGates: z.number().int().min(0),
+    workItems: z.object({ total: z.number().int(), done: z.number().int() }).strict(),
+    createdAt: iso,
+    updatedAt: iso,
+  })
+  .strict()
+
+export function summarizeCase(c: FlowCase): CaseSummary {
+  return {
+    id: c.id,
+    companyId: c.companyId,
+    title: c.title,
+    status: c.status,
+    flowId: c.flowId,
+    openQuestions: c.questions.filter((q) => q.status === 'open').length,
+    openGates: c.gates.filter((g) => g.status === 'open').length,
+    workItems: {
+      total: c.workItems.filter((w) => w.status !== 'cancelled').length,
+      done: c.workItems.filter((w) => w.status === 'done').length,
+    },
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+  }
+}
+
+/* ───────── 平台事件（SSE） ───────── */
+
+export const flowPlatformEventSchemas = [
+  z.object({ type: z.literal('case.updated'), case: caseSummarySchema }).strict(),
+  z
+    .object({
+      type: z.literal('case.timeline'),
+      caseId: z.string(),
+      companyId: idSchema,
+      entry: timelineEntrySchema,
+    })
+    .strict(),
+  z.object({ type: z.literal('handoff.created'), handoff: handoffSchema }).strict(),
+  z.object({ type: z.literal('question.opened'), question: caseQuestionSchema }).strict(),
+  /** 問題被回答、自動解除或取消 */
+  z.object({ type: z.literal('question.updated'), question: caseQuestionSchema }).strict(),
+  z.object({ type: z.literal('gate.opened'), gate: caseGateSchema }).strict(),
+  z.object({ type: z.literal('gate.resolved'), gate: caseGateSchema }).strict(),
+  /** 有東西在等使用者，每天提醒一次（Telegram 通知 #68 之後聽這個） */
+  z
+    .object({
+      type: z.literal('reminder.due'),
+      companyId: idSchema,
+      caseId: z.string(),
+      itemKind: z.enum(['question', 'gate']),
+      itemId: z.string(),
+      text: z.string(),
+      /** 第幾次提醒 */
+      count: z.number().int().min(1),
+      at: iso,
+    })
+    .strict(),
+] as const
+
+/* ───────── API ───────── */
+
+export const createCaseRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200).optional(),
+    idea: z.string().trim().min(1, { error: '想法或工作不能是空的' }).max(20_000),
+    /** 假 agent 劇本（fake 模式）；不填就用公司設定資料夾的 fake-scenario.json，沒有就全部「過」 */
+    fake: fakeCaseScriptSchema.optional(),
+  })
+  .strict()
+export type CreateCaseRequest = z.input<typeof createCaseRequestSchema>
+
+export const answerQuestionRequestSchema = z
+  .object({ answer: z.string().trim().min(1, { error: '回答不能是空的' }).max(20_000) })
+  .strict()
+export const approvePlanRequestSchema = z
+  .object({ optionId: idSchema.optional(), comment: z.string().max(20_000).optional() })
+  .strict()
+export const returnRequestSchema = z
+  .object({ comment: z.string().trim().min(1, { error: '要寫哪裡要改' }).max(20_000) })
+  .strict()
+
+export interface CaseResponse {
+  case: FlowCase
+}
+export interface CaseListResponse {
+  cases: CaseSummary[]
+}
+export interface QuestionListResponse {
+  questions: CaseQuestion[]
+}
+/** 待你處理清單：所有公司的問題與確認關卡 */
+export interface InboxResponse {
+  questions: Array<CaseQuestion & { companyName: string; caseTitle: string }>
+  gates: Array<CaseGate & { companyName: string; caseTitle: string }>
+}

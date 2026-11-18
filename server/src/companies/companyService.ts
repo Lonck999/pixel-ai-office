@@ -3,6 +3,7 @@ import { copyFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   CONFIG_FILES,
+  OPTIONAL_CONFIG_FILES,
   companySettingsSchema,
   createCompanyRequestSchema,
   formatPath,
@@ -148,6 +149,13 @@ export class CompanyService {
       await mkdir(this.store.configDir(id), { recursive: true })
       for (const file of Object.values(CONFIG_FILES)) {
         await copyFile(join(this.templateDir, file), join(this.store.configDir(id), file))
+      }
+      for (const file of Object.values(OPTIONAL_CONFIG_FILES)) {
+        await copyFile(join(this.templateDir, file), join(this.store.configDir(id), file)).catch(
+          (err: unknown) => {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+          },
+        )
       }
       await mkdir(this.store.workspaceDir(id), { recursive: true })
       await this.store.save(record)
