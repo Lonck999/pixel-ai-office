@@ -8,6 +8,7 @@ import { RouterLink, RouterView } from 'vue-router'
     <nav>
       <RouterLink to="/">公司清單</RouterLink>
       <RouterLink to="/agents">agent 狀態（除錯）</RouterLink>
+      <RouterLink to="/cases">案件（除錯）</RouterLink>
     </nav>
   </header>
   <RouterView />
