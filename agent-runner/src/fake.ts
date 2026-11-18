@@ -1,0 +1,151 @@
+import { randomUUID } from 'node:crypto'
+import { toolKindOf } from '@pixel-ai-office/shared'
+import type { FakeScript, RunnerJob } from '@pixel-ai-office/shared'
+import type { EventWriter } from './events.ts'
+import { clip } from './events.ts'
+
+/**
+ * 假 agent：照劇本產生跟真的差不多的事件（讀檔、改檔、跑指令、說話、用量），
+ * 不連網、不呼叫任何 AI。用來在還沒登入 Claude 時驗證排隊、狀態、畫面。
+ */
+
+export type Sleep = (ms: number, signal: AbortSignal) => Promise<void>
+
+export class CancelledError extends Error {
+  override name = 'CancelledError'
+}
+
+export const realSleep: Sleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new CancelledError('已取消'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new CancelledError('已取消'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+
+/** 假 agent 會「用」的工具，依序輪流 */
+const FAKE_TOOLS: ReadonlyArray<{ tool: string; detail: string; say: string }> = [
+  { tool: 'Read', detail: 'docs/需求文件.md', say: '先讀一下需求文件。' },
+  { tool: 'Grep', detail: '搜尋「交付格式」', say: '找找看相關的程式在哪裡。' },
+  { tool: 'Edit', detail: 'src/app.ts', say: '開始修改程式。' },
+  { tool: 'Bash', detail: 'npm test', say: '跑一次測試確認沒壞。' },
+  {
+    tool: 'Write',
+    detail: 'docs/交付說明.md',
+    say: '寫交付說明：做了什麼、還缺什麼、要注意什麼。',
+  },
+  { tool: 'WebSearch', detail: '查官方文件', say: '查一下官方文件。' },
+]
+
+export interface FakeRunOptions {
+  sleep?: Sleep
+  /** 0～1 的亂數（測試可固定） */
+  random?: () => number
+  now?: () => number
+}
+
+export async function runFake(
+  job: RunnerJob,
+  script: FakeScript,
+  out: EventWriter,
+  signal: AbortSignal,
+  options: FakeRunOptions = {},
+): Promise<void> {
+  const sleep = options.sleep ?? realSleep
+  const random = options.random ?? Math.random
+  const now = options.now ?? Date.now
+  const started = now()
+  const wait = (factor = 1) => {
+    const jitter = script.jitter ? 0.7 + random() * 0.6 : 1
+    return sleep(Math.round(script.stepMs * factor * jitter), signal)
+  }
+
+  out.emit({
+    type: 'session.started',
+    mode: 'fake',
+    sessionId: `fake-${randomUUID()}`,
+    model: null,
+  })
+  let turn = 0
+  try {
+    await wait(0.3)
+    out.emit({ type: 'assistant.text', text: clip(`收到工作：${job.prompt}`, 2000) })
+    for (let i = 0; i < script.steps; i++) {
+      const step = FAKE_TOOLS[i % FAKE_TOOLS.length]!
+      const toolUseId = `fake-tool-${i + 1}`
+      out.emit({ type: 'assistant.text', text: step.say })
+      const t0 = now()
+      out.emit({
+        type: 'tool.started',
+        toolUseId,
+        tool: step.tool,
+        kind: toolKindOf(step.tool),
+        detail: step.detail,
+      })
+      await wait()
+      // 失敗劇本：最後一步的工具失敗
+      const ok = !(script.outcome === 'fail' && i === script.steps - 1)
+      out.emit({
+        type: 'tool.finished',
+        toolUseId,
+        tool: step.tool,
+        ok,
+        durationMs: Math.max(0, now() - t0),
+      })
+    }
+    turn += 1
+    out.emit({
+      type: 'usage',
+      inputTokens: 1200 * script.steps,
+      outputTokens: 300 * script.steps,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      // 假 agent 不花錢
+      costUsd: 0,
+    })
+    out.emit({ type: 'turn.finished', turn })
+
+    const durationMs = Math.max(0, now() - started)
+    if (script.outcome === 'needs-user-input') {
+      out.emit({ type: 'waiting.user', question: script.question })
+      out.emit({
+        type: 'session.finished',
+        outcome: 'ok',
+        summary: '需要使用者回答才能繼續，先結束這次工作。',
+        durationMs,
+      })
+    } else if (script.outcome === 'fail') {
+      out.emit({ type: 'error', message: '假 agent：測試沒過（劇本設定為失敗）', fatal: true })
+      out.emit({
+        type: 'session.finished',
+        outcome: 'failed',
+        summary: '做到一半失敗：測試沒過。',
+        durationMs,
+      })
+    } else {
+      out.emit({
+        type: 'session.finished',
+        outcome: 'ok',
+        summary: `完成（假 agent，用了 ${script.steps} 次工具）。`,
+        durationMs,
+      })
+    }
+  } catch (err) {
+    if (!(err instanceof CancelledError)) throw err
+    out.emit({
+      type: 'session.finished',
+      outcome: 'cancelled',
+      summary: '工作被取消。',
+      durationMs: Math.max(0, now() - started),
+    })
+  }
+}

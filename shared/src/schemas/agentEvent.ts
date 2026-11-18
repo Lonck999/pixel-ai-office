@@ -1,0 +1,313 @@
+import { z } from 'zod'
+
+/**
+ * agent 執行層的統一事件格式（#63）。
+ *
+ * agent-runner 在公司容器裡跑一件工作，每一行 stdout 是一個 JSON 事件（NDJSON）。
+ * 不論背後是假 agent（fake）還是 Claude Agent SDK（claude），都轉成同一套事件，
+ * 之後的像素畫面只看這套事件判斷「忙／等使用者／做完」，不用知道背後用什麼工具。
+ */
+
+/** 事件格式版本；不相容改版時加一 */
+export const AGENT_EVENT_VERSION = 1 as const
+
+/** agent 執行模式：fake = 假 agent（不連網、不呼叫 AI）；claude = Claude Agent SDK */
+export const AGENT_MODES = ['fake', 'claude'] as const
+export type AgentMode = (typeof AGENT_MODES)[number]
+
+/**
+ * 工具種類（畫面用來決定角色動作，參考 Pixel Agents）：
+ * reading = 讀檔、搜尋、上網查；typing = 寫檔、改檔；running = 跑指令與其他
+ */
+export const TOOL_KINDS = ['reading', 'typing', 'running'] as const
+export type ToolKind = (typeof TOOL_KINDS)[number]
+
+/** 一次工作（session）的結果 */
+export const SESSION_OUTCOMES = ['ok', 'failed', 'cancelled'] as const
+export type SessionOutcome = (typeof SESSION_OUTCOMES)[number]
+
+const base = {
+  v: z.literal(AGENT_EVENT_VERSION),
+  /** 這次工作的流水號，從 1 開始，每個事件加一 */
+  seq: z.number().int().min(1),
+  /** ISO 時間 */
+  ts: z.iso.datetime(),
+}
+
+const text = (max: number) => z.string().max(max)
+
+export const sessionStartedEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('session.started'),
+    mode: z.enum(AGENT_MODES),
+    /** SDK 的 session id；假 agent 自己產生 */
+    sessionId: z.string().min(1).max(200),
+    model: z.string().max(200).nullable(),
+  })
+  .strict()
+
+export const toolStartedEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('tool.started'),
+    toolUseId: z.string().min(1).max(200),
+    /** 工具名稱，例如 Read、Edit、Bash */
+    tool: z.string().min(1).max(200),
+    kind: z.enum(TOOL_KINDS),
+    /** 給人看的簡短說明（例如檔名、指令開頭），已截斷 */
+    detail: text(300).nullable(),
+  })
+  .strict()
+
+export const toolFinishedEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('tool.finished'),
+    toolUseId: z.string().min(1).max(200),
+    tool: z.string().min(1).max(200),
+    ok: z.boolean(),
+    durationMs: z.number().int().min(0).nullable(),
+  })
+  .strict()
+
+/** agent 說的話（截斷），工作紀錄與畫面對話泡泡用 */
+export const assistantTextEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('assistant.text'),
+    text: text(2000),
+  })
+  .strict()
+
+/** agent 需要使用者回答才能繼續；這次 session 會接著結束，回答後開新的工作 */
+export const waitingUserEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('waiting.user'),
+    question: text(4000).min(1),
+  })
+  .strict()
+
+/** 不改變狀態的通知（例如 SDK 的 Notification hook） */
+export const noticeEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('notice'),
+    message: text(2000),
+  })
+  .strict()
+
+export const turnFinishedEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('turn.finished'),
+    /** 第幾輪（SDK 的 num_turns；假 agent 自己數） */
+    turn: z.number().int().min(0),
+  })
+  .strict()
+
+export const usageEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('usage'),
+    inputTokens: z.number().int().min(0).nullable(),
+    outputTokens: z.number().int().min(0).nullable(),
+    cacheReadTokens: z.number().int().min(0).nullable(),
+    cacheCreationTokens: z.number().int().min(0).nullable(),
+    /** SDK 估算的費用（美元），不是帳單；沒有就是 null */
+    costUsd: z.number().min(0).nullable(),
+  })
+  .strict()
+
+/** SDK 回報的訂閱額度狀況（SDKRateLimitEvent）；平台目前只記錄，不拿來判斷暫停 */
+export const rateLimitEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('rate_limit'),
+    status: z.string().max(50),
+    window: z.string().max(50).nullable(),
+    /** 0～1 的使用比例（SDK 有給才有） */
+    utilization: z.number().min(0).nullable(),
+    /** 重置時間（Unix 秒） */
+    resetsAt: z.number().nullable(),
+  })
+  .strict()
+
+export const errorEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('error'),
+    message: text(4000),
+    /** true 表示這次工作因此失敗 */
+    fatal: z.boolean(),
+  })
+  .strict()
+
+export const sessionFinishedEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('session.finished'),
+    outcome: z.enum(SESSION_OUTCOMES),
+    /** 給人看的結果摘要（截斷） */
+    summary: text(4000),
+    durationMs: z.number().int().min(0),
+  })
+  .strict()
+
+export const agentEventSchema = z.discriminatedUnion('type', [
+  sessionStartedEventSchema,
+  toolStartedEventSchema,
+  toolFinishedEventSchema,
+  assistantTextEventSchema,
+  waitingUserEventSchema,
+  noticeEventSchema,
+  turnFinishedEventSchema,
+  usageEventSchema,
+  rateLimitEventSchema,
+  errorEventSchema,
+  sessionFinishedEventSchema,
+])
+export type AgentEvent = z.infer<typeof agentEventSchema>
+export type AgentEventType = AgentEvent['type']
+export const AGENT_EVENT_TYPES = agentEventSchema.options.map(
+  (o) => o.shape.type.value,
+) as AgentEventType[]
+
+/** 事件內容（不含 v、seq、ts，由 runner 補上） */
+export type AgentEventBody = AgentEvent extends infer E
+  ? E extends AgentEvent
+    ? Omit<E, 'v' | 'seq' | 'ts'>
+    : never
+  : never
+
+const READING_TOOLS = new Set([
+  'read',
+  'grep',
+  'glob',
+  'ls',
+  'webfetch',
+  'websearch',
+  'toolsearch',
+  'listmcpresourcestool',
+  'readmcpresourcetool',
+])
+const TYPING_TOOLS = new Set(['write', 'edit', 'multiedit', 'notebookedit', 'todowrite'])
+
+/** 工具名稱 → 工具種類（Pixel Agents 的分法：讀／寫／跑）；不認得的算 running */
+export function toolKindOf(tool: string): ToolKind {
+  const t = tool.toLowerCase()
+  if (READING_TOOLS.has(t)) return 'reading'
+  if (TYPING_TOOLS.has(t)) return 'typing'
+  return 'running'
+}
+
+/* ───────── NDJSON 解析（server 讀 runner 的 stdout 用） ───────── */
+
+export type ParsedLine =
+  { ok: true; event: AgentEvent } | { ok: false; reason: string; line: string }
+
+/** 一行最多幾個字元；超過的直接當成格式錯誤（避免吃掉記憶體） */
+export const MAX_EVENT_LINE_LENGTH = 200_000
+
+/** 解析一行 NDJSON 事件；空行回 null，格式錯回 ok=false（line 已截斷到 500 字） */
+export function parseAgentEventLine(raw: string): ParsedLine | null {
+  const line = raw.replace(/\r$/, '')
+  if (line.trim() === '') return null
+  const shown = line.length > 500 ? `${line.slice(0, 500)}…` : line
+  if (line.length > MAX_EVENT_LINE_LENGTH) {
+    return { ok: false, reason: `一行太長（${line.length} 字）`, line: shown }
+  }
+  let data: unknown
+  try {
+    data = JSON.parse(line)
+  } catch {
+    return { ok: false, reason: '不是 JSON', line: shown }
+  }
+  const parsed = agentEventSchema.safeParse(data)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    const where = issue && issue.path.length > 0 ? issue.path.join('.') : '（整行）'
+    return {
+      ok: false,
+      reason: `事件格式不對：${where} ${issue?.message ?? ''}`.trim(),
+      line: shown,
+    }
+  }
+  return { ok: true, event: parsed.data }
+}
+
+/**
+ * 把一段段收到的 stdout 切成一行行（處理一行被拆成兩段、多行黏在同一段的情況）。
+ * push() 回傳這次湊齊的完整行；end() 回傳最後沒有換行結尾的那一行。
+ */
+export class LineSplitter {
+  private buffer = ''
+
+  push(chunk: string): string[] {
+    this.buffer += chunk
+    const parts = this.buffer.split('\n')
+    this.buffer = parts.pop() ?? ''
+    // 沒有換行的超長資料：先切出來交給解析器報錯，不無限累積
+    if (this.buffer.length > MAX_EVENT_LINE_LENGTH) {
+      parts.push(this.buffer)
+      this.buffer = ''
+    }
+    return parts
+  }
+
+  end(): string[] {
+    const rest = this.buffer
+    this.buffer = ''
+    return rest === '' ? [] : [rest]
+  }
+}
+
+/* ───────── 平台送進 runner 的工作內容（stdin 第一行） ───────── */
+
+export const FAKE_OUTCOMES = ['success', 'fail', 'needs-user-input'] as const
+export type FakeOutcome = (typeof FAKE_OUTCOMES)[number]
+
+/** 假 agent 的劇本：做幾步、每步多久、最後怎麼結束 */
+export const fakeScriptSchema = z
+  .object({
+    outcome: z.enum(FAKE_OUTCOMES).default('success'),
+    /** 用幾次工具（1～50） */
+    steps: z.number().int().min(1).max(50).default(4),
+    /** 每一步大約幾毫秒（實際會 ±30% 隨機） */
+    stepMs: z.number().int().min(0).max(600_000).default(1500),
+    /** needs-user-input 時問的問題 */
+    question: z.string().trim().min(1).max(4000).default('這個功能要給誰用？請回答一題就好。'),
+    /** false 時每步時間固定（測試用） */
+    jitter: z.boolean().default(true),
+  })
+  .strict()
+export type FakeScript = z.infer<typeof fakeScriptSchema>
+
+export const claudeJobOptionsSchema = z
+  .object({
+    model: z.string().max(200).nullable().default(null),
+    maxTurns: z.number().int().min(1).max(500).default(50),
+    /** 部門的工作說明（加在 Claude Code 預設系統提示後面） */
+    appendSystemPrompt: z.string().max(20_000).default(''),
+  })
+  .strict()
+export type ClaudeJobOptions = z.infer<typeof claudeJobOptionsSchema>
+
+/** 平台送進 runner 的工作（以 JSON 一行寫進 stdin，不放在指令參數裡） */
+export const runnerJobSchema = z
+  .object({
+    v: z.literal(AGENT_EVENT_VERSION),
+    runId: z.string().min(1).max(100),
+    mode: z.enum(AGENT_MODES),
+    prompt: z.string().min(1).max(100_000),
+    cwd: z.string().min(1).max(500),
+    fake: fakeScriptSchema.optional(),
+    claude: claudeJobOptionsSchema.optional(),
+  })
+  .strict()
+export type RunnerJob = z.infer<typeof runnerJobSchema>
+
+/** 平台在工作進行中寫進 stdin 的控制訊息 */
+export const runnerControlSchema = z.object({ type: z.literal('cancel') }).strict()
+export type RunnerControl = z.infer<typeof runnerControlSchema>

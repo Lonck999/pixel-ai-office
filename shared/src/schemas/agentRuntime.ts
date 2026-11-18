@@ -1,0 +1,269 @@
+import { z } from 'zod'
+import { idSchema } from './common.ts'
+import {
+  AGENT_MODES,
+  FAKE_OUTCOMES,
+  SESSION_OUTCOMES,
+  TOOL_KINDS,
+  agentEventSchema,
+  fakeScriptSchema,
+} from './agentEvent.ts'
+
+/**
+ * 平台這一層的 agent 狀態、工作（run）、排隊與額度（#63）。
+ * 事件（agentEvent.ts）是 runner 回報的；這裡是平台根據事件與排隊規則算出來的狀態。
+ */
+
+/**
+ * agent 狀態（畫面的角色動作依此決定）：
+ * - idle：閒置（閒晃、玩貓）
+ * - queued：有工作但名額滿了，在排隊（坐在座位等，頭上顯示第幾位）
+ * - running：正在呼叫 AI 做事（回座位忙碌），唯一佔名額的狀態
+ * - waiting_user：在等使用者回答（冒驚嘆號），不佔名額
+ * - waiting_handoff：在等別的部門交付（坐在椅子上轉圈圈），不佔名額；由流程引擎（#64）設定
+ * - paused：被暫停（額度不足或公司暫停），不佔名額，等使用者恢復
+ */
+export const AGENT_STATES = [
+  'idle',
+  'queued',
+  'running',
+  'waiting_user',
+  'waiting_handoff',
+  'paused',
+] as const
+export type AgentState = (typeof AGENT_STATES)[number]
+
+/** 暫停原因：quota = 額度不足（剩 20% 以下）；company = 公司被暫停 */
+export const PAUSE_REASONS = ['quota', 'company'] as const
+export type PauseReason = (typeof PAUSE_REASONS)[number]
+
+/**
+ * 一件工作（work item）的狀態：
+ * queued → running → succeeded／failed／cancelled／waiting_user；
+ * 執行中被暫停 → paused（之後恢復會從頭開新對話，回到 queued）
+ */
+export const RUN_STATUSES = [
+  'queued',
+  'running',
+  'paused',
+  'waiting_user',
+  'succeeded',
+  'failed',
+  'cancelled',
+] as const
+export type RunStatus = (typeof RUN_STATUSES)[number]
+export const ACTIVE_RUN_STATUSES: readonly RunStatus[] = ['queued', 'running', 'paused']
+
+export const agentKeySchema = z
+  .object({
+    companyId: idSchema,
+    departmentId: idSchema,
+    agentId: idSchema,
+  })
+  .strict()
+export type AgentKey = z.infer<typeof agentKeySchema>
+
+export const toolActivitySchema = z
+  .object({
+    tool: z.string(),
+    kind: z.enum(TOOL_KINDS),
+    detail: z.string().nullable(),
+  })
+  .strict()
+export type ToolActivity = z.infer<typeof toolActivitySchema>
+
+export const agentUsageSchema = z
+  .object({
+    inputTokens: z.number().int().min(0),
+    outputTokens: z.number().int().min(0),
+    costUsd: z.number().min(0),
+  })
+  .strict()
+export type AgentUsage = z.infer<typeof agentUsageSchema>
+
+export const agentRunSchema = z
+  .object({
+    id: z.string().min(1),
+    companyId: idSchema,
+    departmentId: idSchema,
+    agentId: idSchema,
+    prompt: z.string(),
+    mode: z.enum(AGENT_MODES),
+    fake: fakeScriptSchema.nullable(),
+    status: z.enum(RUN_STATUSES),
+    /** 排隊序號（先來先跑；越小越早） */
+    seq: z.number().int().min(1),
+    /** 第幾次執行（被暫停後恢復會再跑一次，每次都是新對話） */
+    attempt: z.number().int().min(0),
+    pausedReason: z.enum(PAUSE_REASONS).nullable(),
+    createdAt: z.iso.datetime(),
+    startedAt: z.iso.datetime().nullable(),
+    finishedAt: z.iso.datetime().nullable(),
+    outcome: z.enum(SESSION_OUTCOMES).nullable(),
+    summary: z.string().nullable(),
+    question: z.string().nullable(),
+    error: z.string().nullable(),
+    usage: agentUsageSchema,
+    /** 這次工作收到的事件數（完整事件在 companies/<id>/runs/<runId>.ndjson） */
+    eventCount: z.number().int().min(0),
+  })
+  .strict()
+export type AgentRun = z.infer<typeof agentRunSchema>
+
+/** 一個 agent 現在的狀態（畫面用） */
+export const agentStatusSchema = z
+  .object({
+    companyId: idSchema,
+    departmentId: idSchema,
+    agentId: idSchema,
+    /** 顯示名稱（從公司設定讀） */
+    departmentName: z.string(),
+    agentName: z.string(),
+    state: z.enum(AGENT_STATES),
+    /** queued 時排第幾位（1 起算），其他狀態 null */
+    queuePosition: z.number().int().min(1).nullable(),
+    /** 目前（或最後一次）的工作 */
+    runId: z.string().nullable(),
+    /** running 時正在用的工具 */
+    activity: toolActivitySchema.nullable(),
+    /** waiting_user 時的問題 */
+    question: z.string().nullable(),
+    /** waiting_handoff 時在等誰（部門 id） */
+    waitingFor: z.string().nullable(),
+    pausedReason: z.enum(PAUSE_REASONS).nullable(),
+    lastOutcome: z.enum(SESSION_OUTCOMES).nullable(),
+    updatedAt: z.iso.datetime(),
+  })
+  .strict()
+export type AgentStatus = z.infer<typeof agentStatusSchema>
+
+/* ───────── 額度 ───────── */
+
+export const quotaWindowSchema = z
+  .object({
+    /** 剩下幾 %（0～100） */
+    remainingPercent: z.number().min(0).max(100),
+    /** 何時重置（ISO）；不知道就是 null */
+    resetsAt: z.iso.datetime().nullable(),
+  })
+  .strict()
+
+export const quotaSnapshotSchema = z
+  .object({
+    /** 額度從哪裡來：fake = 假的（開發用）；之後接真的再加 */
+    source: z.string(),
+    fiveHour: quotaWindowSchema.nullable(),
+    weekly: quotaWindowSchema.nullable(),
+    updatedAt: z.iso.datetime(),
+  })
+  .strict()
+export type QuotaSnapshot = z.infer<typeof quotaSnapshotSchema>
+
+export const quotaPauseSchema = z
+  .object({
+    reason: z.string(),
+    /** 哪個額度觸發：fiveHour／weekly */
+    windows: z.array(z.enum(['fiveHour', 'weekly'])),
+    at: z.iso.datetime(),
+    snapshot: quotaSnapshotSchema,
+    /** 暫停時被中斷的工作 */
+    interruptedRunIds: z.array(z.string()),
+  })
+  .strict()
+export type QuotaPause = z.infer<typeof quotaPauseSchema>
+
+export interface QuotaStatus {
+  snapshot: QuotaSnapshot | null
+  /** 剩下幾 % 以下就暫停（例如 20） */
+  pauseAtPercent: number
+  /** 不是 null 表示目前因額度暫停中（要使用者按恢復） */
+  paused: QuotaPause | null
+}
+
+/* ───────── 平台事件（SSE 送給畫面） ───────── */
+
+export const platformEventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('agent.status'), agent: agentStatusSchema }).strict(),
+  z.object({ type: z.literal('run.updated'), run: agentRunSchema }).strict(),
+  z
+    .object({
+      type: z.literal('run.event'),
+      runId: z.string(),
+      companyId: idSchema,
+      departmentId: idSchema,
+      agentId: idSchema,
+      event: agentEventSchema,
+    })
+    .strict(),
+  z.object({ type: z.literal('quota.updated'), snapshot: quotaSnapshotSchema }).strict(),
+  /** 額度剩 20% 以下，全部暫停（之後 Telegram 通知也聽這個） */
+  z.object({ type: z.literal('quota.paused'), pause: quotaPauseSchema }).strict(),
+  z.object({ type: z.literal('quota.resumed'), at: z.iso.datetime() }).strict(),
+  z
+    .object({
+      type: z.literal('slots.updated'),
+      used: z.number().int().min(0),
+      max: z.number().int().min(1),
+      queued: z.number().int().min(0),
+    })
+    .strict(),
+])
+export type PlatformEvent = z.infer<typeof platformEventSchema>
+export type PlatformEventType = PlatformEvent['type']
+
+/* ───────── API ───────── */
+
+export const startRunRequestSchema = z
+  .object({
+    prompt: z.string().trim().min(1, { error: '工作內容不能是空的' }).max(100_000),
+    /** 不填就用伺服器設定的預設模式（目前預設 fake） */
+    mode: z.enum(AGENT_MODES).optional(),
+    fake: z
+      .object({
+        outcome: z.enum(FAKE_OUTCOMES).optional(),
+        steps: z.number().int().min(1).max(50).optional(),
+        stepMs: z.number().int().min(0).max(600_000).optional(),
+        question: z.string().trim().min(1).max(4000).optional(),
+        jitter: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+export type StartRunRequest = z.infer<typeof startRunRequestSchema>
+
+export const setFakeQuotaRequestSchema = z
+  .object({
+    fiveHourRemainingPercent: z.number().min(0).max(100).optional(),
+    weeklyRemainingPercent: z.number().min(0).max(100).optional(),
+  })
+  .strict()
+export type SetFakeQuotaRequest = z.infer<typeof setFakeQuotaRequestSchema>
+
+export interface SlotsInfo {
+  used: number
+  max: number
+  queued: number
+}
+
+export interface AgentListResponse {
+  agents: AgentStatus[]
+  slots: SlotsInfo
+  quota: QuotaStatus
+  /** 伺服器預設的執行模式 */
+  defaultMode: (typeof AGENT_MODES)[number]
+  /** Claude 登入方式（none 表示沒有登入，只能用 fake） */
+  auth: string
+}
+
+export interface RunResponse {
+  run: AgentRun
+}
+
+export interface RunListResponse {
+  runs: AgentRun[]
+}
+
+export interface QuotaResponse {
+  quota: QuotaStatus
+}

@@ -6,6 +6,7 @@
   "type": "module",
   "workspaces": [
     "shared",
+    "agent-runner",
     "server",
     "web"
   ],
@@ -14,15 +15,16 @@
   },
   "scripts": {
     "build:shared": "npm run build -w @pixel-ai-office/shared",
-    "build": "npm run build:shared && npm run build -w @pixel-ai-office/server && npm run build -w @pixel-ai-office/web",
+    "build:runner": "npm run build -w @pixel-ai-office/agent-runner",
+    "build": "npm run build:shared && npm run build:runner && npm run build -w @pixel-ai-office/server && npm run build -w @pixel-ai-office/web",
     "typecheck": "npm run build:shared && npm run typecheck --workspaces",
     "lint": "npm run lint --workspaces",
     "test": "npm run build:shared && npm run test --workspaces",
-    "format": "prettier --write \"shared/src/**/*.ts\" \"server/src/**/*.ts\" \"web/src/**/*.{ts,vue}\" \"config/**/*.json\"",
+    "format": "prettier --write \"shared/src/**/*.ts\" \"agent-runner/src/**/*.ts\" \"server/src/**/*.ts\" \"web/src/**/*.{ts,vue}\" \"config/**/*.json\"",
     "dev:server": "npm run build:shared && npm run dev -w @pixel-ai-office/server",
     "dev:web": "npm run dev -w @pixel-ai-office/web",
     "start": "npm run start -w @pixel-ai-office/server",
-    "docker:build-image": "docker build -t pixel-ai-office/company-base:dev docker/company-base"
+    "docker:build-image": "npm run build:shared && npm run build:runner && docker build -f docker/company-base/Dockerfile -t pixel-ai-office/company-base:dev ."
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
