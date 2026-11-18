@@ -73,6 +73,50 @@ export const workItemSpecSchema = z
   .strict()
 export type WorkItemSpec = z.infer<typeof workItemSpecSchema>
 
+/**
+ * 專案經理對「需求中途改了」的影響評估：哪些已做的要重做、多花多少時間與費用。
+ * 使用者看了這份評估點頭才改。
+ */
+export const impactAssessmentSchema = z
+  .object({
+    /** 白話摘要 */
+    summary: shortText,
+    /** 受影響、要重做的工作項目 id（圖 2）；圖 1 是空的（回到規劃重做） */
+    affectedWorkItemIds: z.array(idSchema).max(50).default([]),
+    /** 要重做的事（步驟或工作項目，白話） */
+    redo: z.array(shortText).max(50).default([]),
+    /** 估計多花幾小時 */
+    extraHours: z.number().min(0).max(100_000),
+    /** 估計多花多少錢 */
+    extraCost: z.number().min(0).max(100_000_000),
+    currency: z.string().trim().min(1).max(10).default('TWD'),
+  })
+  .strict()
+export type ImpactAssessment = z.infer<typeof impactAssessmentSchema>
+
+/** 文件部門發現「文件與實際對不上」的回報（一份交付可以有好幾筆） */
+export const mismatchReportSchema = z
+  .object({
+    /** 哪份文件（例如「操作說明 第 3 節」） */
+    document: z.string().trim().min(1).max(500),
+    /** 文件上寫的 */
+    says: shortText.min(1),
+    /** 實際的情況 */
+    reality: shortText.min(1),
+    /** 證據（工作紀錄 run id、檔案路徑、交接單 id 等） */
+    evidence: z.string().max(1000).default(''),
+  })
+  .strict()
+export type MismatchReport = z.infer<typeof mismatchReportSchema>
+
+/**
+ * 專案經理對「文件與實際對不上」的判斷：
+ * doc-wrong = 文件寫錯了（文件部門改文件）；impl-wrong = 做出來的不對（開工作項目給開發）；
+ * unclear = 判斷不了（問使用者）
+ */
+export const MISMATCH_CLASSIFICATIONS = ['doc-wrong', 'impl-wrong', 'unclear'] as const
+export type MismatchClassification = (typeof MISMATCH_CLASSIFICATIONS)[number]
+
 /** agent 交出的結構化交付 */
 export const deliverableSchema = z
   .object({
@@ -98,6 +142,12 @@ export const deliverableSchema = z
     options: z.array(planOptionSchema).max(5).default([]),
     /** 規劃書的工作項目清單 */
     workItems: z.array(workItemSpecSchema).max(50).default([]),
+    /** 專案經理做需求變更的影響評估時填 */
+    impact: impactAssessmentSchema.nullable().default(null),
+    /** 文件部門發現文件與實際對不上時填 */
+    mismatches: z.array(mismatchReportSchema).max(20).default([]),
+    /** 專案經理判斷「文件與實際對不上」時填 */
+    classification: z.enum(MISMATCH_CLASSIFICATIONS).nullable().default(null),
   })
   .strict()
 export type Deliverable = z.infer<typeof deliverableSchema>
@@ -138,6 +188,14 @@ export const fakeResultSpecSchema = z
     workItems: z.array(workItemSpecSchema).max(50).optional(),
     /** 這次處理的工作項目名稱（給內容用） */
     workItemTitle: z.string().max(200).optional(),
+    /** 這次工作的補充說明（例如需求變更的內容），會寫進交付的各段落 */
+    context: z.string().max(4000).optional(),
+    /** 影響評估（專案經理處理需求變更時） */
+    impact: impactAssessmentSchema.optional(),
+    /** 文件與實際對不上的回報（文件部門） */
+    mismatches: z.array(mismatchReportSchema).max(20).optional(),
+    /** 對「文件與實際對不上」的判斷（專案經理） */
+    classification: z.enum(MISMATCH_CLASSIFICATIONS).optional(),
   })
   .strict()
 export type FakeResultSpec = z.infer<typeof fakeResultSpecSchema>
@@ -177,12 +235,21 @@ export function composeFakeDeliverable(spec: FakeResultSpec): Deliverable {
               .join('\n')
           : title.includes('工作項目') && spec.workItems && spec.workItems.length > 0
             ? spec.workItems.map((w, i) => `${i + 1}. ${w.title}`).join('\n')
-            : `${who}的「${title}」（假 agent 範例內容）${item}`,
+            : `${who}的「${title}」（假 agent 範例內容）${item}${spec.context ? `；${spec.context}` : ''}`,
     }))
+  const extraNotes = [
+    spec.impact
+      ? `影響評估：${spec.impact.summary}（多 ${spec.impact.extraHours} 小時、${spec.impact.extraCost} ${spec.impact.currency}）`
+      : null,
+    spec.mismatches && spec.mismatches.length > 0
+      ? `發現 ${spec.mismatches.length} 處文件與實際對不上`
+      : null,
+    spec.classification ? `判斷：${spec.classification}` : null,
+  ].filter((x): x is string => x !== null)
   return {
     decision: spec.decision,
     formatId: spec.formatId,
-    done: `${who}依「${spec.formatName}」完成這一關${item}：${decisionText}`,
+    done: `${who}依「${spec.formatName}」完成這一關${item}：${decisionText}${extraNotes.length > 0 ? `。${extraNotes.join('；')}` : ''}`,
     missing:
       spec.decision === 'reject'
         ? (spec.rejectReason ?? '有缺，請補上')
@@ -197,5 +264,8 @@ export function composeFakeDeliverable(spec: FakeResultSpec): Deliverable {
     needsUi: spec.needsUi ?? null,
     options,
     workItems: spec.workItems ?? [],
+    impact: spec.impact ?? null,
+    mismatches: spec.mismatches ?? [],
+    classification: spec.classification ?? null,
   }
 }

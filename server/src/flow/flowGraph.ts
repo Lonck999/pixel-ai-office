@@ -74,6 +74,44 @@ export function splitTarget(
   return null
 }
 
+/** 工作項目匯合節點（所有工作項目走到才做一次，例如完成報告） */
+export function joinNode(flow: FlowConfig): DepartmentNode | undefined {
+  return flow.nodes.find(
+    (n): n is DepartmentNode => n.type === 'department' && n.workItems === 'join',
+  )
+}
+
+/** 負責需求文件的部門（permissions.maintainsRequirements；第一版是需求部門） */
+export function requirementsDepartment(departments: DepartmentsFile): DepartmentConfig | undefined {
+  return departments.departments.find((d) => d.permissions.maintainsRequirements)
+}
+
+/**
+ * 需求部門在哪張流程圖的哪個節點，以及它交出需求文件後的下一關（規劃）。
+ * 需求變更點頭後，如果案件還在這張流程圖，就回到「下一關」重做。
+ */
+export function requirementsNode(
+  flows: FlowsFile,
+  departmentId: string,
+): { flow: FlowConfig; node: DepartmentNode; next: DepartmentNode | null } | null {
+  for (const flow of flows.flows) {
+    const node = flow.nodes.find(
+      (n): n is DepartmentNode => n.type === 'department' && n.department === departmentId,
+    )
+    if (!node) continue
+    let next: DepartmentNode | null = null
+    for (const e of outEdges(flow, node.id, 'handoff')) {
+      const t = findNode(flow, e.to)
+      if (t?.type === 'department') {
+        next = t
+        break
+      }
+    }
+    return { flow, node, next }
+  }
+  return null
+}
+
 export interface ResolvedRequest {
   request: HandoffRequest
   departmentId: string

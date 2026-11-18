@@ -4,6 +4,7 @@ import type {
   CaseSummary,
   FlowCase,
   InboxResponse,
+  QuestionChoiceId,
 } from '@pixel-ai-office/shared'
 import { request } from './companies'
 
@@ -33,9 +34,46 @@ export function getInbox(): Promise<InboxResponse> {
   return request<InboxResponse>('GET', '/api/inbox')
 }
 
-export async function answerQuestion(questionId: string, answer: string): Promise<FlowCase> {
+export async function answerQuestion(
+  questionId: string,
+  answer: string,
+  choice?: QuestionChoiceId,
+  agentId?: string | null,
+): Promise<FlowCase> {
+  const body: { answer?: string; choice?: QuestionChoiceId; agentId?: string } = {}
+  if (answer.trim() || !choice) body.answer = answer
+  if (choice) body.choice = choice
+  if (agentId) body.agentId = agentId
+  return (await request<CaseResponse>('POST', `/api/questions/${enc(questionId)}/answer`, body))
+    .case
+}
+
+/** 使用者中途改需求 */
+export async function submitChangeRequest(
+  caseId: string,
+  change: string,
+  reason: string,
+): Promise<FlowCase> {
+  const body: { change: string; reason?: string } = { change }
+  if (reason.trim()) body.reason = reason.trim()
+  return (await request<CaseResponse>('POST', `/api/cases/${enc(caseId)}/change-requests`, body))
+    .case
+}
+
+export async function approveChange(changeRequestId: string): Promise<FlowCase> {
   return (
-    await request<CaseResponse>('POST', `/api/questions/${enc(questionId)}/answer`, { answer })
+    await request<CaseResponse>('POST', `/api/change-requests/${enc(changeRequestId)}/approve`, {})
+  ).case
+}
+
+export async function declineChange(changeRequestId: string, comment: string): Promise<FlowCase> {
+  const body = comment.trim() ? { comment: comment.trim() } : {}
+  return (
+    await request<CaseResponse>(
+      'POST',
+      `/api/change-requests/${enc(changeRequestId)}/decline`,
+      body,
+    )
   ).case
 }
 

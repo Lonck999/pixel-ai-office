@@ -12,7 +12,7 @@ function company(over: Partial<CompanyRecord> = {}): CompanyRecord {
     floor: 1,
     status: 'active',
     priority: false,
-    settings: { requireUserConfirmPlan: true },
+    settings: { requireUserConfirmPlan: true, escalationPolicy: 'reassign-then-ask-user' },
     templateId: 'default',
     createdAt: '2026-11-18T00:00:00.000Z',
     updatedAt: '2026-11-18T00:00:00.000Z',

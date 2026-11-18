@@ -2,20 +2,25 @@ import { randomBytes } from 'node:crypto'
 import {
   answerQuestionRequestSchema,
   approvePlanRequestSchema,
+  changeRequestCreateSchema,
   checkPlanForGate,
   createCaseRequestSchema,
+  decideChangeRequestSchema,
   fakeCaseScriptSchema,
   formatPath,
   returnRequestSchema,
   summarizeCase,
 } from '@pixel-ai-office/shared'
 import type {
+  AgentConfig,
   AgentKey,
   AgentMode,
   AgentRun,
   CaseGate,
+  CaseMismatch,
   CaseQuestion,
   CaseSummary,
+  ChangeRequest,
   Deliverable,
   DeliverableFormat,
   DepartmentConfig,
@@ -26,9 +31,15 @@ import type {
   FlowStep,
   Handoff,
   HandoffParty,
+  ImpactAssessment,
   InboxResponse,
+  MismatchReport,
   PlatformEvent,
+  QuestionChoice,
   QuestionKind,
+  Reassignment,
+  RequirementVersion,
+  RequirementVersionsResponse,
   TimelineEntry,
   WorkItem,
 } from '@pixel-ai-office/shared'
@@ -46,8 +57,11 @@ import {
   findDepartment,
   findFlow,
   findNode,
+  joinNode,
   outEdges,
   ownerDepartmentId,
+  requirementsDepartment,
+  requirementsNode,
   resolveRequest,
   splitTarget,
   startNode,
@@ -99,6 +113,7 @@ const TERMINAL_RUN = new Set<AgentRun['status']>([
   'waiting_user',
 ])
 const zhTW = z.locales.zhTW()
+const OPEN_CHANGE = new Set<ChangeRequest['status']>(['drafting', 'assessing', 'waiting_user'])
 
 type HandoffInit = Partial<Omit<Handoff, 'id' | 'caseId' | 'companyId' | 'createdAt'>> &
   Pick<Handoff, 'kind' | 'from' | 'to'>
@@ -331,6 +346,10 @@ export class FlowEngine {
         timeline: [],
         rejectCounts: {},
         dispatchCounts: {},
+        requirementVersions: [],
+        changeRequests: [],
+        reassignments: [],
+        mismatches: [],
         nextSeq: 1,
         createdAt: time,
         updatedAt: time,
@@ -364,8 +383,23 @@ export class FlowEngine {
         )
       }
       const cfg = await this.cfgOrThrow(c.companyId)
+      let choice: QuestionChoice | undefined
+      if (req.choice) {
+        choice = q.choices.find(
+          (x) => x.id === req.choice && (!req.agentId || !x.agentId || x.agentId === req.agentId),
+        )
+        if (!choice) {
+          throw new ServiceError(
+            400,
+            'INVALID_REQUEST',
+            `這個問題沒有「${req.choice}${req.agentId ? `／${req.agentId}` : ''}」這個選項（可選：${q.choices.map((x) => x.id).join('、') || '無，請直接寫回答'}）`,
+          )
+        }
+      }
+      const answerText = req.answer?.trim() || choice?.label || ''
       q.status = 'answered'
-      q.answer = req.answer
+      q.answer = answerText
+      q.choice = choice?.id ?? null
       q.answeredAt = this.iso()
       const to = q.via ?? q.askedBy
       const answer = this.addHandoff(c, {
@@ -373,8 +407,10 @@ export class FlowEngine {
         from: USER,
         to: this.deptParty(to.departmentId, to.agentId),
         question: q.text,
-        answer: req.answer,
-        done: `使用者回答：${req.answer}`,
+        answer: answerText,
+        done: choice
+          ? `使用者選「${choice.label}」${req.answer ? `：${req.answer}` : ''}`
+          : `使用者回答：${answerText}`,
         workItemId: q.workItemId,
       })
       const inputs = [answer.id]
@@ -384,7 +420,7 @@ export class FlowEngine {
           from: this.deptParty(q.via.departmentId, q.via.agentId),
           to: this.deptParty(q.askedBy.departmentId, q.askedBy.agentId),
           question: q.text,
-          answer: req.answer,
+          answer: answerText,
           done: `「${this.deptName(cfg, q.via.departmentId)}」把使用者的回答轉給「${this.deptName(cfg, q.askedBy.departmentId)}」`,
           workItemId: q.workItemId,
         })
@@ -394,21 +430,51 @@ export class FlowEngine {
       this.note(
         c,
         'question.answered',
-        `使用者回答了「${this.deptName(cfg, q.askedBy.departmentId)}」的問題`,
+        `使用者回答了「${this.deptName(cfg, q.askedBy.departmentId)}」的問題${choice ? `：選「${choice.label}」` : ''}`,
         {
           questionId: q.id,
           handoffId: answer.id,
         },
       )
+      if (q.kind === 'mismatch') {
+        this.afterMismatchAnswer(c, cfg, q, choice, answer)
+        this.touch(c)
+        return c
+      }
       const step = c.steps.find((s) => s.id === q.stepId)
       if (step && step.status !== 'done' && step.status !== 'cancelled') {
+        if (choice?.id === 'cancel-item' && step.workItemId) {
+          await this.cancelWorkItem(
+            c,
+            cfg,
+            step.workItemId,
+            `使用者選擇取消（${q.text.slice(0, 60)}）`,
+          )
+          this.touch(c)
+          return c
+        }
         step.inputHandoffIds.push(...inputs)
         step.updatedAt = this.iso()
+        if (choice?.id === 'reassign' && choice.agentId) {
+          this.reassign(
+            c,
+            cfg,
+            step,
+            choice.agentId,
+            'user',
+            `使用者選擇改派：${q.text.slice(0, 200)}`,
+          )
+        } else if (choice?.id === 'restart') {
+          // 同一個 agent、全新對話重做
+          step.agentId = this.currentAgentOf(c, cfg, step)
+        }
         if (q.kind === 'escalation-stuck') {
           if (step.status === 'dispatched' && step.currentRunId) {
             // 停掉卡住的這次工作，停好後帶著回答用新對話重派
             step.redispatchAfterCancel = true
             await this.o.manager.cancelRun(step.currentRunId).catch(() => undefined)
+          } else if (step.status === 'held') {
+            step.status = 'pending'
           }
         } else if (step.status === 'waiting_user' || step.status === 'held') {
           step.status = 'pending'
@@ -606,27 +672,7 @@ export class FlowEngine {
           'CASE_FINISHED',
           `案件已經${c.status === 'closed' ? '結案' : '取消'}了`,
         )
-      for (const s of c.steps) {
-        if (s.status === 'done' || s.status === 'cancelled') continue
-        if (s.currentRunId) {
-          const run = this.o.manager.peekRun(s.currentRunId)
-          if (
-            run &&
-            run.status !== 'succeeded' &&
-            run.status !== 'failed' &&
-            run.status !== 'cancelled'
-          ) {
-            await this.o.manager.cancelRun(s.currentRunId).catch(() => undefined)
-          }
-        }
-        // waiting_user 的工作也要取消（清掉 agent 的「等你回答」）
-        const last = s.runIds.at(-1)
-        if (s.status === 'waiting_user' && last) {
-          await this.o.manager.cancelRun(last).catch(() => undefined)
-        }
-        s.status = 'cancelled'
-        s.updatedAt = this.iso()
-      }
+      for (const s of c.steps) await this.cancelStep(c, s, '案件已取消')
       for (const q of c.questions.filter((x) => x.status === 'open')) {
         q.status = 'cancelled'
         this.o.bus.publish({ type: 'question.updated', question: { ...q } })
@@ -637,9 +683,210 @@ export class FlowEngine {
         this.o.bus.publish({ type: 'gate.resolved', gate: { ...g } })
       }
       for (const w of c.workItems.filter((x) => x.status === 'open')) w.status = 'cancelled'
+      for (const cr of c.changeRequests) {
+        if (cr.status === 'drafting' || cr.status === 'assessing' || cr.status === 'waiting_user') {
+          cr.status = 'cancelled'
+        }
+      }
+      for (const v of c.requirementVersions.filter((x) => x.status === 'proposed')) {
+        v.status = 'declined'
+      }
+      for (const m of c.mismatches) {
+        if (m.status !== 'resolved') m.status = 'cancelled'
+      }
       c.status = 'cancelled'
       c.closedAt = this.iso()
       this.note(c, 'case.cancelled', '案件已取消')
+      return c
+    })
+  }
+
+  /* ───────── 需求中途改了（需求文件版本、影響評估、使用者點頭） ───────── */
+
+  /** 需求文件版本與變更單 */
+  requirementVersions(caseId: string): RequirementVersionsResponse {
+    const c = this.getCase(caseId)
+    return {
+      current: c.requirementVersions.find((v) => v.status === 'current')?.version ?? null,
+      versions: c.requirementVersions,
+      changeRequests: c.changeRequests,
+    }
+  }
+
+  /**
+   * 使用者中途改需求（任何階段都可以）：負責需求文件的部門先更新需求文件（草稿版本）→
+   * 案件負責部門（專案經理）評估影響（要重做什麼、多花多少時間與費用）→ 使用者點頭才改
+   */
+  submitChangeRequest(caseId: string, body: unknown): Promise<FlowCase> {
+    const req = parseBody(changeRequestCreateSchema, body, '需求變更')
+    return this.serial(async () => {
+      const c = this.getCase(caseId)
+      if (!isOpen(c)) {
+        throw new ServiceError(
+          409,
+          'CASE_FINISHED',
+          `案件已經${c.status === 'closed' ? '結案' : '取消'}了`,
+        )
+      }
+      const open = c.changeRequests.find((x) => OPEN_CHANGE.has(x.status))
+      if (open) {
+        throw new ServiceError(
+          409,
+          'CHANGE_REQUEST_OPEN',
+          `這個案件已經有一張需求變更在處理（${open.id}），等它決定後再提`,
+        )
+      }
+      const cfg = await this.cfgOrThrow(c.companyId)
+      const reqDept = requirementsDepartment(cfg.departments)
+      if (!reqDept) {
+        throw new ServiceError(
+          409,
+          'FLOW_INVALID',
+          '公司設定裡沒有負責需求文件的部門（permissions.maintainsRequirements），無法處理需求變更',
+        )
+      }
+      const cr: ChangeRequest = {
+        id: this.nextId(c, 'cr'),
+        caseId: c.id,
+        change: req.change,
+        reason: req.reason ?? '',
+        status: 'drafting',
+        flowId: c.flowId,
+        proposedVersion: null,
+        impact: null,
+        impactHandoffId: null,
+        gateId: null,
+        comment: null,
+        createdAt: this.iso(),
+        decidedAt: null,
+      }
+      c.changeRequests.push(cr)
+      const current = this.currentVersion(c)
+      const h = this.addHandoff(c, {
+        kind: 'change-request',
+        from: USER,
+        to: this.deptParty(reqDept.id, null),
+        done: `使用者中途改需求：${req.change}`,
+        notes: req.reason ? `為什麼改：${req.reason}` : '',
+        sections: [
+          { title: '要改什麼', body: req.change },
+          { title: '為什麼改', body: req.reason ?? '（沒寫）' },
+          {
+            title: '目前的需求文件版本',
+            body: current ? `v${current.version}` : '（還沒有需求文件）',
+          },
+        ],
+        attachments: current
+          ? [{ kind: 'handoff', ref: current.handoffId, label: `需求文件 v${current.version}` }]
+          : [],
+      })
+      this.note(
+        c,
+        'change.requested',
+        `你提出需求變更：「${req.change}」，交給「${reqDept.name}」更新需求文件`,
+        { handoffId: h.id },
+      )
+      this.createStep(c, {
+        kind: 'change-draft',
+        flowId: null,
+        departmentId: reqDept.id,
+        agentId: null,
+        changeRequestId: cr.id,
+        inputHandoffIds: current ? [current.handoffId, h.id] : [h.id],
+      })
+      return c
+    })
+  }
+
+  approveChange(changeRequestId: string, body: unknown): Promise<FlowCase> {
+    const req = parseBody(decideChangeRequestSchema, body, '同意需求變更')
+    return this.serial(async () => {
+      const { c, cr, gate } = this.openChange(changeRequestId)
+      const cfg = await this.cfgOrThrow(c.companyId)
+      const time = this.iso()
+      gate.status = 'approved'
+      gate.comment = req.comment ?? null
+      gate.resolvedAt = time
+      cr.status = 'approved'
+      cr.comment = req.comment ?? null
+      cr.decidedAt = time
+      const proposed = c.requirementVersions.find(
+        (v) => v.changeRequestId === cr.id && v.status === 'proposed',
+      )
+      const old = this.currentVersion(c)
+      if (proposed) {
+        if (old) old.status = 'superseded'
+        proposed.status = 'current'
+        proposed.decidedAt = time
+      }
+      const h = this.addHandoff(c, {
+        kind: 'gate',
+        from: USER,
+        to: this.ownerParty(cfg),
+        done: `使用者同意需求變更${proposed ? `，需求文件改用 v${proposed.version}` : ''}`,
+        answer: req.comment ?? null,
+        attachments: [
+          ...(proposed
+            ? [
+                {
+                  kind: 'handoff' as const,
+                  ref: proposed.handoffId,
+                  label: `需求文件 v${proposed.version}`,
+                },
+              ]
+            : []),
+          ...(cr.impactHandoffId
+            ? [{ kind: 'handoff' as const, ref: cr.impactHandoffId, label: '影響評估' }]
+            : []),
+        ],
+      })
+      this.o.bus.publish({ type: 'gate.resolved', gate: { ...gate } })
+      this.note(
+        c,
+        'change.approved',
+        `你同意需求變更${proposed ? `，需求文件從 v${old?.version ?? '-'} 改成 v${proposed.version}` : ''}`,
+        { gateId: gate.id, handoffId: h.id },
+      )
+      await this.applyChange(c, cfg, cr, h, proposed)
+      return c
+    })
+  }
+
+  declineChange(changeRequestId: string, body: unknown): Promise<FlowCase> {
+    const req = parseBody(decideChangeRequestSchema, body, '不同意需求變更')
+    return this.serial(async () => {
+      const { c, cr, gate } = this.openChange(changeRequestId)
+      const cfg = await this.cfgOrThrow(c.companyId)
+      const time = this.iso()
+      gate.status = 'returned'
+      gate.comment = req.comment ?? null
+      gate.resolvedAt = time
+      cr.status = 'declined'
+      cr.comment = req.comment ?? null
+      cr.decidedAt = time
+      const proposed = c.requirementVersions.find(
+        (v) => v.changeRequestId === cr.id && v.status === 'proposed',
+      )
+      if (proposed) {
+        proposed.status = 'declined'
+        proposed.decidedAt = time
+      }
+      const cur = this.currentVersion(c)
+      const h = this.addHandoff(c, {
+        kind: 'gate',
+        from: USER,
+        to: this.ownerParty(cfg),
+        decision: 'reject',
+        done: `使用者不同意需求變更，需求文件維持${cur ? ` v${cur.version}` : '原樣'}`,
+        rejectReason: req.comment ?? null,
+      })
+      this.o.bus.publish({ type: 'gate.resolved', gate: { ...gate } })
+      this.note(
+        c,
+        'change.declined',
+        `你不同意需求變更「${cr.change.slice(0, 60)}」，需求文件維持${cur ? ` v${cur.version}` : '原樣'}${proposed ? `（草稿 v${proposed.version} 標成不採用）` : ''}`,
+        { gateId: gate.id, handoffId: h.id },
+      )
       return c
     })
   }
@@ -661,14 +908,24 @@ export class FlowEngine {
           if (now - last < stuckMs) continue
           s.stuckEscalatedRunId = run.id
           const minutes = Math.floor((now - last) / 60_000)
+          const why = `「${this.deptName(cfg, s.departmentId)}」已經 ${minutes} 分鐘沒有進度（卡住了）`
+          // 公司政策允許、部門裡有同職能的其他 agent、這件事還沒改派過：專案經理先改派（停掉這次，用新對話交給別人）
+          const alt = cfg ? this.autoReassignTarget(c, cfg, s, this.escalationKey(s)) : null
+          if (cfg && alt) {
+            this.reassign(c, cfg, s, alt.id, 'stuck', why)
+            s.redispatchAfterCancel = true
+            await this.o.manager.cancelRun(run.id).catch(() => undefined)
+            continue
+          }
           this.openQuestion(c, cfg, {
             kind: 'escalation-stuck',
             askedBy: this.ownerRef(cfg),
             via: null,
-            text: `「${this.deptName(cfg, s.departmentId)}」已經 ${minutes} 分鐘沒有進度（卡住了）。要怎麼處理？回答後會停掉這次工作，帶著你的回答用新的對話重做`,
+            text: `${why}。要怎麼處理？可以選改派、用新對話重做、取消這個工作項目，或寫文字指示（回答後會停掉這次工作，用新的對話重做）`,
             stepId: s.id,
             workItemId: s.workItemId,
             note: run.id,
+            choices: cfg ? this.escalationChoices(c, cfg, s) : [],
           })
         }
         const remind = (
@@ -705,7 +962,9 @@ export class FlowEngine {
             'gate',
             g.kind === 'plan'
               ? `案件「${c.title}」的規劃書等你確認`
-              : `案件「${c.title}」等你點頭結案`,
+              : g.kind === 'change'
+                ? `案件「${c.title}」的需求變更等你決定`
+                : `案件「${c.title}」等你點頭結案`,
           )
         }
       }
@@ -764,7 +1023,7 @@ export class FlowEngine {
       this.note(
         c,
         'step.restarted',
-        `「${this.deptName(cfg, step.departmentId)}」照你的回答用新的對話重做`,
+        `「${this.deptName(cfg, step.departmentId)}${step.agentId ? `／${step.agentId}` : ''}」用新的對話重做`,
         {
           stepId: step.id,
           runId,
@@ -945,7 +1204,10 @@ export class FlowEngine {
     }
 
     if (step.kind === 'request') return this.onReply(c, cfg, step, run, d)
-    if (step.kind === 'copy') {
+    if (step.kind === 'change-draft') return this.onChangeDraft(c, cfg, step, run, d)
+    if (step.kind === 'change-impact') return this.onChangeImpact(c, cfg, step, run, d)
+    if (step.kind === 'mismatch-triage') return this.onMismatchTriage(c, cfg, step, run, d)
+    if (step.kind === 'copy' || step.kind === 'doc-fix') {
       const h = this.addHandoff(c, {
         kind: 'docs',
         from,
@@ -956,10 +1218,609 @@ export class FlowEngine {
       })
       step.status = 'done'
       this.note(c, 'docs.updated', `「${name}」更新了文件`, { handoffId: h.id, stepId: step.id })
+      if (step.kind === 'doc-fix') {
+        const m = c.mismatches.find((x) => x.id === step.mismatchId)
+        if (m) this.resolveMismatch(c, m, `「${name}」已修正文件`, h.id)
+        return
+      }
+      // 文件部門檢查文件跟實際有沒有對不上；對不上就回報案件負責部門（專案經理）
+      for (const m of d.mismatches) this.reportMismatch(c, cfg, step, run, m, h)
       return
     }
     if (d.decision === 'reject') return this.onReject(c, cfg, step, run, d, flow, node)
-    return this.onPass(c, cfg, step, run, d, flow, node)
+    this.onPass(c, cfg, step, run, d, flow, node)
+    // 負責需求文件的部門交出需求文件：留一個版本
+    const dept = findDepartment(cfg.departments, step.departmentId)
+    if (step.kind === 'main' && dept?.permissions.maintainsRequirements) {
+      const out = c.handoffs.find(
+        (h) => h.runId === run.id && h.kind === 'handoff' && h.from.departmentId === dept.id,
+      )
+      if (out) {
+        this.recordVersion(c, cfg, {
+          status: 'current',
+          step,
+          handoff: out,
+          reason: this.versionReason(c, step),
+          changeRequestId: null,
+        })
+      }
+    }
+  }
+
+  /* ───────── 需求變更：需求部門的草稿、專案經理的影響評估、套用 ───────── */
+
+  private onChangeDraft(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): void {
+    step.status = 'done'
+    const cr = c.changeRequests.find((x) => x.id === step.changeRequestId)
+    if (!cr || cr.status !== 'drafting') return
+    const owner = this.ownerRef(cfg)
+    const h = this.addHandoff(c, {
+      kind: 'handoff',
+      from: this.stepParty(step),
+      to: this.deptParty(owner.departmentId, owner.agentId),
+      ...this.fromDeliverable(d),
+      decision: 'pass',
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    this.copyToDocs(c, cfg, h)
+    const v = this.recordVersion(c, cfg, {
+      status: 'proposed',
+      step,
+      handoff: h,
+      reason: `需求變更：${cr.reason ? `${cr.reason}（${cr.change}）` : cr.change}`,
+      changeRequestId: cr.id,
+    })
+    cr.proposedVersion = v.version
+    cr.status = 'assessing'
+    this.note(
+      c,
+      'change.drafted',
+      `「${this.deptName(cfg, step.departmentId)}」更新需求文件草稿 v${v.version}，交給「${this.deptName(cfg, owner.departmentId)}」評估影響`,
+      { handoffId: h.id, stepId: step.id },
+    )
+    const ask = c.handoffs.find(
+      (x) => x.kind === 'change-request' && step.inputHandoffIds.includes(x.id),
+    )
+    this.createStep(c, {
+      kind: 'change-impact',
+      flowId: null,
+      departmentId: owner.departmentId,
+      agentId: owner.agentId,
+      changeRequestId: cr.id,
+      inputHandoffIds: [...(ask ? [ask.id] : []), h.id],
+    })
+  }
+
+  private onChangeImpact(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): void {
+    step.status = 'done'
+    const cr = c.changeRequests.find((x) => x.id === step.changeRequestId)
+    if (!cr || cr.status !== 'assessing') return
+    const live = c.workItems.filter((w) => w.status !== 'cancelled')
+    const impact: ImpactAssessment = d.impact
+      ? {
+          ...d.impact,
+          // 只留案件裡真的有的工作項目
+          affectedWorkItemIds: d.impact.affectedWorkItemIds.filter((id) =>
+            live.some((w) => w.id === id),
+          ),
+        }
+      : {
+          summary: '專案經理沒有交出影響評估，先當成所有工作項目都受影響',
+          affectedWorkItemIds: live.map((w) => w.id),
+          redo: live.map((w) => w.title),
+          extraHours: 0,
+          extraCost: 0,
+          currency: 'TWD',
+        }
+    cr.impact = impact
+    const h = this.addHandoff(c, {
+      kind: 'impact',
+      from: this.stepParty(step),
+      to: USER,
+      ...this.fromDeliverable(d),
+      decision: 'pass',
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    cr.impactHandoffId = h.id
+    cr.status = 'waiting_user'
+    this.copyToDocs(c, cfg, h)
+    const items = impact.affectedWorkItemIds
+      .map((id) => c.workItems.find((w) => w.id === id)?.title ?? id)
+      .join('、')
+    const detail = [
+      `要改：${cr.change}`,
+      cr.reason ? `為什麼：${cr.reason}` : null,
+      cr.proposedVersion ? `需求文件草稿：v${cr.proposedVersion}` : null,
+      `影響：${impact.summary}`,
+      impact.redo.length > 0 ? `要重做：${impact.redo.join('；')}` : null,
+      items ? `要重做的工作項目：${items}` : null,
+      `估計多花：${impact.extraHours} 小時、${impact.extraCost} ${impact.currency}`,
+    ]
+      .filter((x): x is string => x !== null)
+      .join('\n')
+    const gate: CaseGate = {
+      id: this.nextId(c, 'g'),
+      caseId: c.id,
+      companyId: c.companyId,
+      kind: 'change',
+      flowId: c.flowId,
+      nodeId: null,
+      handoffId: h.id,
+      options: [],
+      status: 'open',
+      chosenOptionId: null,
+      comment: null,
+      auto: false,
+      changeRequestId: cr.id,
+      detail,
+      createdAt: this.iso(),
+      resolvedAt: null,
+      lastReminderAt: null,
+      reminderCount: 0,
+    }
+    c.gates.push(gate)
+    cr.gateId = gate.id
+    this.o.bus.publish({ type: 'gate.opened', gate: { ...gate } })
+    this.note(
+      c,
+      'change.assessed',
+      `「${this.deptName(cfg, step.departmentId)}」評估需求變更：${impact.summary}；估計多花 ${impact.extraHours} 小時、${impact.extraCost} ${impact.currency}。等你決定要不要改`,
+      { gateId: gate.id, handoffId: h.id },
+    )
+  }
+
+  /**
+   * 使用者同意需求變更：
+   * - 案件還在需求部門那張流程圖（圖 1）：停掉圖 1 進行中的工作，回到需求部門的下一關（規劃）重做，規劃書要再確認
+   * - 已經到後面的流程圖（圖 2）：受影響的工作項目停掉、重新從開發做（之後照常驗證→審查），沒受影響的照常走
+   */
+  private async applyChange(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    cr: ChangeRequest,
+    gateHandoff: Handoff,
+    version: RequirementVersion | undefined,
+  ): Promise<void> {
+    const reqDept = requirementsDepartment(cfg.departments)
+    const where = reqDept ? requirementsNode(cfg.flows, reqDept.id) : null
+    const inputs = [...(version ? [version.handoffId] : []), gateHandoff.id]
+    const reason = `需求變更（${version ? `v${version.version}` : cr.id}）`
+    if (where && where.flow.id === c.flowId) {
+      for (const s of c.steps) {
+        if (s.flowId === where.flow.id && (s.kind === 'main' || s.kind === 'request')) {
+          await this.cancelStep(c, s, reason)
+        }
+      }
+      for (const g of c.gates.filter((x) => x.status === 'open' && x.kind === 'plan')) {
+        g.status = 'cancelled'
+        g.resolvedAt = this.iso()
+        g.comment = `${reason}，規劃書要重做`
+        this.o.bus.publish({ type: 'gate.resolved', gate: { ...g } })
+      }
+      c.status = 'active'
+      const target = where.next ?? where.node
+      this.createStep(c, {
+        kind: 'main',
+        flowId: where.flow.id,
+        node: target,
+        workItemId: null,
+        inputHandoffIds: inputs,
+      })
+      this.note(
+        c,
+        'change.applied',
+        `需求變更生效：回到「${this.deptName(cfg, target.department)}」依新版需求重做${where.next ? '（規劃書要再確認）' : ''}`,
+      )
+      return
+    }
+    const flow = findFlow(cfg.flows, c.flowId)
+    const st = flow ? splitTarget(flow) : null
+    const affected = (cr.impact?.affectedWorkItemIds ?? [])
+      .map((id) => c.workItems.find((w) => w.id === id && w.status !== 'cancelled'))
+      .filter((w): w is WorkItem => w !== undefined)
+    if (!flow || !st || affected.length === 0) {
+      this.note(
+        c,
+        'change.applied',
+        affected.length === 0
+          ? '需求變更生效：專案經理判斷沒有已做的工作要重做'
+          : `需求變更生效，但流程「${c.flowId}」沒有拆工作項目的節點，無法重派`,
+      )
+      return
+    }
+    await this.reopenForNewWork(c, flow, reason)
+    for (const item of affected) {
+      for (const s of c.steps) {
+        if (s.workItemId === item.id) await this.cancelStep(c, s, reason)
+      }
+      item.status = 'open'
+      item.redoCount += 1
+      item.updatedAt = this.iso()
+      c.rejectCounts[item.id] = 0
+      const wo = this.addHandoff(c, {
+        kind: 'work-order',
+        from: this.nodeParty(st.split),
+        to: this.nodeParty(st.target),
+        done: `工作單（需求變更重做）：${item.title}`,
+        sections: [
+          {
+            title: '做什麼',
+            body: `依需求文件 ${version ? `v${version.version}` : ''} 重做：${cr.change}`,
+          },
+          { title: '交給誰', body: this.deptName(cfg, st.target.department) },
+          { title: '什麼時候算做完', body: item.doneWhen },
+        ],
+        workItemId: item.id,
+        attachments: version
+          ? [{ kind: 'handoff', ref: version.handoffId, label: `需求文件 v${version.version}` }]
+          : [],
+      })
+      this.copyToDocs(c, cfg, wo)
+      this.createStep(c, {
+        kind: 'main',
+        flowId: flow.id,
+        node: st.target,
+        workItemId: item.id,
+        inputHandoffIds: [...inputs, wo.id],
+      })
+    }
+    this.note(
+      c,
+      'change.applied',
+      `需求變更生效：${affected.map((w) => `「${w.title}」`).join('、')}重新從「${this.deptName(cfg, st.target.department)}」做起（之後照常驗證、審查），其他工作項目照常`,
+    )
+  }
+
+  /** 案件已經在等結案／正在彙整回報時又有新工作：結案確認取消、彙整步驟停掉（之後全部做完會再彙整一次） */
+  private async reopenForNewWork(c: FlowCase, flow: FlowConfig, reason: string): Promise<void> {
+    for (const g of c.gates.filter((x) => x.status === 'open' && x.kind === 'close')) {
+      g.status = 'cancelled'
+      g.resolvedAt = this.iso()
+      g.comment = `${reason}，還有工作要做`
+      this.o.bus.publish({ type: 'gate.resolved', gate: { ...g } })
+    }
+    const join = joinNode(flow)
+    if (join) {
+      for (const s of c.steps) {
+        if (s.nodeId === join.id && s.flowId === flow.id) await this.cancelStep(c, s, reason)
+      }
+    }
+    if (c.status === 'waiting_close_approval') c.status = 'active'
+  }
+
+  /** 版本的「為什麼改」：看這一步收到的交接單（退件、使用者回答、變更） */
+  private versionReason(c: FlowCase, step: FlowStep): string {
+    if (!this.currentVersion(c)) return '初版需求文件'
+    const inputs = c.handoffs.filter((h) => step.inputHandoffIds.includes(h.id))
+    const rej = inputs.filter((h) => h.kind === 'reject').at(-1)
+    if (rej) return `退件後修改：${rej.rejectReason ?? '有缺'}`
+    const ans = inputs.filter((h) => h.kind === 'answer').at(-1)
+    if (ans) return `使用者回答後補充：${ans.answer ?? ''}`
+    const reply = inputs.filter((h) => h.kind === 'reply').at(-1)
+    if (reply) return '收到資料蒐集的比較結果後更新'
+    return '需求部門更新需求文件'
+  }
+
+  private recordVersion(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    init: {
+      status: 'current' | 'proposed'
+      step: FlowStep
+      handoff: Handoff
+      reason: string
+      changeRequestId: string | null
+    },
+  ): RequirementVersion {
+    const base = this.currentVersion(c)
+    const baseHandoff = base ? c.handoffs.find((h) => h.id === base.handoffId) : undefined
+    const v: RequirementVersion = {
+      version: c.requirementVersions.reduce((m, x) => Math.max(m, x.version), 0) + 1,
+      status: init.status,
+      createdAt: this.iso(),
+      reason: init.reason.slice(0, 4000),
+      departmentId: init.step.departmentId,
+      agentId: init.step.agentId,
+      diffSummary: diffSummary(baseHandoff, init.handoff, base?.version ?? null).slice(0, 4000),
+      handoffId: init.handoff.id,
+      changeRequestId: init.changeRequestId,
+      decidedAt: null,
+    }
+    if (init.status === 'current' && base) base.status = 'superseded'
+    c.requirementVersions.push(v)
+    this.note(
+      c,
+      'requirements.version',
+      `需求文件 v${v.version}${init.status === 'proposed' ? '（草稿，等你決定）' : ''}：${v.reason}（${this.deptName(cfg, v.departmentId)}；${v.diffSummary}）`,
+      { handoffId: init.handoff.id, stepId: init.step.id },
+    )
+    return v
+  }
+
+  private currentVersion(c: FlowCase): RequirementVersion | undefined {
+    return c.requirementVersions.find((v) => v.status === 'current')
+  }
+
+  private openChange(changeRequestId: string): { c: FlowCase; cr: ChangeRequest; gate: CaseGate } {
+    for (const c of this.cases.values()) {
+      const cr = c.changeRequests.find((x) => x.id === changeRequestId)
+      if (!cr) continue
+      const gate = c.gates.find((g) => g.id === cr.gateId && g.status === 'open')
+      if (cr.status !== 'waiting_user' || !gate) {
+        throw new ServiceError(
+          409,
+          'NO_OPEN_GATE',
+          cr.status === 'drafting' || cr.status === 'assessing'
+            ? '這張需求變更還在評估，還不能決定'
+            : '這張需求變更已經決定過了',
+        )
+      }
+      return { c, cr, gate }
+    }
+    throw new ServiceError(404, 'CHANGE_REQUEST_NOT_FOUND', `找不到需求變更「${changeRequestId}」`)
+  }
+
+  /* ───────── 文件與實際對不上 ───────── */
+
+  private reportMismatch(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    r: MismatchReport,
+    docsHandoff: Handoff,
+  ): void {
+    const owner = this.ownerRef(cfg)
+    const m: CaseMismatch = {
+      ...r,
+      id: this.nextId(c, 'm'),
+      caseId: c.id,
+      status: 'triage',
+      classification: null,
+      reportedBy: { departmentId: step.departmentId, agentId: step.agentId },
+      handoffId: '',
+      workItemId: null,
+      questionId: null,
+      resolution: null,
+      createdAt: this.iso(),
+      resolvedAt: null,
+    }
+    const h = this.addHandoff(c, {
+      kind: 'mismatch',
+      from: this.stepParty(step),
+      to: this.deptParty(owner.departmentId, owner.agentId),
+      done: `文件與實際對不上：${r.document}`,
+      notes: '請判斷是文件寫錯，還是做出來的不對',
+      sections: [
+        { title: '哪份文件', body: r.document },
+        { title: '文件上寫的', body: r.says },
+        { title: '實際的情況', body: r.reality },
+        { title: '證據', body: r.evidence || '（沒附）' },
+      ],
+      runId: run.id,
+      attachments: [
+        this.runAttachment(run),
+        { kind: 'handoff', ref: docsHandoff.id, label: '文件部門這次的更新' },
+      ],
+    })
+    m.handoffId = h.id
+    c.mismatches.push(m)
+    this.note(
+      c,
+      'mismatch.reported',
+      `「${this.deptName(cfg, step.departmentId)}」回報文件與實際對不上（${r.document}：文件寫「${r.says.slice(0, 60)}」，實際是「${r.reality.slice(0, 60)}」），交給「${this.deptName(cfg, owner.departmentId)}」判斷`,
+      { handoffId: h.id, stepId: step.id },
+    )
+    this.createStep(c, {
+      kind: 'mismatch-triage',
+      flowId: null,
+      departmentId: owner.departmentId,
+      agentId: owner.agentId,
+      mismatchId: m.id,
+      inputHandoffIds: [h.id],
+    })
+  }
+
+  private onMismatchTriage(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): void {
+    step.status = 'done'
+    const m = c.mismatches.find((x) => x.id === step.mismatchId)
+    if (!m || m.status !== 'triage') return
+    const cls = d.classification ?? 'unclear'
+    m.classification = cls
+    const h = this.addHandoff(c, {
+      kind: 'mismatch',
+      from: this.stepParty(step),
+      to:
+        cls === 'doc-wrong'
+          ? this.deptParty(m.reportedBy.departmentId, m.reportedBy.agentId)
+          : cls === 'impl-wrong'
+            ? this.splitParty(c, cfg)
+            : USER,
+      ...this.fromDeliverable(d),
+      decision: 'pass',
+      runId: run.id,
+      attachments: [
+        this.runAttachment(run),
+        { kind: 'handoff', ref: m.handoffId, label: '文件部門的回報' },
+      ],
+    })
+    const owner = this.deptName(cfg, step.departmentId)
+    const label = { 'doc-wrong': '文件寫錯了', 'impl-wrong': '做出來的不對', unclear: '判斷不了' }[
+      cls
+    ]
+    this.note(c, 'mismatch.classified', `「${owner}」判斷「${m.document}」：${label}`, {
+      handoffId: h.id,
+      stepId: step.id,
+    })
+    if (cls === 'doc-wrong') return this.startDocFix(c, cfg, m, [m.handoffId, h.id])
+    if (cls === 'impl-wrong' && this.startDevFix(c, cfg, m, [m.handoffId, h.id])) return
+    this.askMismatch(c, cfg, m, cls === 'impl-wrong')
+  }
+
+  private afterMismatchAnswer(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    q: CaseQuestion,
+    choice: QuestionChoice | undefined,
+    answer: Handoff,
+  ): void {
+    const m = c.mismatches.find((x) => x.id === q.note)
+    if (!m || m.status !== 'asked-user') return
+    if (choice?.id === 'doc-fix') return this.startDocFix(c, cfg, m, [m.handoffId, answer.id])
+    if (choice?.id === 'dev-fix' && this.startDevFix(c, cfg, m, [m.handoffId, answer.id])) return
+    // 文字指示：帶著使用者的回答請專案經理再判斷一次
+    m.status = 'triage'
+    const owner = this.ownerRef(cfg)
+    this.createStep(c, {
+      kind: 'mismatch-triage',
+      flowId: null,
+      departmentId: owner.departmentId,
+      agentId: owner.agentId,
+      mismatchId: m.id,
+      inputHandoffIds: [m.handoffId, answer.id],
+    })
+  }
+
+  private startDocFix(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    m: CaseMismatch,
+    inputs: string[],
+  ): void {
+    const docs = findDepartment(cfg.departments, m.reportedBy.departmentId)
+    if (!docs) return
+    m.status = 'doc-fix'
+    this.createStep(c, {
+      kind: 'doc-fix',
+      flowId: null,
+      departmentId: docs.id,
+      agentId: m.reportedBy.agentId,
+      mismatchId: m.id,
+      inputHandoffIds: inputs,
+    })
+    this.note(c, 'mismatch.doc-fix', `請「${docs.name}」修正文件：${m.document}`)
+  }
+
+  /** 實作錯了：開新的工作項目給開發（之後照常驗證、審查）；流程上沒有拆工作項目的節點就回 false */
+  private startDevFix(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    m: CaseMismatch,
+    inputs: string[],
+  ): boolean {
+    const flow = findFlow(cfg.flows, c.flowId)
+    const st = flow ? splitTarget(flow) : null
+    if (!flow || !st) return false
+    void this.reopenForNewWork(c, flow, `文件對不上（${m.document}）要修正實作`)
+    const item = this.addWorkItem(
+      c,
+      {
+        id: this.uniqueWorkItemId(c, `wi-${c.workItems.length + 1}`),
+        title: `文件對不上：${m.document}`.slice(0, 200),
+        doneWhen: `做出來的要跟文件一致：${m.says}`.slice(0, 4000),
+      },
+      false,
+      'mismatch',
+    )
+    m.status = 'dev-fix'
+    m.workItemId = item.id
+    const wo = this.addHandoff(c, {
+      kind: 'work-order',
+      from: this.nodeParty(st.split),
+      to: this.nodeParty(st.target),
+      done: `工作單：${item.title}`,
+      sections: [
+        { title: '做什麼', body: `文件寫「${m.says}」，實際是「${m.reality}」，照文件修正實作` },
+        { title: '交給誰', body: this.deptName(cfg, st.target.department) },
+        { title: '什麼時候算做完', body: item.doneWhen },
+      ],
+      workItemId: item.id,
+      attachments: [{ kind: 'handoff', ref: m.handoffId, label: '文件部門的回報' }],
+    })
+    this.copyToDocs(c, cfg, wo)
+    this.createStep(c, {
+      kind: 'main',
+      flowId: flow.id,
+      node: st.target,
+      workItemId: item.id,
+      inputHandoffIds: [...inputs, wo.id],
+    })
+    this.note(
+      c,
+      'mismatch.dev-fix',
+      `開新的工作項目「${item.title}」給「${this.deptName(cfg, st.target.department)}」修正實作（之後照常驗證、審查）`,
+      { handoffId: wo.id },
+    )
+    return true
+  }
+
+  private askMismatch(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    m: CaseMismatch,
+    devFixImpossible: boolean,
+  ): void {
+    m.status = 'asked-user'
+    const flow = findFlow(cfg.flows, c.flowId)
+    const canDev = flow ? splitTarget(flow) !== null : false
+    const choices: QuestionChoice[] = [
+      { id: 'doc-fix', label: '文件寫錯了，請文件部門改', agentId: null },
+      ...(canDev
+        ? [{ id: 'dev-fix' as const, label: '做出來的不對，開工作項目給開發修', agentId: null }]
+        : []),
+      { id: 'instruct', label: '文字指示（寫在回答裡，專案經理再判斷）', agentId: null },
+    ]
+    const q = this.openQuestion(c, cfg, {
+      kind: 'mismatch',
+      askedBy: this.ownerRef(cfg),
+      via: null,
+      text: `文件部門發現「${m.document}」跟實際對不上：文件寫「${m.says}」，實際是「${m.reality}」${m.evidence ? `（證據：${m.evidence}）` : ''}。${devFixImpossible ? '專案經理判斷是實作錯，但現在的流程還沒有可以開工作項目的地方。' : '專案經理判斷不了。'}要怎麼處理？`,
+      stepId: null,
+      workItemId: null,
+      note: m.id,
+      choices,
+    })
+    m.questionId = q.id
+  }
+
+  private resolveMismatch(
+    c: FlowCase,
+    m: CaseMismatch,
+    resolution: string,
+    handoffId: string | null,
+  ): void {
+    m.status = 'resolved'
+    m.resolution = resolution
+    m.resolvedAt = this.iso()
+    this.note(c, 'mismatch.resolved', `文件對不上「${m.document}」處理完：${resolution}`, {
+      handoffId,
+    })
+  }
+
+  private splitParty(c: FlowCase, cfg: FlowCompanyConfig): HandoffParty {
+    const flow = findFlow(cfg.flows, c.flowId)
+    const st = flow ? splitTarget(flow) : null
+    return st ? this.nodeParty(st.target) : this.ownerParty(cfg)
   }
 
   private onReply(
@@ -1066,17 +1927,211 @@ export class FlowEngine {
     })
     if (n >= this.o.settings.maxRejects) {
       c.rejectCounts[key] = 0
+      // 專案經理決定：公司政策允許、部門裡有同職能的其他 agent、這件事還沒改派過 → 先改派；否則找使用者
+      const alt = this.autoReassignTarget(c, cfg, s, key)
+      if (alt) {
+        this.reassign(
+          c,
+          cfg,
+          s,
+          alt.id,
+          'reject',
+          `${subject}被退件 ${n} 次（最後一次：${reason}）`,
+        )
+        return
+      }
       s.status = 'held'
       this.openQuestion(c, cfg, {
         kind: 'escalation-reject',
         askedBy: this.ownerRef(cfg),
         via: null,
-        text: `${subject}已經被退件 ${n} 次（最後一次：${reason}）。要怎麼處理？你的回答會交給「${targetName}」繼續`,
+        text: `${subject}已經被退件 ${n} 次（最後一次：${reason}）。要怎麼處理？可以選改派、用新對話重做、取消這個工作項目，或寫文字指示交給「${targetName}」繼續`,
         stepId: s.id,
         workItemId,
         note: key,
+        choices: this.escalationChoices(c, cfg, s),
       })
     }
+  }
+
+  /* ───────── 改派（退件太多次、卡太久） ───────── */
+
+  /** 退件／卡住的計數 key：工作項目 id，或 `flow:<流程 id>` */
+  private escalationKey(s: FlowStep): string {
+    return s.workItemId ?? `flow:${s.flowId ?? ''}`
+  }
+
+  /** 這一步原本是（或會是）哪個 agent 做 */
+  private currentAgentOf(c: FlowCase, cfg: FlowCompanyConfig, s: FlowStep): string | null {
+    if (s.agentId) return s.agentId
+    const prev = c.steps
+      .filter(
+        (x) =>
+          x.id !== s.id &&
+          x.departmentId === s.departmentId &&
+          x.workItemId === s.workItemId &&
+          x.agentId &&
+          x.runIds.length > 0,
+      )
+      .at(-1)
+    return prev?.agentId ?? this.firstAgentId(cfg, s.departmentId)
+  }
+
+  /** 同部門、同職能（skill 標籤相同）的其他 agent；沒有標籤的 agent 不互相改派（例如資料蒐集部兩個不同角色） */
+  private alternativeAgents(
+    cfg: FlowCompanyConfig,
+    departmentId: string,
+    agentId: string | null,
+  ): AgentConfig[] {
+    const dept = findDepartment(cfg.departments, departmentId)
+    const cur = dept?.agents.find((a) => a.id === agentId)
+    if (!dept || !cur?.skill) return []
+    return dept.agents.filter((a) => a.id !== cur.id && a.skill === cur.skill)
+  }
+
+  /** 照公司政策，退件太多／卡太久時能不能自動改派；能的話回傳改派對象（優先挑沒在忙的） */
+  private autoReassignTarget(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    s: FlowStep,
+    key: string,
+  ): AgentConfig | null {
+    if (cfg.company.settings.escalationPolicy === 'ask-user') return null
+    if (c.reassignments.some((r) => r.key === key && r.departmentId === s.departmentId)) return null
+    const alts = this.alternativeAgents(cfg, s.departmentId, this.currentAgentOf(c, cfg, s))
+    if (alts.length === 0) return null
+    return (
+      alts.find(
+        (a) =>
+          !this.o.manager.hasActiveRun({
+            companyId: c.companyId,
+            departmentId: s.departmentId,
+            agentId: a.id,
+          }),
+      ) ?? alts[0]!
+    )
+  }
+
+  /** 把這一步改派給同部門另一個 agent：全新對話，提示裡帶這個工作項目完整的交接歷史 */
+  private reassign(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    s: FlowStep,
+    toAgentId: string,
+    trigger: Reassignment['trigger'],
+    reason: string,
+  ): void {
+    const from = this.currentAgentOf(c, cfg, s)
+    const dept = findDepartment(cfg.departments, s.departmentId)
+    const toName = dept?.agents.find((a) => a.id === toAgentId)?.name ?? toAgentId
+    const fromName = dept?.agents.find((a) => a.id === from)?.name ?? from ?? '?'
+    const owner = this.ownerParty(cfg)
+    const h = this.addHandoff(c, {
+      kind: 'reassign',
+      from: owner,
+      to: this.deptParty(s.departmentId, toAgentId, s.nodeId),
+      done: `專案經理改派：「${fromName}」→「${toName}」。原因：${reason}`,
+      notes:
+        '你是新接手的人，沒有之前的對話記憶；下面附上這件事完整的交接歷史（含每次退件原因），請讀完再做',
+      workItemId: s.workItemId,
+    })
+    const key = this.escalationKey(s)
+    const r: Reassignment = {
+      id: this.nextId(c, 'ra'),
+      at: this.iso(),
+      departmentId: s.departmentId,
+      fromAgentId: from,
+      toAgentId,
+      workItemId: s.workItemId,
+      key,
+      trigger,
+      reason: reason.slice(0, 4000),
+      stepId: s.id,
+      handoffId: h.id,
+    }
+    c.reassignments.push(r)
+    c.rejectCounts[key] = 0
+    s.agentId = toAgentId
+    s.fullHistory = true
+    s.inputHandoffIds.push(h.id)
+    s.updatedAt = this.iso()
+    this.note(
+      c,
+      'step.reassigned',
+      `「${this.deptName(cfg, owner.departmentId ?? '')}」把「${this.deptName(cfg, s.departmentId)}」${this.itemLabel(c, s.workItemId)}從「${fromName}」改派給「${toName}」（${trigger === 'user' ? '你選的' : trigger === 'stuck' ? '卡太久' : '退件太多次'}）：用新的對話、帶完整交接歷史`,
+      { handoffId: h.id, stepId: s.id },
+    )
+  }
+
+  /** 找使用者時給的選項：改派（有同職能的人才有）／用新對話重做／取消這個工作項目／文字指示 */
+  private escalationChoices(c: FlowCase, cfg: FlowCompanyConfig, s: FlowStep): QuestionChoice[] {
+    const cur = this.currentAgentOf(c, cfg, s)
+    return [
+      ...this.alternativeAgents(cfg, s.departmentId, cur).map((a) => ({
+        id: 'reassign' as const,
+        label: `改派給「${a.name}」（${a.id}）`,
+        agentId: a.id,
+      })),
+      { id: 'restart', label: '用新的對話重做', agentId: null },
+      ...(s.workItemId
+        ? [{ id: 'cancel-item' as const, label: '取消這個工作項目', agentId: null }]
+        : []),
+      { id: 'instruct', label: '文字指示（寫在回答裡）', agentId: null },
+    ]
+  }
+
+  /** 取消一個工作項目：停掉它所有進行中的工作；其他工作項目都做完就照常彙整回報 */
+  private async cancelWorkItem(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    workItemId: string,
+    reason: string,
+  ): Promise<void> {
+    const item = c.workItems.find((w) => w.id === workItemId)
+    if (!item) return
+    for (const s of c.steps) {
+      if (s.workItemId === workItemId) await this.cancelStep(c, s, reason)
+    }
+    item.status = 'cancelled'
+    item.updatedAt = this.iso()
+    this.note(c, 'work-item.cancelled', `工作項目「${item.title}」取消：${reason}`)
+    const flow = findFlow(cfg.flows, c.flowId)
+    const join = flow ? joinNode(flow) : undefined
+    if (flow && join) this.maybeJoin(c, cfg, flow, join)
+  }
+
+  /**
+   * 停掉一個步驟（案件取消、需求變更、取消工作項目）：正在跑的請 runner 結束、等使用者的工作取消，
+   * 它發出去還沒交回的查詢單一起停，它的問題標成取消。狀態馬上改，runner 之後自己結束。
+   */
+  private async cancelStep(c: FlowCase, s: FlowStep, reason: string): Promise<void> {
+    if (s.status === 'done' || s.status === 'cancelled') return
+    const cancels: string[] = []
+    if (s.currentRunId) {
+      const run = this.o.manager.peekRun(s.currentRunId)
+      if (
+        run &&
+        run.status !== 'succeeded' &&
+        run.status !== 'failed' &&
+        run.status !== 'cancelled'
+      ) {
+        cancels.push(s.currentRunId)
+      }
+    }
+    // waiting_user 的工作也要取消（清掉 agent 的「等你回答」）
+    const last = s.runIds.at(-1)
+    if (s.status === 'waiting_user' && last && !cancels.includes(last)) cancels.push(last)
+    s.status = 'cancelled'
+    s.updatedAt = this.iso()
+    for (const q of c.questions.filter((x) => x.status === 'open' && x.stepId === s.id)) {
+      q.status = 'cancelled'
+      q.note = reason.slice(0, 2000)
+      this.o.bus.publish({ type: 'question.updated', question: { ...q } })
+    }
+    const children = c.steps.filter((x) => x.parentStepId === s.id)
+    await Promise.all(cancels.map((id) => this.o.manager.cancelRun(id).catch(() => undefined)))
+    for (const ch of children) await this.cancelStep(c, ch, reason)
+    this.touch(c)
   }
 
   private onPass(
@@ -1246,8 +2301,24 @@ export class FlowEngine {
       item.status = 'done'
       item.updatedAt = this.iso()
       this.note(c, 'work-item.done', `工作項目「${item.title}」各關都過了`)
+      for (const m of c.mismatches) {
+        if (m.workItemId === item.id && m.status === 'dev-fix') {
+          this.resolveMismatch(c, m, `工作項目「${item.title}」修正完成（已驗證、審查）`, null)
+        }
+      }
     }
+    this.maybeJoin(c, cfg, flow, join)
+  }
+
+  /** 所有（沒取消的）工作項目都做完、匯合節點還沒在做：派一次匯合（彙整回報） */
+  private maybeJoin(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    join: DepartmentNode,
+  ): void {
     const items = c.workItems.filter((w) => w.status !== 'cancelled')
+    if (items.length === 0) return
     if (items.some((w) => w.status !== 'done')) return
     const active = c.steps.some(
       (s) =>
@@ -1300,6 +2371,8 @@ export class FlowEngine {
       chosenOptionId: null,
       comment: null,
       auto: false,
+      changeRequestId: null,
+      detail: null,
       createdAt: this.iso(),
       resolvedAt: null,
       lastReminderAt: null,
@@ -1419,6 +2492,8 @@ export class FlowEngine {
       chosenOptionId: null,
       comment: null,
       auto: false,
+      changeRequestId: null,
+      detail: null,
       createdAt: this.iso(),
       resolvedAt: null,
       lastReminderAt: null,
@@ -1584,7 +2659,22 @@ export class FlowEngine {
     node: FlowNode | undefined,
   ): string {
     if (s.kind === 'copy')
-      return '把收到的各關交付更新進交接文件、進度紀錄、操作說明（每份附白話摘要）'
+      return '把收到的各關交付更新進交接文件、進度紀錄、操作說明（每份附白話摘要）；檢查文件跟實際有沒有對不上，有就填 mismatches（哪份文件、文件寫什麼、實際是什麼、證據）'
+    if (s.kind === 'change-draft') {
+      const cr = c.changeRequests.find((x) => x.id === s.changeRequestId)
+      return `使用者中途改需求：「${cr?.change ?? ''}」${cr?.reason ? `（為什麼：${cr.reason}）` : ''}。更新需求文件（在「版本紀錄」寫哪天、為什麼改、改了什麼），交給專案經理評估影響`
+    }
+    if (s.kind === 'change-impact') {
+      return '評估需求變更的影響：哪些已做的要重做（affectedWorkItemIds 用工作項目 id）、多花多少時間與費用，填在 impact；使用者看了才決定要不要改'
+    }
+    if (s.kind === 'mismatch-triage') {
+      const m = c.mismatches.find((x) => x.id === s.mismatchId)
+      return `文件部門回報「${m?.document ?? ''}」跟實際對不上：判斷是文件寫錯（doc-wrong）、做出來的不對（impl-wrong），還是判斷不了要問使用者（unclear），填在 classification`
+    }
+    if (s.kind === 'doc-fix') {
+      const m = c.mismatches.find((x) => x.id === s.mismatchId)
+      return `照專案經理的判斷修正文件「${m?.document ?? ''}」：文件寫「${m?.says ?? ''}」，實際是「${m?.reality ?? ''}」`
+    }
     if (s.kind === 'request') {
       const parent = c.steps.find((x) => x.id === s.parentStepId)
       const req = c.handoffs.find((h) => h.id === s.inputHandoffIds[0])?.requests[0]
@@ -1599,6 +2689,22 @@ export class FlowEngine {
   /** 這一步要讀的交接單：觸發它的那幾份，加上案件裡交給這個部門（同一工作項目）的最近幾份與確認過的規劃書 */
   private contextFor(c: FlowCase, s: FlowStep): Handoff[] {
     const ids = new Set(s.inputHandoffIds)
+    if (s.fullHistory) {
+      // 改派：新接手的 agent 沒有之前的記憶，帶這件事（同一工作項目／同一階段）完整的交接歷史
+      const all = c.handoffs.filter(
+        (h) =>
+          h.workItemId === s.workItemId &&
+          h.kind !== 'copy' &&
+          h.kind !== 'docs' &&
+          (s.workItemId !== null ||
+            ids.has(h.id) ||
+            h.to.departmentId === s.departmentId ||
+            h.from.departmentId === s.departmentId),
+      )
+      for (const h of all) ids.add(h.id)
+      if (c.approvedPlanHandoffId) ids.add(c.approvedPlanHandoffId)
+      return c.handoffs.filter((h) => ids.has(h.id))
+    }
     if (s.kind === 'main') {
       const related = c.handoffs.filter(
         (h) =>
@@ -1626,20 +2732,30 @@ export class FlowEngine {
     agentId: string,
   ): { fake: Record<string, unknown>; countKey: string } {
     const script = c.fake ?? fakeCaseScriptSchema.parse({})
-    const countKey = `${s.departmentId}|${s.workItemId ?? ''}`
+    // 主線、請求、副本照舊算次數；需求變更、文件對不上這些另外算（不影響原本劇本的 nth）
+    const countKey =
+      s.kind === 'main' || s.kind === 'request' || s.kind === 'copy'
+        ? `${s.departmentId}|${s.workItemId ?? ''}`
+        : `${s.departmentId}|${s.workItemId ?? ''}|${s.kind}`
     const nth = (c.dispatchCounts[countKey] ?? 0) + 1
     const wiIndex = s.workItemId
       ? c.workItems.findIndex((w) => w.id === s.workItemId) + 1
       : undefined
     const rule = script.rules.find(
-      (r) =>
+      (r, i) =>
         r.department === s.departmentId &&
         (!r.agent || r.agent === agentId) &&
         (r.nth === undefined || r.nth === nth) &&
         (r.workItem === undefined || r.workItem === wiIndex) &&
         (r.when !== 'needsUi' || c.needsUi) &&
-        (r.stepKind ? r.stepKind === s.kind : s.kind !== 'copy'),
+        (!r.flow || r.flow === c.flowId) &&
+        (!r.once || !c.dispatchCounts[`rule#${i}`]) &&
+        (r.stepKind ? r.stepKind === s.kind : s.kind === 'main' || s.kind === 'request'),
     )
+    if (rule?.once) {
+      const i = script.rules.indexOf(rule)
+      c.dispatchCounts[`rule#${i}`] = 1
+    }
     const item = s.workItemId ? c.workItems.find((w) => w.id === s.workItemId) : undefined
     const result: FakeResultSpec = {
       decision: rule?.decision ?? 'pass',
@@ -1671,6 +2787,15 @@ export class FlowEngine {
       const plan = c.handoffs.find((h) => h.id === c.approvedPlanHandoffId)
       if (plan) result.workItems = plan.workItems
     }
+    if (rule?.mismatches) result.mismatches = rule.mismatches
+    if (s.kind === 'change-draft') {
+      const cr = c.changeRequests.find((x) => x.id === s.changeRequestId)
+      if (cr) result.context = `依需求變更更新：${cr.change}`
+    }
+    if (s.kind === 'change-impact') {
+      result.impact = this.fakeImpact(c, rule?.impact)
+    }
+    if (s.kind === 'mismatch-triage') result.classification = rule?.classify ?? 'doc-wrong'
     return {
       fake: {
         outcome: rule?.fail ? 'fail' : 'success',
@@ -1679,6 +2804,39 @@ export class FlowEngine {
         result,
       },
       countKey,
+    }
+  }
+
+  /** 假的影響評估：圖 1 是回到規劃重做；圖 2 是劇本指定（或全部）的工作項目重做 */
+  private fakeImpact(
+    c: FlowCase,
+    spec:
+      | {
+          workItems?: number[] | undefined
+          hours: number
+          cost: number
+          summary?: string | undefined
+        }
+      | undefined,
+  ): ImpactAssessment {
+    const live = c.workItems.filter((w) => w.status !== 'cancelled')
+    const picked = spec?.workItems
+      ? spec.workItems
+          .map((n) => c.workItems[n - 1])
+          .filter((w): w is WorkItem => w !== undefined && w.status !== 'cancelled')
+      : live
+    const n = Math.max(1, picked.length)
+    return {
+      summary:
+        spec?.summary ??
+        (live.length === 0
+          ? '還在需求到規劃階段：規劃書要依新版需求重做、再給你確認'
+          : `${picked.length} 個工作項目要重做，其他照常`),
+      affectedWorkItemIds: picked.map((w) => w.id),
+      redo: live.length === 0 ? ['規劃書依新版需求重做'] : picked.map((w) => w.title),
+      extraHours: spec ? spec.hours : 4 * n,
+      extraCost: spec ? spec.cost : 2000 * n,
+      currency: 'TWD',
     }
   }
 
@@ -1726,7 +2884,9 @@ export class FlowEngine {
             question:
               g.kind === 'plan'
                 ? `請確認案件「${c.title}」的規劃書`
-                : `請確認案件「${c.title}」可以結案`,
+                : g.kind === 'change'
+                  ? `請決定案件「${c.title}」的需求變更`
+                  : `請確認案件「${c.title}」可以結案`,
             waitingFor: null,
           })
         }
@@ -1947,6 +3107,7 @@ export class FlowEngine {
     c: FlowCase,
     spec: { id: string; title: string; doneWhen: string },
     fromUserReturn: boolean,
+    source: WorkItem['source'] = fromUserReturn ? 'user-return' : 'plan',
   ): WorkItem {
     const time = this.iso()
     const item: WorkItem = {
@@ -1956,6 +3117,8 @@ export class FlowEngine {
       status: 'open',
       rejects: 0,
       fromUserReturn,
+      source,
+      redoCount: 0,
       createdAt: time,
       updatedAt: time,
     }
@@ -1984,18 +3147,28 @@ export class FlowEngine {
       workItemId?: string | null
       parentStepId?: string | null
       requestKind?: FlowStep['requestKind']
+      changeRequestId?: string | null
+      mismatchId?: string | null
       inputHandoffIds: string[]
     },
   ): FlowStep {
     const time = this.iso()
+    const departmentId = init.node?.department ?? init.departmentId ?? ''
+    const workItemId = init.workItemId ?? null
+    // 改派過的事（同部門、同工作項目）之後都交給改派後的 agent
+    const key = workItemId ?? `flow:${init.flowId ?? ''}`
+    const reassigned =
+      init.kind === 'main' && !init.node?.agent
+        ? c.reassignments.filter((r) => r.departmentId === departmentId && r.key === key).at(-1)
+        : undefined
     const s: FlowStep = {
       id: this.nextId(c, 's'),
       kind: init.kind,
       flowId: init.flowId,
       nodeId: init.node?.id ?? init.nodeId ?? null,
-      departmentId: init.node?.department ?? init.departmentId ?? '',
-      agentId: init.node?.agent ?? init.agentId ?? null,
-      workItemId: init.workItemId ?? null,
+      departmentId,
+      agentId: init.node?.agent ?? reassigned?.toAgentId ?? init.agentId ?? null,
+      workItemId,
       parentStepId: init.parentStepId ?? null,
       requestKind: init.requestKind ?? null,
       inputHandoffIds: [...init.inputHandoffIds],
@@ -2005,6 +3178,9 @@ export class FlowEngine {
       waitingForStepIds: [],
       stuckEscalatedRunId: null,
       redispatchAfterCancel: false,
+      changeRequestId: init.changeRequestId ?? null,
+      mismatchId: init.mismatchId ?? null,
+      fullHistory: false,
       createdAt: time,
       updatedAt: time,
     }
@@ -2024,6 +3200,7 @@ export class FlowEngine {
       stepId: string | null
       workItemId: string | null
       note: string | null
+      choices?: QuestionChoice[]
     },
   ): CaseQuestion {
     const q: CaseQuestion = {
@@ -2031,6 +3208,8 @@ export class FlowEngine {
       caseId: c.id,
       companyId: c.companyId,
       ...init,
+      choices: init.choices ?? [],
+      choice: null,
       text: init.text.slice(0, 4000),
       status: 'open',
       answer: null,
@@ -2052,7 +3231,9 @@ export class FlowEngine {
           ? `退件太多次，「${who}」找你`
           : init.kind === 'escalation-stuck'
             ? `有部門卡住，「${who}」找你`
-            : `工作沒完成，「${who}」找你`
+            : init.kind === 'mismatch'
+              ? `文件與實際對不上，「${who}」判斷不了，找你`
+              : `工作沒完成，「${who}」找你`
     this.note(c, 'question.opened', `${label}：${q.text}`, { questionId: q.id })
     return q
   }
@@ -2079,4 +3260,37 @@ export class FlowEngine {
     this.touch(c)
     this.o.bus.publish({ type: 'case.timeline', caseId: c.id, companyId: c.companyId, entry })
   }
+}
+
+/** 需求文件兩個版本差在哪（比段落與三段） */
+export function diffSummary(
+  base: Handoff | undefined,
+  next: Handoff,
+  baseVersion: number | null,
+): string {
+  if (!base) return '第一版'
+  const map = (h: Handoff) =>
+    new Map<string, string>([
+      ['做了什麼', h.done],
+      ['還缺什麼', h.missing],
+      ['要注意什麼', h.notes],
+      ...h.sections.map((x) => [x.title, x.body] as [string, string]),
+    ])
+  const a = map(base)
+  const b = map(next)
+  const changed: string[] = []
+  const added: string[] = []
+  const removed: string[] = []
+  for (const [k, v] of b) {
+    if (!a.has(k)) added.push(k)
+    else if (a.get(k) !== v) changed.push(k)
+  }
+  for (const k of a.keys()) if (!b.has(k)) removed.push(k)
+  const parts = [
+    changed.length > 0 ? `改了：${changed.join('、')}` : null,
+    added.length > 0 ? `新增：${added.join('、')}` : null,
+    removed.length > 0 ? `拿掉：${removed.join('、')}` : null,
+  ].filter((x): x is string => x !== null)
+  const vs = baseVersion ? `跟 v${baseVersion} 比` : '跟上一版比'
+  return parts.length > 0 ? `${vs}，${parts.join('；')}` : `${vs}內容沒有變`
 }

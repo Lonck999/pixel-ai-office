@@ -2,9 +2,12 @@ import { z } from 'zod'
 import { idSchema } from './common.ts'
 import {
   HANDOFF_DECISIONS,
+  MISMATCH_CLASSIFICATIONS,
   REQUEST_KINDS,
   deliverableSectionSchema,
   handoffRequestSchema,
+  impactAssessmentSchema,
+  mismatchReportSchema,
   planOptionSchema,
   workItemSpecSchema,
 } from './handoff.ts'
@@ -36,7 +39,8 @@ export type HandoffParty = z.infer<typeof handoffPartySchema>
  * handoff = 交下一關；reject = 退件；request = 查詢單／討論／技能需求單；reply = 查詢的回覆；
  * notify = 通知；copy = 給文件部門的副本；question = 問使用者；answer = 使用者的回答；
  * relay = 專案經理轉達；gate = 使用者在確認關卡的決定；work-order = 專案經理給開發的工作單；
- * docs = 文件部門更新文件
+ * docs = 文件部門更新文件；change-request = 使用者中途改需求；impact = 專案經理的影響評估；
+ * reassign = 專案經理改派給同部門另一個 agent；mismatch = 文件部門回報文件與實際對不上（與專案經理的處理）
  */
 export const HANDOFF_KINDS = [
   'handoff',
@@ -51,6 +55,10 @@ export const HANDOFF_KINDS = [
   'gate',
   'work-order',
   'docs',
+  'change-request',
+  'impact',
+  'reassign',
+  'mismatch',
 ] as const
 export type HandoffKind = (typeof HANDOFF_KINDS)[number]
 
@@ -112,6 +120,10 @@ export const workItemSchema = z
     rejects: z.number().int().min(0),
     /** 結案前使用者試用發現問題而加的 */
     fromUserReturn: z.boolean(),
+    /** 從哪裡來：plan = 規劃書；user-return = 結案前使用者回報；mismatch = 文件部門發現實作與文件對不上 */
+    source: z.enum(['plan', 'user-return', 'mismatch']).default('plan'),
+    /** 因為需求變更重做過幾次 */
+    redoCount: z.number().int().min(0).default(0),
     createdAt: iso,
     updatedAt: iso,
   })
@@ -123,8 +135,20 @@ export type WorkItem = z.infer<typeof workItemSchema>
  * - main：流程圖上的主線節點
  * - request：別的部門發的查詢單／討論／技能需求單（做完交回發出的部門）
  * - copy：給文件部門的副本
+ * - change-draft：需求變更，負責需求文件的部門更新需求文件
+ * - change-impact：需求變更，案件負責部門（專案經理）評估影響
+ * - mismatch-triage：文件與實際對不上，案件負責部門判斷是文件錯還是實作錯
+ * - doc-fix：文件部門照專案經理的判斷修正文件
  */
-export const STEP_KINDS = ['main', 'request', 'copy'] as const
+export const STEP_KINDS = [
+  'main',
+  'request',
+  'copy',
+  'change-draft',
+  'change-impact',
+  'mismatch-triage',
+  'doc-fix',
+] as const
 export type StepKind = (typeof STEP_KINDS)[number]
 
 /**
@@ -167,6 +191,12 @@ export const flowStepSchema = z
     stuckEscalatedRunId: z.string().nullable(),
     /** 使用者回答卡住的問題後：取消正在跑的 run，取消完重派 */
     redispatchAfterCancel: z.boolean(),
+    /** 需求變更步驟對應的變更單 */
+    changeRequestId: z.string().nullable().default(null),
+    /** 文件與實際對不上的步驟對應的回報 */
+    mismatchId: z.string().nullable().default(null),
+    /** 改派後的第一次：提示裡帶這個工作項目完整的交接歷史（不只最近幾份） */
+    fullHistory: z.boolean().default(false),
     createdAt: iso,
     updatedAt: iso,
   })
@@ -178,12 +208,44 @@ export type FlowStep = z.infer<typeof flowStepSchema>
 /**
  * 問題種類：
  * agent = 部門的問題（需求部門直接問；其他部門由專案經理轉）；
- * escalation-reject = 同一項退件太多次；escalation-stuck = 卡住太久；failure = 工作失敗或沒照格式交付
+ * escalation-reject = 同一項退件太多次；escalation-stuck = 卡住太久；failure = 工作失敗或沒照格式交付；
+ * mismatch = 文件與實際對不上，專案經理判斷不了
  */
-export const QUESTION_KINDS = ['agent', 'escalation-reject', 'escalation-stuck', 'failure'] as const
+export const QUESTION_KINDS = [
+  'agent',
+  'escalation-reject',
+  'escalation-stuck',
+  'failure',
+  'mismatch',
+] as const
 export type QuestionKind = (typeof QUESTION_KINDS)[number]
 export const QUESTION_STATUSES = ['open', 'answered', 'resolved', 'cancelled'] as const
 export type QuestionStatus = (typeof QUESTION_STATUSES)[number]
+
+/**
+ * 問題的選項（使用者可以直接點）：
+ * reassign = 改派給同部門另一個同職能的 agent；restart = 用新對話重做；
+ * cancel-item = 取消這個工作項目；instruct = 文字指示（寫在 answer）；
+ * doc-fix = 文件錯了，請文件部門改；dev-fix = 實作錯了，開工作項目給開發
+ */
+export const QUESTION_CHOICE_IDS = [
+  'reassign',
+  'restart',
+  'cancel-item',
+  'instruct',
+  'doc-fix',
+  'dev-fix',
+] as const
+export type QuestionChoiceId = (typeof QUESTION_CHOICE_IDS)[number]
+export const questionChoiceSchema = z
+  .object({
+    id: z.enum(QUESTION_CHOICE_IDS),
+    label: z.string().min(1).max(200),
+    /** reassign：改派給哪個 agent */
+    agentId: idSchema.nullable().default(null),
+  })
+  .strict()
+export type QuestionChoice = z.infer<typeof questionChoiceSchema>
 
 export const caseQuestionSchema = z
   .object({
@@ -202,6 +264,10 @@ export const caseQuestionSchema = z
     workItemId: idSchema.nullable(),
     /** 回答後要接著做的事的補充（例如退件要送回哪個部門） */
     note: text(2000).nullable(),
+    /** 使用者可以直接點的選項（沒有就是單純回答文字） */
+    choices: z.array(questionChoiceSchema).default([]),
+    /** 使用者選了哪個 */
+    choice: z.enum(QUESTION_CHOICE_IDS).nullable().default(null),
     createdAt: iso,
     answeredAt: iso.nullable(),
     lastReminderAt: iso.nullable(),
@@ -210,8 +276,8 @@ export const caseQuestionSchema = z
   .strict()
 export type CaseQuestion = z.infer<typeof caseQuestionSchema>
 
-/** 確認關卡：plan = 規劃書確認（userGate）；close = 結案確認 */
-export const GATE_KINDS = ['plan', 'close'] as const
+/** 確認關卡：plan = 規劃書確認（userGate）；close = 結案確認；change = 需求變更（看過影響評估才改） */
+export const GATE_KINDS = ['plan', 'close', 'change'] as const
 export const GATE_STATUSES = ['open', 'approved', 'returned', 'cancelled'] as const
 export const caseGateSchema = z
   .object({
@@ -229,6 +295,10 @@ export const caseGateSchema = z
     comment: text(20_000).nullable(),
     /** 公司設定不用確認時自動通過 */
     auto: z.boolean(),
+    /** change 關卡：對應的變更單 */
+    changeRequestId: z.string().nullable().default(null),
+    /** 給使用者看的說明（例如影響評估摘要） */
+    detail: text(8000).nullable().default(null),
     createdAt: iso,
     resolvedAt: iso.nullable(),
     lastReminderAt: iso.nullable(),
@@ -268,6 +338,124 @@ export const timelineEntrySchema = z
   .strict()
 export type TimelineEntry = z.infer<typeof timelineEntrySchema>
 
+/* ───────── 需求文件版本、需求變更、改派、文件對不上 ───────── */
+
+/**
+ * 需求文件版本（每次負責需求文件的部門交出需求文件就多一版；需求變更的草稿也算一版，使用者不同意就標 declined）
+ * current = 現在用的；superseded = 被新版取代；proposed = 需求變更的草稿，等使用者點頭；declined = 使用者不同意
+ */
+export const REQUIREMENT_VERSION_STATUSES = [
+  'current',
+  'superseded',
+  'proposed',
+  'declined',
+] as const
+export const requirementVersionSchema = z
+  .object({
+    version: z.number().int().min(1),
+    status: z.enum(REQUIREMENT_VERSION_STATUSES),
+    createdAt: iso,
+    /** 為什麼改（第一版：初版） */
+    reason: text(4000),
+    departmentId: idSchema,
+    agentId: idSchema.nullable(),
+    /** 跟上一個 current 版本比，改了什麼 */
+    diffSummary: text(4000),
+    /** 產生這一版的交接單 */
+    handoffId: z.string(),
+    changeRequestId: z.string().nullable(),
+    /** 使用者點頭／不同意的時間（需求變更才有） */
+    decidedAt: iso.nullable(),
+  })
+  .strict()
+export type RequirementVersion = z.infer<typeof requirementVersionSchema>
+
+/**
+ * 需求變更單：drafting = 需求部門更新需求文件中；assessing = 專案經理評估影響中；
+ * waiting_user = 等使用者點頭；approved／declined = 使用者決定了；cancelled = 案件結束
+ */
+export const CHANGE_REQUEST_STATUSES = [
+  'drafting',
+  'assessing',
+  'waiting_user',
+  'approved',
+  'declined',
+  'cancelled',
+] as const
+export const changeRequestSchema = z
+  .object({
+    id: z.string().min(1).max(100),
+    caseId: z.string().min(1).max(100),
+    /** 使用者要改什麼 */
+    change: text(20_000).min(1),
+    /** 為什麼改 */
+    reason: text(4000),
+    status: z.enum(CHANGE_REQUEST_STATUSES),
+    /** 提出時案件在哪張流程圖 */
+    flowId: idSchema,
+    /** 需求部門的草稿是第幾版 */
+    proposedVersion: z.number().int().min(1).nullable(),
+    impact: impactAssessmentSchema.nullable(),
+    impactHandoffId: z.string().nullable(),
+    gateId: z.string().nullable(),
+    comment: text(20_000).nullable(),
+    createdAt: iso,
+    decidedAt: iso.nullable(),
+  })
+  .strict()
+export type ChangeRequest = z.infer<typeof changeRequestSchema>
+
+/** 改派紀錄：專案經理把某部門的工作從一個 agent 改派給同部門同職能的另一個 agent */
+export const reassignmentSchema = z
+  .object({
+    id: z.string().min(1).max(100),
+    at: iso,
+    departmentId: idSchema,
+    fromAgentId: idSchema.nullable(),
+    toAgentId: idSchema,
+    workItemId: idSchema.nullable(),
+    /** 退件／卡住的計數 key（工作項目 id，或 `flow:<流程 id>`） */
+    key: z.string(),
+    /** reject = 退件太多次；stuck = 卡太久；user = 使用者選改派 */
+    trigger: z.enum(['reject', 'stuck', 'user']),
+    reason: text(4000),
+    stepId: z.string(),
+    handoffId: z.string().nullable(),
+  })
+  .strict()
+export type Reassignment = z.infer<typeof reassignmentSchema>
+
+/**
+ * 文件與實際對不上：triage = 專案經理判斷中；doc-fix = 文件部門改文件中；dev-fix = 開發修正中；
+ * asked-user = 問使用者；resolved = 處理完；cancelled
+ */
+export const MISMATCH_STATUSES = [
+  'triage',
+  'doc-fix',
+  'dev-fix',
+  'asked-user',
+  'resolved',
+  'cancelled',
+] as const
+export const caseMismatchSchema = mismatchReportSchema
+  .extend({
+    id: z.string().min(1).max(100),
+    caseId: z.string().min(1).max(100),
+    status: z.enum(MISMATCH_STATUSES),
+    classification: z.enum(MISMATCH_CLASSIFICATIONS).nullable(),
+    reportedBy: z.object({ departmentId: idSchema, agentId: idSchema.nullable() }).strict(),
+    /** 文件部門回報的那份交接單 */
+    handoffId: z.string(),
+    /** 開發修正時的工作項目 */
+    workItemId: idSchema.nullable(),
+    questionId: z.string().nullable(),
+    resolution: text(4000).nullable(),
+    createdAt: iso,
+    resolvedAt: iso.nullable(),
+  })
+  .strict()
+export type CaseMismatch = z.infer<typeof caseMismatchSchema>
+
 /* ───────── 假 agent 的案件劇本 ───────── */
 
 /** 假劇本的一條規則：第幾次派給某部門（可限定工作項目）時交出什麼 */
@@ -281,8 +469,12 @@ export const fakeRuleSchema = z
     workItem: z.number().int().min(1).optional(),
     /** 只在案件需要畫面時才套用 */
     when: z.enum(['needsUi']).optional(),
-    /** 限定步驟種類（main／request／copy） */
+    /** 限定步驟種類（main／request／copy…）；不填 = 只套用在 main 與 request */
     stepKind: z.enum(STEP_KINDS).optional(),
+    /** 只在案件目前在這張流程圖時套用 */
+    flow: idSchema.optional(),
+    /** 這條規則只套用一次（第一次符合時） */
+    once: z.boolean().optional(),
     decision: z.enum(HANDOFF_DECISIONS).default('pass'),
     rejectReason: text(4000).optional(),
     question: text(4000).optional(),
@@ -292,6 +484,23 @@ export const fakeRuleSchema = z
     options: z.number().int().min(0).max(5).optional(),
     /** 這次 run 失敗（測試用） */
     fail: z.boolean().optional(),
+    /**
+     * 案件負責部門評估需求變更時的假影響評估：workItems = 第幾個工作項目要重做（1 起算；不填 = 全部還沒取消的），
+     * hours／cost = 估計多花的時間與費用
+     */
+    impact: z
+      .object({
+        workItems: z.array(z.number().int().min(1)).max(50).optional(),
+        hours: z.number().min(0).max(100_000).default(4),
+        cost: z.number().min(0).max(100_000_000).default(2000),
+        summary: text(4000).optional(),
+      })
+      .strict()
+      .optional(),
+    /** 文件部門這次回報文件與實際對不上（通常配 stepKind: copy） */
+    mismatches: z.array(mismatchReportSchema).max(20).optional(),
+    /** 案件負責部門判斷文件對不上（stepKind: mismatch-triage）；不填 = doc-wrong */
+    classify: z.enum(MISMATCH_CLASSIFICATIONS).optional(),
   })
   .strict()
 export type FakeRule = z.infer<typeof fakeRuleSchema>
@@ -355,6 +564,14 @@ export const flowCaseSchema = z
     rejectCounts: z.record(z.string(), z.number().int().min(0)),
     /** 每個部門（＋工作項目）被派到幾次（假劇本的 nth 用） */
     dispatchCounts: z.record(z.string(), z.number().int().min(0)),
+    /** 需求文件的版本紀錄（哪天、為什麼改、誰改、改了什麼） */
+    requirementVersions: z.array(requirementVersionSchema).default([]),
+    /** 使用者中途改需求的變更單 */
+    changeRequests: z.array(changeRequestSchema).default([]),
+    /** 改派紀錄 */
+    reassignments: z.array(reassignmentSchema).default([]),
+    /** 文件部門回報的「文件與實際對不上」 */
+    mismatches: z.array(caseMismatchSchema).default([]),
     nextSeq: z.number().int().min(1),
     createdAt: iso,
     updatedAt: iso,
@@ -372,6 +589,8 @@ export interface CaseSummary {
   openQuestions: number
   openGates: number
   workItems: { total: number; done: number }
+  /** 現在用的需求文件版本（還沒有就是 null） */
+  requirementVersion: number | null
   createdAt: string
   updatedAt: string
 }
@@ -386,6 +605,7 @@ export const caseSummarySchema = z
     openQuestions: z.number().int().min(0),
     openGates: z.number().int().min(0),
     workItems: z.object({ total: z.number().int(), done: z.number().int() }).strict(),
+    requirementVersion: z.number().int().nullable(),
     createdAt: iso,
     updatedAt: iso,
   })
@@ -404,6 +624,7 @@ export function summarizeCase(c: FlowCase): CaseSummary {
       total: c.workItems.filter((w) => w.status !== 'cancelled').length,
       done: c.workItems.filter((w) => w.status === 'done').length,
     },
+    requirementVersion: c.requirementVersions.find((v) => v.status === 'current')?.version ?? null,
     createdAt: c.createdAt,
     updatedAt: c.updatedAt,
   }
@@ -456,7 +677,30 @@ export const createCaseRequestSchema = z
 export type CreateCaseRequest = z.input<typeof createCaseRequestSchema>
 
 export const answerQuestionRequestSchema = z
-  .object({ answer: z.string().trim().min(1, { error: '回答不能是空的' }).max(20_000) })
+  .object({
+    answer: z.string().trim().max(20_000).optional(),
+    /** 選問題的選項（escalation、mismatch 問題才有） */
+    choice: z.enum(QUESTION_CHOICE_IDS).optional(),
+    /** choice=reassign 時指定改派給誰（不填用選項裡的） */
+    agentId: idSchema.optional(),
+  })
+  .strict()
+  .refine(
+    (b) =>
+      (b.answer !== undefined && b.answer.length > 0) ||
+      (b.choice !== undefined && b.choice !== 'instruct'),
+    { error: '回答不能是空的', path: ['answer'] },
+  )
+export type AnswerQuestionRequest = z.input<typeof answerQuestionRequestSchema>
+/** 使用者中途改需求 */
+export const changeRequestCreateSchema = z
+  .object({
+    change: z.string().trim().min(1, { error: '要寫想改什麼' }).max(20_000),
+    reason: z.string().trim().max(4000).optional(),
+  })
+  .strict()
+export const decideChangeRequestSchema = z
+  .object({ comment: z.string().trim().max(20_000).optional() })
   .strict()
 export const approvePlanRequestSchema = z
   .object({ optionId: idSchema.optional(), comment: z.string().max(20_000).optional() })
@@ -467,6 +711,11 @@ export const returnRequestSchema = z
 
 export interface CaseResponse {
   case: FlowCase
+}
+export interface RequirementVersionsResponse {
+  current: number | null
+  versions: RequirementVersion[]
+  changeRequests: ChangeRequest[]
 }
 export interface CaseListResponse {
   cases: CaseSummary[]
