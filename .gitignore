@@ -1,6 +1,36 @@
+# 相依套件
 node_modules/
+
+# 環境變數與機密（只保留範例檔）
 .env
 .env.*
+!.env.example
+
+# 平台資料目錄（公司狀態、工作區；位置由 PAO_DATA_DIR 設定，預設 ./data）
+data/
+
+# 建置產物與快取
+dist/
+dist-ssr/
+coverage/
+*.tsbuildinfo
+.eslintcache
+*.local
+
+# 紀錄檔
+logs/
 *.log
+npm-debug.log*
+
+# 編輯器與系統檔
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.sw?
 .DS_Store
 Thumbs.db
+
+# Vitest／Vite
+__screenshots__/
+*.timestamp-*-*.mjs

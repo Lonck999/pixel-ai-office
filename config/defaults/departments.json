@@ -1,0 +1,222 @@
+{
+  "schemaVersion": 1,
+  "deliverableFormats": [
+    {
+      "id": "work-order",
+      "name": "工作單與進度回報",
+      "sections": ["做什麼", "交給誰", "什麼時候算做完", "做了什麼", "還缺什麼", "要注意什麼"]
+    },
+    {
+      "id": "requirements-doc",
+      "name": "需求文件",
+      "sections": [
+        "要做什麼",
+        "給誰用",
+        "不做什麼",
+        "怎樣算做好",
+        "已確認清單",
+        "待確認清單",
+        "版本紀錄",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
+    },
+    {
+      "id": "research-report",
+      "name": "比較報告",
+      "sections": [
+        "查詢問題",
+        "比較結果（每項附來源連結、來源日期、查詢日期、新鮮度）",
+        "優缺點",
+        "建議要不要採用",
+        "費用與授權（技術查詢才需要）",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
+    },
+    {
+      "id": "plan",
+      "name": "規劃書",
+      "sections": [
+        "方案（2～3 個，標出建議哪一個）",
+        "架構",
+        "技術選擇與理由",
+        "風險",
+        "時間與費用估計",
+        "工作項目清單與先後順序",
+        "每項怎樣算做完",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
+    },
+    {
+      "id": "design-spec",
+      "name": "設計稿與設計說明",
+      "sections": [
+        "可以點的網頁原型",
+        "使用流程",
+        "每個畫面與每種狀態",
+        "互動規則",
+        "樣式規範",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
+    },
+    {
+      "id": "skill",
+      "name": "技能",
+      "sections": [
+        "一步步怎麼做",
+        "什麼時候用",
+        "注意事項",
+        "版本與更新日期",
+        "來源（自己寫／外來）",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
+    },
+    {
+      "id": "change-note",
+      "name": "程式改動說明",
+      "sections": ["改了什麼", "為什麼", "怎麼測", "還沒做的", "做了什麼", "還缺什麼", "要注意什麼"]
+    },
+    {
+      "id": "verification-report",
+      "name": "驗證報告",
+      "sections": [
+        "每項測了什麼",
+        "結果",
+        "截圖",
+        "不過的地方與重現步驟",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
+    },
+    {
+      "id": "review-notes",
+      "name": "審查意見",
+      "sections": [
+        "意見（位置、問題、建議改法、嚴重程度：一定要改／建議改）",
+        "結論（退回開發／交下一關）",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
+    },
+    {
+      "id": "handover-doc",
+      "name": "交接文件",
+      "sections": [
+        "現在做到哪",
+        "下一步",
+        "注意事項",
+        "決定紀錄",
+        "白話摘要（給使用者）",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
+    }
+  ],
+  "departments": [
+    {
+      "id": "pm",
+      "name": "專案經理",
+      "description": "收件、開案、拆工作、分派、追進度、最後回報使用者；退件 3 次或卡住 30 分鐘就找使用者",
+      "agents": [{ "id": "pm-1", "name": "專案經理", "role": "收件開案、規劃確認後把工作項目變成工作單派給開發、追進度、回報使用者" }],
+      "tools": ["work-list:read-write", "deliverables:read", "work-log:read", "usage:read", "user:message"],
+      "permissions": { "canContactUser": true },
+      "deliverableFormat": "work-order"
+    },
+    {
+      "id": "requirements",
+      "name": "需求",
+      "description": "反向追問使用者細節（一次一題）、請需求資料蒐集查別人怎麼做、判斷需求夠不夠清楚",
+      "agents": [{ "id": "requirements-1", "name": "需求分析", "role": "了解需求、追問細節、寫需求文件交給規劃部門" }],
+      "tools": ["user:message", "requirements-doc:read-write", "query:research"],
+      "permissions": { "canContactUser": true },
+      "deliverableFormat": "requirements-doc"
+    },
+    {
+      "id": "planning",
+      "name": "規劃",
+      "description": "規劃架構、檢查少了哪些層面、估時間費用、拆工作項目；有缺退回需求部門",
+      "agents": [{ "id": "planning-1", "name": "規劃師", "role": "排架構、給 2～3 個方案並標出建議、拆工作項目" }],
+      "tools": ["docs:read", "query:research", "plan:read-write"],
+      "permissions": {},
+      "deliverableFormat": "plan"
+    },
+    {
+      "id": "research",
+      "name": "資料蒐集",
+      "description": "兩個 agent 各自交回（第一版沒有部門主管）；查不到就寫查不到，每項說法附來源",
+      "agents": [
+        { "id": "requirement-research", "name": "需求資料蒐集", "role": "找別人的產品或做法、比較優缺點，交回需求部門" },
+        { "id": "tech-research", "name": "技術資料蒐集", "role": "查技術做法、現成工具、費用與授權，交回規劃部門" }
+      ],
+      "tools": ["web:search", "web:read", "reports:read-other-companies"],
+      "permissions": {},
+      "deliverableFormat": "research-report"
+    },
+    {
+      "id": "design",
+      "name": "設計",
+      "description": "UI/UX 與互動設計；專案需要畫面就參與，與規劃來回討論，產出可以點的網頁原型",
+      "agents": [{ "id": "design-1", "name": "設計師", "role": "使用流程、畫面版面、互動與樣式，手機與電腦兩種尺寸" }],
+      "tools": ["docs:read", "prototype:write"],
+      "permissions": {},
+      "deliverableFormat": "design-spec"
+    },
+    {
+      "id": "skills",
+      "name": "技能",
+      "description": "任何部門缺技能都能直接找；先查技能庫、再到外面找、找不到自己寫；外來技能要使用者點頭",
+      "agents": [{ "id": "skills-1", "name": "技能管理", "role": "查找或撰寫技能、送審查與驗證、放進技能庫" }],
+      "tools": ["skill-library:read-write", "web:search", "query:review", "query:verification"],
+      "permissions": { "reachableFromAnyDepartment": true },
+      "deliverableFormat": "skill"
+    },
+    {
+      "id": "development",
+      "name": "開發",
+      "description": "照規劃與設計稿寫程式，每項工作在自己的分支，自己先跑過測試再交出；在公司自己的容器裡執行",
+      "agents": [{ "id": "development-1", "name": "工程師", "role": "寫程式與自動測試，交出程式改動與說明" }],
+      "tools": ["code:read-write", "shell:container", "git"],
+      "permissions": {},
+      "deliverableFormat": "change-note"
+    },
+    {
+      "id": "verification",
+      "name": "驗證",
+      "description": "在隔離環境實際跑起來，逐項測功能、比對畫面與設計稿；過了交審查，不過退回開發",
+      "agents": [{ "id": "verification-1", "name": "驗證員", "role": "實際執行與測試、截圖、寫驗證報告" }],
+      "tools": ["shell:container", "browser:automation", "docs:read"],
+      "permissions": {},
+      "deliverableFormat": "verification-report"
+    },
+    {
+      "id": "review",
+      "name": "審查",
+      "description": "看程式寫法、架構、常見安全問題、測試夠不夠、技能有無危險指令；各關都過後由審查部門合併",
+      "agents": [{ "id": "review-1", "name": "審查員", "role": "寫審查意見並標嚴重程度；通過就合併進正式版本" }],
+      "tools": ["code:read", "diff:read", "docs:read", "git:merge"],
+      "permissions": { "canMerge": true },
+      "deliverableFormat": "review-notes"
+    },
+    {
+      "id": "documentation",
+      "name": "文件",
+      "description": "每一關做完都更新交接文件、操作說明、進度紀錄、決定紀錄；每份附白話摘要",
+      "agents": [{ "id": "documentation-1", "name": "文件管理", "role": "維護交接文件與進度紀錄，發現文件與實際不符時回報專案經理" }],
+      "tools": ["deliverables:read", "work-log:read", "company-docs:read-write"],
+      "permissions": { "receivesAllDeliverables": true },
+      "deliverableFormat": "handover-doc"
+    }
+  ]
+}
