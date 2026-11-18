@@ -110,6 +110,11 @@ export class AgentRunManager {
   private readonly lastEmitted = new Map<string, string>()
   private lastSlotsJson = ''
   private pumpChain: Promise<void> = Promise.resolve()
+  /**
+   * 還沒寫完的檔案（工作紀錄、log、狀態檔）。close() 要等它們寫完：
+   * 不然 runner 結束後才寫進去的事件會跟「刪掉資料目錄」撞在一起（Windows 上 rmdir 會 ENOTEMPTY）
+   */
+  private readonly pendingWrites = new Set<Promise<unknown>>()
   private pollTimer: NodeJS.Timeout | null = null
   private closed = false
 
@@ -163,7 +168,21 @@ export class AgentRunManager {
       return p.exited
     })
     await this.waitWithTimeout(waits, this.o.settings.cancelGraceMs + 2000)
+    await this.flushWrites()
     await this.o.store.save(this.state)
+  }
+
+  /** 等所有還沒寫完的工作紀錄與狀態檔寫完 */
+  async flushWrites(): Promise<void> {
+    while (this.pendingWrites.size > 0) {
+      await Promise.allSettled([...this.pendingWrites])
+    }
+  }
+
+  private track<T>(p: Promise<T>): Promise<T> {
+    this.pendingWrites.add(p)
+    void p.finally(() => this.pendingWrites.delete(p)).catch(() => undefined)
+    return p
   }
 
   /* ───────── 查詢 ───────── */
@@ -649,9 +668,11 @@ export class AgentRunManager {
     }
     const ev = parsed.event
     run.eventCount += 1
-    proc.writeChain = proc.writeChain
-      .then(() => this.o.store.appendEvent(run, ev))
-      .catch((err: unknown) => this.log('error', `寫工作紀錄失敗：${String(err)}`))
+    proc.writeChain = this.track(
+      proc.writeChain
+        .then(() => this.o.store.appendEvent(run, ev))
+        .catch((err: unknown) => this.log('error', `寫工作紀錄失敗：${String(err)}`)),
+    )
     this.o.bus.publish({
       type: 'run.event',
       runId: run.id,
@@ -837,7 +858,7 @@ export class AgentRunManager {
   }
 
   private persist(): void {
-    void this.o.store.save(this.state).catch(() => undefined)
+    void this.track(this.o.store.save(this.state).catch(() => undefined))
   }
 
   private publishRun(run: AgentRun): void {
@@ -870,9 +891,11 @@ export class AgentRunManager {
   }
 
   private writeLog(run: AgentRun, proc: ProcState, text: string): void {
-    proc.writeChain = proc.writeChain
-      .then(() => this.o.store.appendLog(run, text))
-      .catch((err: unknown) => this.log('error', `寫工作紀錄失敗：${String(err)}`))
+    proc.writeChain = this.track(
+      proc.writeChain
+        .then(() => this.o.store.appendLog(run, text))
+        .catch((err: unknown) => this.log('error', `寫工作紀錄失敗：${String(err)}`)),
+    )
   }
 
   private async waitWithTimeout(waits: Array<Promise<void>>, ms: number): Promise<void> {
