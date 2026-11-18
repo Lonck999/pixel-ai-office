@@ -110,7 +110,14 @@ describe('REST API', () => {
     })
 
     const files = await readdir(store.configDir('beta'))
-    expect(files.sort()).toEqual(['company.json', 'departments.json', 'flows.json', 'layout.json'])
+    // fake-scenario.json 是選用的假 agent 劇本（#64），範本有就一起複製
+    expect(files.sort()).toEqual([
+      'company.json',
+      'departments.json',
+      'fake-scenario.json',
+      'flows.json',
+      'layout.json',
+    ])
     expect(await readdir(store.companyDir('beta'))).toEqual(
       expect.arrayContaining(['company.json', 'workspace']),
     )

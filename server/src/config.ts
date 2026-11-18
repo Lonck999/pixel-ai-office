@@ -63,6 +63,18 @@ export interface AgentSettings {
   devRoutes: boolean
 }
 
+/** 流程引擎（#64）的設定 */
+export interface FlowSettings {
+  /** 同一個工作項目退件幾次就由專案經理找使用者 */
+  maxRejects: number
+  /** 執行中幾分鐘沒有進度就算卡住 */
+  stuckMinutes: number
+  /** 等使用者的問題與確認幾小時提醒一次 */
+  reminderHours: number
+  /** 多久檢查一次卡住與提醒（毫秒） */
+  tickMs: number
+}
+
 export interface ServerConfig {
   host: string
   port: number
@@ -75,6 +87,7 @@ export interface ServerConfig {
   logLevel: string
   docker: DockerSettings
   agents: AgentSettings
+  flow: FlowSettings
 }
 
 /** 專案根目錄：server/src 或 server/dist 的上兩層 */
@@ -163,6 +176,11 @@ export const DEFAULTS = {
   containerRunnerPath: '/opt/agent-runner/dist/main.js',
   localRunnerPath: 'agent-runner/dist/main.js',
   cancelGraceMs: 10_000,
+  // 退件 3 次、卡住 30 分鐘找使用者；等使用者每天提醒一次（使用者 2026-11-18 決定）
+  flowMaxRejects: PLATFORM_RULES.maxRejectsBeforeEscalate,
+  flowStuckMinutes: PLATFORM_RULES.stuckMinutesBeforeEscalate,
+  flowReminderHours: 24,
+  flowTickMs: 60_000,
 } as const
 
 export function loadServerConfig(
@@ -272,6 +290,36 @@ export function loadServerConfig(
         600_000,
       ),
       devRoutes: parseBool(env.PAO_DEV_ROUTES, true, 'PAO_DEV_ROUTES'),
+    },
+    flow: {
+      maxRejects: parseIntIn(
+        env.PAO_FLOW_MAX_REJECTS,
+        DEFAULTS.flowMaxRejects,
+        'PAO_FLOW_MAX_REJECTS',
+        1,
+        100,
+      ),
+      stuckMinutes: parseIntIn(
+        env.PAO_FLOW_STUCK_MINUTES,
+        DEFAULTS.flowStuckMinutes,
+        'PAO_FLOW_STUCK_MINUTES',
+        1,
+        10_000,
+      ),
+      reminderHours: parseIntIn(
+        env.PAO_FLOW_REMINDER_HOURS,
+        DEFAULTS.flowReminderHours,
+        'PAO_FLOW_REMINDER_HOURS',
+        1,
+        24 * 30,
+      ),
+      tickMs: parseIntIn(
+        env.PAO_FLOW_TICK_MS,
+        DEFAULTS.flowTickMs,
+        'PAO_FLOW_TICK_MS',
+        200,
+        3_600_000,
+      ),
     },
   }
 }
