@@ -13,6 +13,7 @@ import type {
   AgentMode,
   AgentRun,
   AgentStatus,
+  ClaudeJobOptions,
   QuotaSnapshot,
   QuotaStatus,
   RunStatus,
@@ -39,6 +40,11 @@ export interface CompanyDirectory {
   departments(companyId: string): Promise<DepartmentInfo[]>
   /** 主機上的工作區（local launcher 用） */
   workspaceDir(companyId: string): string
+  /**
+   * claude 模式要帶進 runner 的部門設定（工作說明、工具權限、交付格式，#65）；
+   * 找不到部門或 agent 回 null。沒有實作這個方法就不能用 claude 模式
+   */
+  claudeOptions?(key: AgentKey): Promise<ClaudeJobOptions | null>
 }
 
 export interface AgentRunManagerSettings {
@@ -286,6 +292,18 @@ export class AgentRunManager {
         )
       }
     }
+    // claude 模式：照部門設定帶工作說明與工具權限（沒有就不跑，不放寬）
+    let claude: ClaudeJobOptions | null = null
+    if (mode === 'claude') {
+      claude = (await this.o.directory.claudeOptions?.(key)) ?? null
+      if (!claude) {
+        throw new ServiceError(
+          409,
+          'CLAUDE_NO_DEPARTMENT_CONFIG',
+          `部門「${dept.name}」沒有可用的工作說明或工具權限設定，不能用 claude 模式`,
+        )
+      }
+    }
     const k = agentKeyOf(key)
     const busy = this.state.runs.find(
       (r) =>
@@ -306,6 +324,7 @@ export class AgentRunManager {
       prompt: req.prompt,
       mode,
       fake: mode === 'fake' ? fakeScriptSchema.parse(stripUndefined(req.fake ?? {})) : null,
+      claude,
       status: 'queued',
       seq: this.state.nextSeq++,
       attempt: 0,
@@ -610,6 +629,7 @@ export class AgentRunManager {
           : this.o.directory.workspaceDir(run.companyId),
     }
     if (run.fake) job.fake = run.fake
+    if (run.mode === 'claude' && run.claude) job.claude = run.claude
     let handle: RunnerHandle
     try {
       handle = this.o.launcher.launch({

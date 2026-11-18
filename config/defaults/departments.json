@@ -1,5 +1,224 @@
 {
   "schemaVersion": 1,
+  "promptPreamble": "prompts/_preamble.md",
+  "toolProfiles": [
+    {
+      "id": "pm",
+      "name": "專案經理（只讀）",
+      "description": "讀交付內容、工作紀錄與文件；不寫程式、不做設計、不自己查資料。工作清單、派工由平台依交付處理",
+      "tools": ["Read", "Glob", "Grep"],
+      "allowedTools": ["Read", "Glob", "Grep"],
+      "disallowedTools": ["Write", "Edit", "NotebookEdit", "Bash", "WebSearch", "WebFetch"],
+      "permissionMode": "dontAsk",
+      "writePaths": [],
+      "bash": {
+        "policy": "none",
+        "allow": [],
+        "deny": []
+      }
+    },
+    {
+      "id": "requirements",
+      "name": "需求（讀＋寫需求文件）",
+      "description": "讀文件、只能寫 docs/requirements/ 下的需求文件；不上網查（請需求資料蒐集查）",
+      "tools": ["Read", "Glob", "Grep", "Write", "Edit"],
+      "allowedTools": ["Read", "Glob", "Grep", "Write", "Edit"],
+      "disallowedTools": ["Bash", "WebSearch", "WebFetch", "NotebookEdit"],
+      "permissionMode": "dontAsk",
+      "writePaths": ["docs/requirements/**"],
+      "bash": {
+        "policy": "none",
+        "allow": [],
+        "deny": []
+      }
+    },
+    {
+      "id": "planning",
+      "name": "規劃（讀＋寫規劃書）",
+      "description": "讀需求文件與報告、只能寫 docs/plans/ 下的規劃書；不寫程式、不上網（請技術資料蒐集查）",
+      "tools": ["Read", "Glob", "Grep", "Write", "Edit"],
+      "allowedTools": ["Read", "Glob", "Grep", "Write", "Edit"],
+      "disallowedTools": ["Bash", "WebSearch", "WebFetch", "NotebookEdit"],
+      "permissionMode": "dontAsk",
+      "writePaths": ["docs/plans/**"],
+      "bash": {
+        "policy": "none",
+        "allow": [],
+        "deny": []
+      }
+    },
+    {
+      "id": "research",
+      "name": "資料蒐集（上網＋讀）",
+      "description": "只能上網搜尋、讀網頁與讀檔；不能寫檔、不能跑指令",
+      "tools": ["WebSearch", "WebFetch", "Read"],
+      "allowedTools": ["WebSearch", "WebFetch", "Read"],
+      "disallowedTools": ["Write", "Edit", "NotebookEdit", "Bash", "Glob", "Grep"],
+      "permissionMode": "dontAsk",
+      "writePaths": [],
+      "bash": {
+        "policy": "none",
+        "allow": [],
+        "deny": []
+      }
+    },
+    {
+      "id": "design",
+      "name": "設計（讀＋寫原型與設計說明）",
+      "description": "只能寫 prototype/ 與 docs/design/；不跑指令、不改正式程式",
+      "tools": ["Read", "Glob", "Grep", "Write", "Edit"],
+      "allowedTools": ["Read", "Glob", "Grep", "Write", "Edit"],
+      "disallowedTools": ["Bash", "WebSearch", "WebFetch", "NotebookEdit"],
+      "permissionMode": "dontAsk",
+      "writePaths": ["prototype/**", "docs/design/**"],
+      "bash": {
+        "policy": "none",
+        "allow": [],
+        "deny": []
+      }
+    },
+    {
+      "id": "skills",
+      "name": "技能（上網找＋寫技能）",
+      "description": "可以上網找現成技能，只能寫 skills/ 下的技能檔；不跑指令",
+      "tools": ["Read", "Glob", "Grep", "Write", "Edit", "WebSearch", "WebFetch"],
+      "allowedTools": ["Read", "Glob", "Grep", "Write", "Edit", "WebSearch", "WebFetch"],
+      "disallowedTools": ["Bash", "NotebookEdit"],
+      "permissionMode": "dontAsk",
+      "writePaths": ["skills/**"],
+      "bash": {
+        "policy": "none",
+        "allow": [],
+        "deny": []
+      }
+    },
+    {
+      "id": "development",
+      "name": "開發（讀寫程式＋指令＋git）",
+      "description": "在公司容器的工作目錄裡讀寫程式、跑指令與測試、用 git；不能合併、推送、部署",
+      "tools": ["Read", "Glob", "Grep", "Write", "Edit", "Bash", "TodoWrite"],
+      "allowedTools": ["Read", "Glob", "Grep", "Write", "Edit", "Bash", "TodoWrite"],
+      "disallowedTools": [
+        "WebSearch",
+        "WebFetch",
+        "NotebookEdit",
+        "Bash(git merge *)",
+        "Bash(git push *)",
+        "Bash(git rebase *)"
+      ],
+      "permissionMode": "dontAsk",
+      "writePaths": ["**"],
+      "bash": {
+        "policy": "any",
+        "allow": [],
+        "deny": [
+          "git merge",
+          "git push",
+          "git rebase",
+          "git reset --hard",
+          "git checkout main",
+          "git checkout master",
+          "git switch main",
+          "git switch master",
+          "docker",
+          "npm publish"
+        ]
+      }
+    },
+    {
+      "id": "verification",
+      "name": "驗證（跑程式＋瀏覽器截圖，不改程式）",
+      "description": "跑程式、測試與瀏覽器自動操作（Playwright）；只能寫 verification/ 下的測試腳本、截圖與報告",
+      "tools": ["Read", "Glob", "Grep", "Bash", "Write"],
+      "allowedTools": ["Read", "Glob", "Grep", "Bash", "Write"],
+      "disallowedTools": [
+        "Edit",
+        "NotebookEdit",
+        "WebSearch",
+        "WebFetch",
+        "Bash(git commit *)",
+        "Bash(git merge *)",
+        "Bash(git push *)"
+      ],
+      "permissionMode": "dontAsk",
+      "writePaths": ["verification/**"],
+      "bash": {
+        "policy": "any",
+        "allow": [],
+        "deny": [
+          "git commit",
+          "git merge",
+          "git push",
+          "git rebase",
+          "git reset",
+          "git checkout",
+          "git switch",
+          "git stash",
+          "git apply",
+          "docker",
+          "npm publish"
+        ]
+      }
+    },
+    {
+      "id": "review",
+      "name": "審查（只讀＋git 檢視與合併）",
+      "description": "讀程式與改動差異、讀規劃書與驗證報告；Bash 只能跑唯讀 git 指令與 git merge",
+      "tools": ["Read", "Glob", "Grep", "Bash"],
+      "allowedTools": [
+        "Read",
+        "Glob",
+        "Grep",
+        "Bash(git status *)",
+        "Bash(git diff *)",
+        "Bash(git log *)",
+        "Bash(git show *)",
+        "Bash(git branch *)",
+        "Bash(git merge *)",
+        "Bash(git rev-parse *)",
+        "Bash(git ls-files *)"
+      ],
+      "disallowedTools": [
+        "Write",
+        "Edit",
+        "NotebookEdit",
+        "WebSearch",
+        "WebFetch",
+        "Bash(git push *)"
+      ],
+      "permissionMode": "dontAsk",
+      "writePaths": [],
+      "bash": {
+        "policy": "allowlist",
+        "allow": [
+          "git status",
+          "git diff",
+          "git log",
+          "git show",
+          "git branch",
+          "git merge",
+          "git rev-parse",
+          "git ls-files"
+        ],
+        "deny": ["git push", "git merge --abort", "git branch -D", "git branch -d"]
+      }
+    },
+    {
+      "id": "documentation",
+      "name": "文件（讀＋寫 docs/）",
+      "description": "讀所有交付與工作紀錄，只能寫 docs/ 下的文件；不改程式",
+      "tools": ["Read", "Glob", "Grep", "Write", "Edit"],
+      "allowedTools": ["Read", "Glob", "Grep", "Write", "Edit"],
+      "disallowedTools": ["Bash", "WebSearch", "WebFetch", "NotebookEdit"],
+      "permissionMode": "dontAsk",
+      "writePaths": ["docs/**"],
+      "bash": {
+        "policy": "none",
+        "allow": [],
+        "deny": []
+      }
+    }
+  ],
   "deliverableFormats": [
     {
       "id": "work-order",
@@ -144,7 +363,11 @@
         "usage:read",
         "user:message"
       ],
-      "permissions": { "canContactUser": true },
+      "toolProfile": "pm",
+      "prompt": "prompts/pm.md",
+      "permissions": {
+        "canContactUser": true
+      },
       "deliverableFormat": "work-order"
     },
     {
@@ -160,7 +383,12 @@
         }
       ],
       "tools": ["user:message", "requirements-doc:read-write", "query:research"],
-      "permissions": { "canContactUser": true, "maintainsRequirements": true },
+      "toolProfile": "requirements",
+      "prompt": "prompts/requirements.md",
+      "permissions": {
+        "canContactUser": true,
+        "maintainsRequirements": true
+      },
       "deliverableFormat": "requirements-doc"
     },
     {
@@ -176,6 +404,8 @@
         }
       ],
       "tools": ["docs:read", "query:research", "plan:read-write"],
+      "toolProfile": "planning",
+      "prompt": "prompts/planning.md",
       "permissions": {},
       "deliverableFormat": "plan"
     },
@@ -188,16 +418,20 @@
           "id": "requirement-research",
           "skill": "requirement-research",
           "name": "需求資料蒐集",
-          "role": "找別人的產品或做法、比較優缺點，交回需求部門"
+          "role": "找別人的產品或做法、比較優缺點，交回需求部門",
+          "prompt": "prompts/requirement-research.md"
         },
         {
           "id": "tech-research",
           "skill": "tech-research",
           "name": "技術資料蒐集",
-          "role": "查技術做法、現成工具、費用與授權，交回規劃部門"
+          "role": "查技術做法、現成工具、費用與授權，交回規劃部門",
+          "prompt": "prompts/tech-research.md"
         }
       ],
       "tools": ["web:search", "web:read", "reports:read-other-companies"],
+      "toolProfile": "research",
+      "prompt": "prompts/research.md",
       "permissions": {},
       "deliverableFormat": "research-report"
     },
@@ -214,6 +448,8 @@
         }
       ],
       "tools": ["docs:read", "prototype:write"],
+      "toolProfile": "design",
+      "prompt": "prompts/design.md",
       "permissions": {},
       "deliverableFormat": "design-spec"
     },
@@ -230,7 +466,11 @@
         }
       ],
       "tools": ["skill-library:read-write", "web:search", "query:review", "query:verification"],
-      "permissions": { "reachableFromAnyDepartment": true },
+      "toolProfile": "skills",
+      "prompt": "prompts/skills.md",
+      "permissions": {
+        "reachableFromAnyDepartment": true
+      },
       "deliverableFormat": "skill"
     },
     {
@@ -246,6 +486,8 @@
         }
       ],
       "tools": ["code:read-write", "shell:container", "git"],
+      "toolProfile": "development",
+      "prompt": "prompts/development.md",
       "permissions": {},
       "deliverableFormat": "change-note"
     },
@@ -262,6 +504,8 @@
         }
       ],
       "tools": ["shell:container", "browser:automation", "docs:read"],
+      "toolProfile": "verification",
+      "prompt": "prompts/verification.md",
       "permissions": {},
       "deliverableFormat": "verification-report"
     },
@@ -278,7 +522,11 @@
         }
       ],
       "tools": ["code:read", "diff:read", "docs:read", "git:merge"],
-      "permissions": { "canMerge": true },
+      "toolProfile": "review",
+      "prompt": "prompts/review.md",
+      "permissions": {
+        "canMerge": true
+      },
       "deliverableFormat": "review-notes"
     },
     {
@@ -294,7 +542,11 @@
         }
       ],
       "tools": ["deliverables:read", "work-log:read", "company-docs:read-write"],
-      "permissions": { "receivesAllDeliverables": true },
+      "toolProfile": "documentation",
+      "prompt": "prompts/documentation.md",
+      "permissions": {
+        "receivesAllDeliverables": true
+      },
       "deliverableFormat": "handover-doc"
     }
   ]

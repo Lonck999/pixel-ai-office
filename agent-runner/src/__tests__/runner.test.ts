@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { HookInput, Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk'
-import { agentEventSchema, fakeScriptSchema, parseAgentEventLine } from '@pixel-ai-office/shared'
+import { readFileSync } from 'node:fs'
+import {
+  agentEventSchema,
+  claudeJobOptionsSchema,
+  departmentsFileSchema,
+  fakeScriptSchema,
+  parseAgentEventLine,
+} from '@pixel-ai-office/shared'
 import type { AgentEvent, RunnerJob } from '@pixel-ai-office/shared'
 import {
   extractNeedsUserQuestion,
@@ -12,6 +19,14 @@ import {
 import { EventWriter } from '../events.ts'
 import { CancelledError, runFake } from '../fake.ts'
 import type { Sleep } from '../fake.ts'
+
+const DEV_PROFILE = departmentsFileSchema
+  .parse(
+    JSON.parse(
+      readFileSync(new URL('../../../config/defaults/departments.json', import.meta.url), 'utf8'),
+    ),
+  )
+  .toolProfiles.find((p) => p.id === 'development')!
 
 const job: RunnerJob = {
   v: 1,
@@ -350,7 +365,7 @@ describe('Claude SDK 模式的轉換（不連網，只測對照）', () => {
     }
     await runClaude(
       { ...job, mode: 'claude' },
-      { model: null, maxTurns: 5, appendSystemPrompt: '' },
+      claudeJobOptionsSchema.parse({ maxTurns: 5, toolProfile: DEV_PROFILE }),
       c.out,
       new AbortController().signal,
       {

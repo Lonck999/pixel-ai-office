@@ -1034,7 +1034,15 @@ export class FlowEngine {
     if (step.status !== 'dispatched') return
     if (run.status === 'waiting_user') return this.onQuestion(c, cfg, step, run, d)
     if (run.status === 'succeeded') {
-      if (!d) return this.onFailure(c, cfg, step, run, '沒有交出規定格式的交付內容')
+      if (!d) {
+        return this.onFailure(
+          c,
+          cfg,
+          step,
+          run,
+          `沒有交出規定格式的交付內容${run.summary?.startsWith('沒有有效的交付') ? `（${run.summary}）` : ''}`,
+        )
+      }
       return this.onDeliverable(c, cfg, step, run, d)
     }
     return this.onFailure(
@@ -2268,6 +2276,7 @@ export class FlowEngine {
           { title: '什麼時候算做完', body: item.doneWhen },
         ],
         workItems: [spec],
+        details: d.details,
         workItemId: item.id,
         runId: run.id,
         attachments: plan ? [{ kind: 'handoff', ref: plan.id, label: '確認過的規劃書' }] : [],
@@ -2526,6 +2535,7 @@ export class FlowEngine {
           missing: src.missing,
           notes: src.notes,
           rejectReason: src.rejectReason,
+          details: src.details,
           workItemId: src.workItemId,
           runId: src.runId,
           attachments: [{ kind: 'handoff', ref: src.id, label: '原本的交接單' }],
@@ -2764,6 +2774,8 @@ export class FlowEngine {
       formatName: format?.name ?? dept.deliverableFormat,
       sections: format?.sections ?? [],
     }
+    const agentSkill = dept.agents.find((a) => a.id === agentId)?.skill
+    if (agentSkill) result.agentSkill = agentSkill
     if (item) result.workItemTitle = item.title
     if (rule?.rejectReason) result.rejectReason = rule.rejectReason
     if (rule?.question) result.question = rule.question
@@ -3071,6 +3083,7 @@ export class FlowEngine {
       requests: d.requests,
       options: d.options,
       workItems: d.workItems,
+      details: d.details,
     }
   }
 
@@ -3093,6 +3106,7 @@ export class FlowEngine {
       options: [],
       workItems: [],
       attachments: [],
+      details: null,
       runId: null,
       ...init,
       createdAt: this.iso(),

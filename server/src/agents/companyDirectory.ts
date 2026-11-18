@@ -1,5 +1,7 @@
+import type { AgentKey, ClaudeJobOptions } from '@pixel-ai-office/shared'
 import type { CompanyStore } from '../companies/companyStore.ts'
 import { loadCompanyConfigDir } from '../configLoader.ts'
+import { claudeJobOptionsFor } from '../departments/instructions.ts'
 import type { CompanyDirectory } from './agentRunManager.ts'
 import type { CompanyInfo, DepartmentInfo } from './scheduler.ts'
 
@@ -25,11 +27,25 @@ export class StoreCompanyDirectory implements CompanyDirectory {
 
   async departments(companyId: string): Promise<DepartmentInfo[]> {
     const config = await loadCompanyConfigDir(this.store.configDir(companyId))
+    const profiles = new Map(config.departments.toolProfiles.map((p) => [p.id, p]))
     return config.departments.departments.map((d) => ({
       id: d.id,
       name: d.name,
-      agents: d.agents.map((a) => ({ id: a.id, name: a.name })),
+      agents: d.agents.map((a) => ({
+        id: a.id,
+        name: a.name,
+        promptFile: [d.prompt, a.prompt].filter(Boolean).join(' + '),
+      })),
+      toolProfile: d.toolProfile,
+      sdkTools: profiles.get(d.toolProfile)?.tools ?? [],
     }))
+  }
+
+  /** claude 模式的部門設定（每次重讀工作說明檔，改了說明不用重開平台） */
+  async claudeOptions(key: AgentKey): Promise<ClaudeJobOptions | null> {
+    const dir = this.store.configDir(key.companyId)
+    const config = await loadCompanyConfigDir(dir)
+    return claudeJobOptionsFor(dir, config.departments, key.departmentId, key.agentId)
   }
 
   workspaceDir(companyId: string): string {

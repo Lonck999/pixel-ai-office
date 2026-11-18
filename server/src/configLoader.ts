@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { CONFIG_FILES, formatConfigErrors, validateCompanyConfig } from '@pixel-ai-office/shared'
 import type { CompanyConfig, ConfigError, ConfigFileKey } from '@pixel-ai-office/shared'
+import { checkPromptFiles } from './departments/instructions.ts'
 
 /** 設定檔讀不到、不是 JSON 或驗證沒過 */
 export class ConfigLoadError extends Error {
@@ -16,7 +17,7 @@ export class ConfigLoadError extends Error {
 }
 
 /**
- * 讀一個公司設定資料夾（company.json、departments.json、flows.json、layout.json），
+ * 讀一個公司設定資料夾（company.json、departments.json、flows.json、layout.json，以及 prompts/ 下的工作說明），
  * 驗證格式與彼此的引用；有錯就丟 ConfigLoadError，訊息是中文、指出檔案與位置。
  */
 export async function loadCompanyConfigDir(dir: string): Promise<CompanyConfig> {
@@ -45,5 +46,8 @@ export async function loadCompanyConfigDir(dir: string): Promise<CompanyConfig> 
   if (errors.length > 0) throw new ConfigLoadError(dir, errors)
   const result = validateCompanyConfig(raw as Record<ConfigFileKey, unknown>)
   if (!result.ok) throw new ConfigLoadError(dir, result.errors)
+  // 每個部門（與有自己工作說明的 agent）引用的工作說明檔都要存在（#65）
+  const promptErrors = await checkPromptFiles(dir, result.config.departments)
+  if (promptErrors.length > 0) throw new ConfigLoadError(dir, promptErrors)
   return result.config
 }

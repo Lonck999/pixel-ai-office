@@ -60,6 +60,7 @@ export function formatHandoff(h: Handoff, deptName: (id: string) => string): str
   }
   for (const w of h.workItems) lines.push(`- 工作項目 ${w.id}：${w.title}（做完：${w.doneWhen}）`)
   for (const s of h.sections) lines.push(`- ${s.title}：${s.body}`)
+  if (h.details) lines.push(`- 結構化內容（details）：${JSON.stringify(h.details)}`)
   return clip(lines.join('\n'), MAX_HANDOFF)
 }
 
@@ -106,7 +107,7 @@ export function buildPrompt(p: PromptInput): string {
       : '- 你不能直接找使用者；有問題就把 decision 設成 question，平台會請專案經理轉給使用者',
     '- 需要別的部門幫忙（查詢單、討論、技能需求單、通知）就寫在 requests；只能找流程圖上有連到你的部門，技能部門任何部門都能找',
     '- 不過就 decision=reject 並寫 rejectReason（缺了什麼、哪裡不對）',
-    '- 最後輸出一個 ```json 區塊，內容是 deliverable：decision、formatId、done、missing、notes、sections、rejectReason、question、requests、needsUi、options、workItems、impact（評估需求變更才填）、mismatches（文件部門發現文件與實際對不上才填）、classification（判斷文件對不上才填）',
+    '- 最後輸出一個 ```json 區塊，內容是 deliverable：decision、formatId、done、missing、notes、sections、rejectReason、question、requests、needsUi、options、workItems、impact（評估需求變更才填）、mismatches（文件部門發現文件與實際對不上才填）、classification（判斷文件對不上才填）、details（交付格式的結構化內容，格式見工作說明最後的「交付格式」）',
   ]
   return clip(parts.filter((x) => x !== null).join('\n'), MAX_PROMPT)
 }

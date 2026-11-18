@@ -2,8 +2,10 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { claudeJobOptionsSchema } from '@pixel-ai-office/shared'
 import type { AgentKey, AgentStatus, PlatformEvent } from '@pixel-ai-office/shared'
 import { AgentRunManager } from '../agents/agentRunManager.ts'
+import type { CompanyDirectory } from '../agents/agentRunManager.ts'
 import type { AgentRunManagerSettings } from '../agents/agentRunManager.ts'
 import { EventBus } from '../agents/eventBus.ts'
 import { FakeQuotaProvider } from '../agents/quota.ts'
@@ -215,6 +217,28 @@ describe('排隊與名額', () => {
     await expect(manager.startRun(key('alpha', 0), { prompt: '' })).rejects.toBeInstanceOf(
       ServiceError,
     )
+  })
+})
+
+describe('claude 模式帶部門設定（#65，不連網：假的 launcher）', () => {
+  it('目錄沒有部門設定 → 409；有的話工作內容帶工作說明與工具權限', async () => {
+    await manager.close()
+    manager = await makeManager({ auth: 'oauth-token-env' })
+    await expect(
+      manager.startRun(key('alpha', 0), { prompt: 'x', mode: 'claude' }),
+    ).rejects.toMatchObject({ code: 'CLAUDE_NO_DEPARTMENT_CONFIG' })
+    const opts = claudeJobOptionsSchema.parse({
+      appendSystemPrompt: '工作說明',
+      expectedFormatId: 'research-report',
+      toolProfile: { id: 'research', name: '資料蒐集', tools: ['WebSearch', 'WebFetch', 'Read'] },
+    })
+    ;(dir as CompanyDirectory).claudeOptions = async () => opts
+    const run = await manager.startRun(key('alpha', 0), { prompt: 'x', mode: 'claude' })
+    await flush()
+    const spec = launcher.launched.find((s) => s.job.runId === run.id)!
+    expect(spec.job.mode).toBe('claude')
+    expect(spec.job.claude?.toolProfile?.tools).toEqual(['WebSearch', 'WebFetch', 'Read'])
+    expect(spec.job.claude?.expectedFormatId).toBe('research-report')
   })
 })
 

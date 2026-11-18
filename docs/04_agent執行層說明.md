@@ -79,7 +79,7 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 | AskUserQuestion 工具（PreToolUse 攔下、拒絕並中止） | `waiting.user` |
 | 最後一段話含 `NEEDS_USER_INPUT: 問題`（系統提示要求這樣寫） | `waiting.user` |
 
-權限用 `bypassPermissions`（公司容器本身就是隔離環境，只在容器裡跑）。
+~~權限用 `bypassPermissions`（公司容器本身就是隔離環境，只在容器裡跑）。~~ **#65 改了**：每個部門照自己的工具權限設定（SDK `tools`／`allowedTools`／`disallowedTools`，`permissionMode: dontAsk`）＋ PreToolUse hook 限制路徑與指令，見 `06_部門說明.md`。
 
 ## agent 狀態（平台算的，畫面用）
 

@@ -116,8 +116,61 @@ function checkDepartments(file: DepartmentsFile, errors: ConfigError[]): void {
       message: `agent id「${d.id}」重複（整家公司內不能重複）`,
     })
   }
+  for (const d of findDuplicates(file.toolProfiles.map((x) => x.id))) {
+    errors.push({
+      file: f,
+      path: `toolProfiles[${d.index}].id`,
+      message: `工具權限設定 id「${d.id}」重複`,
+    })
+  }
+  file.toolProfiles.forEach((tp, i) => {
+    if (tp.bash.policy === 'allowlist' && tp.bash.allow.length === 0) {
+      errors.push({
+        file: f,
+        path: `toolProfiles[${i}].bash.allow`,
+        message: `工具權限設定「${tp.id}」的 Bash 是白名單（allowlist），但沒有列任何指令`,
+      })
+    }
+    if (tp.bash.policy !== 'none' && !tp.tools.includes('Bash')) {
+      errors.push({
+        file: f,
+        path: `toolProfiles[${i}].bash.policy`,
+        message: `工具權限設定「${tp.id}」允許 Bash，但 tools 裡沒有 Bash`,
+      })
+    }
+    if (tp.bash.policy === 'none' && tp.tools.includes('Bash')) {
+      errors.push({
+        file: f,
+        path: `toolProfiles[${i}].tools`,
+        message: `工具權限設定「${tp.id}」的 tools 有 Bash，但 bash.policy 是 none（要嘛拿掉 Bash，要嘛設 any／allowlist）`,
+      })
+    }
+    const writes = ['Write', 'Edit', 'NotebookEdit'].filter((t) => tp.tools.includes(t as never))
+    if (writes.length > 0 && tp.writePaths.length === 0) {
+      errors.push({
+        file: f,
+        path: `toolProfiles[${i}].writePaths`,
+        message: `工具權限設定「${tp.id}」有寫檔工具（${writes.join('、')}），但 writePaths 是空的（寫不了任何地方）`,
+      })
+    }
+    if (tp.permissionMode === 'bypassPermissions') {
+      errors.push({
+        file: f,
+        path: `toolProfiles[${i}].permissionMode`,
+        message: `工具權限設定「${tp.id}」不能用 bypassPermissions（會讓 allowedTools 失效）；請用 dontAsk 加 allowedTools`,
+      })
+    }
+  })
+  const profileIds = new Set(file.toolProfiles.map((x) => x.id))
   const formatIds = new Set(file.deliverableFormats.map((x) => x.id))
   file.departments.forEach((dep, i) => {
+    if (!profileIds.has(dep.toolProfile)) {
+      errors.push({
+        file: f,
+        path: `departments[${i}].toolProfile`,
+        message: `部門「${dep.id}」的工具權限設定「${dep.toolProfile}」不存在於 toolProfiles（可用：${[...profileIds].join('、')}）`,
+      })
+    }
     if (!formatIds.has(dep.deliverableFormat)) {
       errors.push({
         file: f,

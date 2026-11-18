@@ -117,7 +117,12 @@ describe('REST API', () => {
       'fake-scenario.json',
       'flows.json',
       'layout.json',
+      'prompts',
     ])
+    // 部門工作說明（#65）整個 prompts/ 一起複製
+    expect(await readdir(join(store.configDir('beta'), 'prompts'))).toEqual(
+      expect.arrayContaining(['_preamble.md', 'pm.md', 'tech-research.md', 'documentation.md']),
+    )
     expect(await readdir(store.companyDir('beta'))).toEqual(
       expect.arrayContaining(['company.json', 'workspace']),
     )

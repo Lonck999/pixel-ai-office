@@ -14,6 +14,9 @@ function agent(over: Partial<AgentStatus> = {}): AgentStatus {
     agentId: 'pm-1',
     departmentName: '專案經理',
     agentName: '專案經理',
+    toolProfile: 'pm',
+    promptFile: 'prompts/pm.md',
+    sdkTools: ['Read', 'Glob', 'Grep'],
     state: 'idle',
     queuePosition: null,
     runId: null,
@@ -101,6 +104,9 @@ describe('AgentsView', () => {
     const rows = wrapper.findAll('tbody tr')
     expect(rows).toHaveLength(4)
     expect(rows[0]?.text()).toContain('閒置')
+    // #65：部門的工具與工作說明檔
+    expect(rows[0]?.text()).toContain('Read、Glob、Grep')
+    expect(rows[0]?.text()).toContain('prompts/pm.md')
     expect(rows[1]?.text()).toContain('第 2 位')
     expect(rows[2]?.text()).toContain('等你回答')
     expect(rows[2]?.text()).toContain('要手機版嗎？')

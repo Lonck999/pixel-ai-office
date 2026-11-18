@@ -133,6 +133,7 @@ onUnmounted(() => {
           <tr>
             <th>部門</th>
             <th>agent</th>
+            <th>工具與工作說明</th>
             <th>狀態</th>
             <th>說明</th>
             <th>操作</th>
@@ -146,6 +147,10 @@ onUnmounted(() => {
           >
             <td>{{ a.departmentName }}</td>
             <td>{{ a.agentName }}</td>
+            <td class="sub tools">
+              <div>{{ a.sdkTools.length > 0 ? a.sdkTools.join('、') : '（沒有工具）' }}</div>
+              <div v-if="a.promptFile" class="prompt-file">{{ a.promptFile }}</div>
+            </td>
             <td>
               <span class="state" :class="a.state">{{ stateText[a.state] }}</span>
             </td>
@@ -234,6 +239,11 @@ onUnmounted(() => {
 }
 .state.paused {
   background: #ced4da;
+}
+.prompt-file {
+  font-family: monospace;
+  font-size: 0.85em;
+  opacity: 0.8;
 }
 .sub {
   font-size: 12px;

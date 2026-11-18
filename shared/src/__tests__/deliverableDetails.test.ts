@@ -1,0 +1,283 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import {
+  CONFIG_FILES,
+  FORMAT_DETAIL_EXAMPLES,
+  FORMAT_DETAIL_SCHEMAS,
+  HANDOFF_DECISIONS,
+  checkDeliverableDetails,
+  composeFakeDeliverable,
+  deliverableSchema,
+  expectedFreshness,
+  validateCompanyConfig,
+} from '../index.ts'
+import type { ConfigFileKey, FakeResultSpec, KnownFormatId } from '../index.ts'
+
+const defaultsDir = new URL('../../../config/defaults/', import.meta.url)
+const read = (name: string): unknown =>
+  JSON.parse(readFileSync(new URL(name, defaultsDir), 'utf8')) as unknown
+
+// 測試裡直接改 JSON 物件，用寬鬆型別比較好寫
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Loose = any
+
+const FORMATS = Object.keys(FORMAT_DETAIL_SCHEMAS) as KnownFormatId[]
+
+function base(formatId: string, decision: 'pass' | 'reject' | 'question', details: unknown) {
+  return {
+    decision,
+    formatId,
+    done: '做了',
+    missing: '沒有',
+    notes: '無',
+    rejectReason: decision === 'reject' ? '不過' : null,
+    question: decision === 'question' ? '一題' : null,
+    workItems: formatId === 'plan' ? [{ id: 'wi-1', title: '登入', doneWhen: '能登入' }] : [],
+    details,
+  }
+}
+
+function issues(formatId: string, decision: 'pass' | 'reject' | 'question', details: unknown) {
+  const r = deliverableSchema.safeParse(base(formatId, decision, details))
+  return r.success ? [] : r.error.issues.map((i) => `${i.path.join('.')} ${i.message}`)
+}
+
+const ex = (f: KnownFormatId): Loose => structuredClone(FORMAT_DETAIL_EXAMPLES[f])
+
+describe('各交付格式的 details（#65）', () => {
+  it('預設設定的 10 種交付格式都有 schema 與範例，範例本身通過檢查', () => {
+    const file = read(CONFIG_FILES.departments) as { deliverableFormats: Array<{ id: string }> }
+    expect(file.deliverableFormats.map((f) => f.id).sort()).toEqual([...FORMATS].sort())
+    for (const f of FORMATS) expect(issues(f, 'pass', ex(f)), f).toEqual([])
+  })
+
+  it('認得的格式 pass 一定要有 details；退件與問題可以不給（驗證、審查退件例外）', () => {
+    expect(issues('plan', 'pass', null)).toEqual([expect.stringContaining('要有 details')])
+    expect(issues('plan', 'reject', null)).toEqual([])
+    expect(issues('requirements-doc', 'question', null)).toEqual([])
+    expect(issues('verification-report', 'reject', null)).toEqual([
+      expect.stringContaining('要有 details'),
+    ])
+    expect(issues('review-notes', 'reject', null)).toEqual([
+      expect.stringContaining('要有 details'),
+    ])
+  })
+
+  it('不認得的格式（設定檔新增的部門）只檢查共同欄位', () => {
+    expect(issues('security-report', 'pass', null)).toEqual([])
+    expect(issues('security-report', 'pass', { anything: 1 })).toEqual([])
+  })
+
+  it('資料蒐集：新鮮度要跟日期與來源一致、重要說法兩個來源、查不到要寫查不到', () => {
+    expect(
+      expectedFreshness({ official: true, publishedAt: '2026-01-01', checkedAt: '2026-11-18' }),
+    ).toBe('official-recent')
+    expect(
+      expectedFreshness({ official: true, publishedAt: '2025-01-01', checkedAt: '2026-11-18' }),
+    ).toBe('unofficial-or-old')
+    expect(
+      expectedFreshness({ official: false, publishedAt: '2026-11-01', checkedAt: '2026-11-18' }),
+    ).toBe('unofficial-or-old')
+    expect(expectedFreshness({ official: true, publishedAt: null, checkedAt: '2026-11-18' })).toBe(
+      'no-date',
+    )
+
+    const d = ex('research-report')
+    d.items[0].publishedAt = null
+    expect(issues('research-report', 'pass', d)).toEqual([expect.stringContaining('查不到日期')])
+    const d2 = ex('research-report')
+    d2.items[0].important = true
+    expect(issues('research-report', 'pass', d2)).toEqual([expect.stringContaining('兩個來源')])
+    const d3 = ex('research-report')
+    d3.questions[1].answer = '沒有找到'
+    expect(issues('research-report', 'pass', d3)).toEqual([expect.stringContaining('查不到')])
+    const d4 = ex('research-report')
+    d4.items[0].sourceUrl = 'ftp://x'
+    expect(issues('research-report', 'pass', d4).join()).toContain('http')
+    const d5 = ex('research-report')
+    d5.questions[0].itemIds = ['nope']
+    expect(issues('research-report', 'pass', d5)).toEqual([expect.stringContaining('nope')])
+    const d6 = ex('research-report')
+    d6.costAndLicense = []
+    expect(issues('research-report', 'pass', d6)).toEqual([expect.stringContaining('費用與授權')])
+  })
+
+  it('資料蒐集：引用他公司報告超過期限（技術 30 天、產品 90 天）要重新查證', () => {
+    const d = ex('research-report')
+    d.reusedReports = [
+      {
+        companyId: 'other',
+        ref: 'r1',
+        kind: 'tech',
+        reportDate: '2026-10-01',
+        usedAt: '2026-11-18',
+        rechecked: false,
+      },
+      {
+        companyId: 'other',
+        ref: 'r2',
+        kind: 'product',
+        reportDate: '2026-10-01',
+        usedAt: '2026-11-18',
+        rechecked: false,
+      },
+    ]
+    expect(issues('research-report', 'pass', d)).toEqual([
+      expect.stringMatching(/reusedReports\.0.*30 天/),
+    ])
+    d.reusedReports[0].rechecked = true
+    expect(issues('research-report', 'pass', d)).toEqual([])
+  })
+
+  it('需求：交給規劃時待確認要是空的', () => {
+    const d = ex('requirements-doc')
+    d.pending = [{ question: '要不要手機版？', impact: 'high', assumption: '先做（暫定）' }]
+    expect(issues('requirements-doc', 'pass', d)).toEqual([expect.stringContaining('待確認')])
+    expect(issues('requirements-doc', 'question', d)).toEqual([])
+  })
+
+  it('設計：每個畫面要有手機與電腦', () => {
+    const d = ex('design-spec')
+    d.screens[0].viewports = ['desktop']
+    expect(issues('design-spec', 'pass', d)).toEqual([expect.stringContaining('手機')])
+  })
+
+  it('技能：外來的要使用者點頭；放進技能庫要過審查與驗證', () => {
+    const d = ex('skill')
+    d.origin = 'external'
+    expect(issues('skill', 'pass', d).join()).toContain('來源網址')
+    d.sourceUrl = 'https://example.com/skill'
+    expect(issues('skill', 'pass', d).join()).toContain('使用者點頭')
+    d.userApproval = 'approved'
+    expect(issues('skill', 'pass', d)).toEqual([])
+    d.verification = 'pending'
+    expect(issues('skill', 'pass', d)).toEqual([expect.stringContaining('通過審查與驗證')])
+  })
+
+  it('開發：不能在 main 上、測試沒過不能交', () => {
+    const d = ex('change-note')
+    d.branch = 'main'
+    d.tests.passed = false
+    const got = issues('change-note', 'pass', d)
+    expect(got).toHaveLength(2)
+  })
+
+  it('驗證：不過要有重現步驟；退件要指出哪一項不過', () => {
+    const d = ex('verification-report')
+    d.criteria[0].result = 'fail'
+    expect(issues('verification-report', 'reject', d)).toEqual([
+      expect.stringContaining('重現步驟'),
+    ])
+    expect(issues('verification-report', 'reject', ex('verification-report'))).toEqual([
+      expect.stringContaining('退件要指出'),
+    ])
+    const ui = ex('verification-report')
+    ui.uiChecks[1].matchesPrototype = false
+    expect(issues('verification-report', 'pass', ui)).toEqual([
+      expect.stringContaining('不能降低標準'),
+    ])
+  })
+
+  it('審查：有一定要改就要退回；退回要至少一條；沒過不能合併', () => {
+    const d = ex('review-notes')
+    d.comments[0].severity = 'must-fix'
+    expect(issues('review-notes', 'pass', d)).toEqual([expect.stringContaining('一定要改')])
+    expect(issues('review-notes', 'reject', d)).toEqual([expect.stringContaining('沒通過不能合併')])
+    d.merge.merged = false
+    expect(issues('review-notes', 'reject', d)).toEqual([])
+    expect(issues('review-notes', 'reject', ex('review-notes')).join()).toContain('至少一條')
+  })
+
+  it('文件：要有白話摘要與交接文件', () => {
+    const d = ex('handover-doc')
+    d.userSummary = ''
+    expect(issues('handover-doc', 'pass', d).join()).toContain('userSummary')
+  })
+
+  it('假 agent：每種格式 × 每種結論都產生合格的交付', () => {
+    for (const formatId of FORMATS) {
+      for (const decision of HANDOFF_DECISIONS) {
+        for (const agentSkill of ['tech-research', 'requirement-research']) {
+          const spec: FakeResultSpec = {
+            decision,
+            departmentName: '部門',
+            formatId,
+            formatName: formatId,
+            sections: ['做了什麼', '還缺什麼', '要注意什麼', '段落'],
+            rejectReason: '不對',
+            question: '一題',
+            agentSkill,
+            workItems: [{ id: 'wi-1', title: '登入', doneWhen: '能登入' }],
+            options: 3,
+          }
+          const d = composeFakeDeliverable(spec)
+          const r = deliverableSchema.safeParse(d)
+          expect(
+            r.success,
+            `${formatId}/${decision}：${JSON.stringify(r.success ? [] : r.error.issues)}`,
+          ).toBe(true)
+          expect(checkDeliverableDetails(d)).toEqual([])
+        }
+      }
+    }
+  })
+})
+
+describe('部門設定：工具權限與工作說明（#65）', () => {
+  function raw(): Record<ConfigFileKey, unknown> {
+    return {
+      company: read(CONFIG_FILES.company),
+      departments: read(CONFIG_FILES.departments),
+      flows: read(CONFIG_FILES.flows),
+      layout: read(CONFIG_FILES.layout),
+    }
+  }
+  function messages(r: Record<ConfigFileKey, unknown>): string[] {
+    const v = validateCompanyConfig(r)
+    return v.ok ? [] : v.errors.map((e) => `${e.path} ${e.message}`)
+  }
+
+  it('每個部門都要指定工具權限與工作說明', () => {
+    const r = raw()
+    const d = r.departments as Loose
+    delete d.departments[0].toolProfile
+    delete d.departments[1].prompt
+    const got = messages(r)
+    expect(got).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('departments[0].toolProfile'),
+        expect.stringContaining('departments[1].prompt'),
+      ]),
+    )
+  })
+
+  it('工具名稱寫錯、Bash 設定矛盾、寫檔工具沒有可寫路徑、用 bypassPermissions 都擋', () => {
+    const r = raw()
+    const d = r.departments as Loose
+    d.toolProfiles[0].tools.push('Reed')
+    expect(messages(r).join()).toContain('toolProfiles[0].tools')
+
+    const r2 = raw()
+    const d2 = r2.departments as Loose
+    const research = d2.toolProfiles.find((p: Loose) => p.id === 'research')
+    research.bash.policy = 'any'
+    const docs = d2.toolProfiles.find((p: Loose) => p.id === 'documentation')
+    docs.writePaths = []
+    const review = d2.toolProfiles.find((p: Loose) => p.id === 'review')
+    review.bash.allow = []
+    const dev = d2.toolProfiles.find((p: Loose) => p.id === 'development')
+    dev.permissionMode = 'bypassPermissions'
+    const got = messages(r2).join('\n')
+    expect(got).toContain('允許 Bash，但 tools 裡沒有 Bash')
+    expect(got).toContain('writePaths 是空的')
+    expect(got).toContain('沒有列任何指令')
+    expect(got).toContain('不能用 bypassPermissions')
+  })
+
+  it('工具權限設定 id 不能重複', () => {
+    const r = raw()
+    const d = r.departments as Loose
+    d.toolProfiles.push(structuredClone(d.toolProfiles[0]))
+    expect(messages(r).join()).toContain('工具權限設定 id「pm」重複')
+  })
+})
