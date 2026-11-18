@@ -32,8 +32,7 @@ export interface ConfigError {
 }
 
 export type ValidationResult =
-  | { ok: true; config: CompanyConfig; errors: [] }
-  | { ok: false; errors: ConfigError[] }
+  { ok: true; config: CompanyConfig; errors: [] } | { ok: false; errors: ConfigError[] }
 
 /** 把 zod 的路徑轉成 `flows[0].edges[3].to` 這種好讀的寫法 */
 export function formatPath(path: ReadonlyArray<PropertyKey>): string {
@@ -80,7 +79,11 @@ function findDuplicates(ids: ReadonlyArray<string>): Array<{ id: string; index: 
 function checkDepartments(file: DepartmentsFile, errors: ConfigError[]): void {
   const f = CONFIG_FILES.departments
   for (const d of findDuplicates(file.deliverableFormats.map((x) => x.id))) {
-    errors.push({ file: f, path: `deliverableFormats[${d.index}].id`, message: `交付格式 id「${d.id}」重複` })
+    errors.push({
+      file: f,
+      path: `deliverableFormats[${d.index}].id`,
+      message: `交付格式 id「${d.id}」重複`,
+    })
   }
   file.deliverableFormats.forEach((fmt, i) => {
     for (const section of REQUIRED_HANDOFF_SECTIONS) {
@@ -101,7 +104,11 @@ function checkDepartments(file: DepartmentsFile, errors: ConfigError[]): void {
     dep.agents.map((a, ai) => ({ id: a.id, path: `departments[${di}].agents[${ai}].id` })),
   )
   for (const d of findDuplicates(agentRefs.map((x) => x.id))) {
-    errors.push({ file: f, path: agentRefs[d.index]?.path ?? '', message: `agent id「${d.id}」重複（整家公司內不能重複）` })
+    errors.push({
+      file: f,
+      path: agentRefs[d.index]?.path ?? '',
+      message: `agent id「${d.id}」重複（整家公司內不能重複）`,
+    })
   }
   const formatIds = new Set(file.deliverableFormats.map((x) => x.id))
   file.departments.forEach((dep, i) => {
@@ -127,15 +134,27 @@ function checkFlow(
   const where = `流程「${flow.id}」`
 
   for (const d of findDuplicates(flow.nodes.map((n) => n.id))) {
-    errors.push({ file: f, path: `${base}.nodes[${d.index}].id`, message: `${where}的節點 id「${d.id}」重複` })
+    errors.push({
+      file: f,
+      path: `${base}.nodes[${d.index}].id`,
+      message: `${where}的節點 id「${d.id}」重複`,
+    })
   }
   for (const d of findDuplicates(flow.edges.map((e) => e.id))) {
-    errors.push({ file: f, path: `${base}.edges[${d.index}].id`, message: `${where}的邊 id「${d.id}」重複` })
+    errors.push({
+      file: f,
+      path: `${base}.edges[${d.index}].id`,
+      message: `${where}的邊 id「${d.id}」重複`,
+    })
   }
 
   const starts = flow.nodes.filter((n) => n.type === 'start')
   if (starts.length !== 1) {
-    errors.push({ file: f, path: `${base}.nodes`, message: `${where}要剛好一個起點（start），目前有 ${starts.length} 個` })
+    errors.push({
+      file: f,
+      path: `${base}.nodes`,
+      message: `${where}要剛好一個起點（start），目前有 ${starts.length} 個`,
+    })
   }
   if (!flow.nodes.some((n) => n.type === 'end')) {
     errors.push({ file: f, path: `${base}.nodes`, message: `${where}至少要有一個終點（end）` })
@@ -147,13 +166,25 @@ function checkFlow(
     if (node.type === 'department') {
       const dep = departments.get(node.department)
       if (!dep) {
-        errors.push({ file: f, path: `${p}.department`, message: `${where}的節點「${node.id}」引用了不存在的部門「${node.department}」` })
+        errors.push({
+          file: f,
+          path: `${p}.department`,
+          message: `${where}的節點「${node.id}」引用了不存在的部門「${node.department}」`,
+        })
       } else if (node.agent !== undefined && !dep.agents.some((a) => a.id === node.agent)) {
-        errors.push({ file: f, path: `${p}.agent`, message: `${where}的節點「${node.id}」引用的 agent「${node.agent}」不在部門「${dep.id}」裡` })
+        errors.push({
+          file: f,
+          path: `${p}.agent`,
+          message: `${where}的節點「${node.id}」引用的 agent「${node.agent}」不在部門「${dep.id}」裡`,
+        })
       }
     }
     if (node.type === 'end' && node.next !== undefined && !flowIds.has(node.next)) {
-      errors.push({ file: f, path: `${p}.next`, message: `${where}的終點「${node.id}」要接的流程「${node.next}」不存在` })
+      errors.push({
+        file: f,
+        path: `${p}.next`,
+        message: `${where}的終點「${node.id}」要接的流程「${node.next}」不存在`,
+      })
     }
     if (node.type === 'userGate') {
       if (!(GATE_SETTING_KEYS as ReadonlyArray<string>).includes(node.settingKey)) {
@@ -165,7 +196,11 @@ function checkFlow(
       }
       const outKinds = flow.edges.filter((e) => e.from === node.id).map((e) => e.kind)
       if (!outKinds.includes('approve') || !outKinds.includes('revise')) {
-        errors.push({ file: f, path: p, message: `${where}的確認關卡「${node.id}」要同時有「可以」（approve）與「要改」（revise）兩條出去的邊` })
+        errors.push({
+          file: f,
+          path: p,
+          message: `${where}的確認關卡「${node.id}」要同時有「可以」（approve）與「要改」（revise）兩條出去的邊`,
+        })
       }
     }
   })
@@ -174,16 +209,40 @@ function checkFlow(
     const p = `${base}.edges[${ei}]`
     const from = nodes.get(edge.from)
     const to = nodes.get(edge.to)
-    if (!from) errors.push({ file: f, path: `${p}.from`, message: `${where}的邊「${edge.id}」的起點「${edge.from}」不是這張流程圖的節點` })
-    if (!to) errors.push({ file: f, path: `${p}.to`, message: `${where}的邊「${edge.id}」的終點「${edge.to}」不是這張流程圖的節點` })
+    if (!from)
+      errors.push({
+        file: f,
+        path: `${p}.from`,
+        message: `${where}的邊「${edge.id}」的起點「${edge.from}」不是這張流程圖的節點`,
+      })
+    if (!to)
+      errors.push({
+        file: f,
+        path: `${p}.to`,
+        message: `${where}的邊「${edge.id}」的終點「${edge.to}」不是這張流程圖的節點`,
+      })
     if (!from || !to) return
-    if (from.type === 'end') errors.push({ file: f, path: `${p}.from`, message: `${where}的邊「${edge.id}」不能從終點出發` })
-    if (to.type === 'start') errors.push({ file: f, path: `${p}.to`, message: `${where}的邊「${edge.id}」不能連回起點` })
+    if (from.type === 'end')
+      errors.push({
+        file: f,
+        path: `${p}.from`,
+        message: `${where}的邊「${edge.id}」不能從終點出發`,
+      })
+    if (to.type === 'start')
+      errors.push({ file: f, path: `${p}.to`, message: `${where}的邊「${edge.id}」不能連回起點` })
     if ((edge.kind === 'approve' || edge.kind === 'revise') && from.type !== 'userGate') {
-      errors.push({ file: f, path: `${p}.kind`, message: `${where}的邊「${edge.id}」是 ${edge.kind}，只能從確認關卡（userGate）出發` })
+      errors.push({
+        file: f,
+        path: `${p}.kind`,
+        message: `${where}的邊「${edge.id}」是 ${edge.kind}，只能從確認關卡（userGate）出發`,
+      })
     }
     if (edge.kind === 'reject' && (from.type !== 'department' || to.type !== 'department')) {
-      errors.push({ file: f, path: `${p}.kind`, message: `${where}的退件邊「${edge.id}」兩端都必須是部門` })
+      errors.push({
+        file: f,
+        path: `${p}.kind`,
+        message: `${where}的退件邊「${edge.id}」兩端都必須是部門`,
+      })
     }
     // 只有可以直接找使用者的部門能連到「使用者回答」節點
     for (const [self, other] of [
@@ -225,13 +284,21 @@ function checkFlow(
     }
     flow.nodes.forEach((n, ni) => {
       if (!seen.has(n.id)) {
-        errors.push({ file: f, path: `${base}.nodes[${ni}]`, message: `${where}的節點「${n.id}」從起點走不到` })
+        errors.push({
+          file: f,
+          path: `${base}.nodes[${ni}]`,
+          message: `${where}的節點「${n.id}」從起點走不到`,
+        })
       }
     })
   }
 }
 
-function checkFlows(file: FlowsFile, departments: Map<string, DepartmentConfig>, errors: ConfigError[]): void {
+function checkFlows(
+  file: FlowsFile,
+  departments: Map<string, DepartmentConfig>,
+  errors: ConfigError[],
+): void {
   const f = CONFIG_FILES.flows
   for (const d of findDuplicates(file.flows.map((x) => x.id))) {
     errors.push({ file: f, path: `flows[${d.index}].id`, message: `流程 id「${d.id}」重複` })
@@ -243,7 +310,11 @@ function checkFlows(file: FlowsFile, departments: Map<string, DepartmentConfig>,
   file.flows.forEach((flow, fi) => checkFlow(flow, fi, departments, flowIds, errors))
 }
 
-function checkLayout(file: LayoutFile, departments: Map<string, DepartmentConfig>, errors: ConfigError[]): void {
+function checkLayout(
+  file: LayoutFile,
+  departments: Map<string, DepartmentConfig>,
+  errors: ConfigError[],
+): void {
   const f = CONFIG_FILES.layout
   for (const d of findDuplicates(file.zones.map((z) => z.id))) {
     errors.push({ file: f, path: `zones[${d.index}].id`, message: `區域 id「${d.id}」重複` })
@@ -252,22 +323,42 @@ function checkLayout(file: LayoutFile, departments: Map<string, DepartmentConfig
   file.zones.forEach((zone, i) => {
     const p = `zones[${i}]`
     if (zone.x + zone.w > width || zone.y + zone.h > height) {
-      errors.push({ file: f, path: p, message: `區域「${zone.id}」超出樓層範圍（樓層 ${width}×${height} 格）` })
+      errors.push({
+        file: f,
+        path: p,
+        message: `區域「${zone.id}」超出樓層範圍（樓層 ${width}×${height} 格）`,
+      })
     }
     if (zone.kind === 'department') {
       if (zone.department === undefined) {
-        errors.push({ file: f, path: `${p}.department`, message: `部門區「${zone.id}」要填 department` })
+        errors.push({
+          file: f,
+          path: `${p}.department`,
+          message: `部門區「${zone.id}」要填 department`,
+        })
       } else {
         const dep = departments.get(zone.department)
         if (!dep) {
-          errors.push({ file: f, path: `${p}.department`, message: `區域「${zone.id}」引用了不存在的部門「${zone.department}」` })
+          errors.push({
+            file: f,
+            path: `${p}.department`,
+            message: `區域「${zone.id}」引用了不存在的部門「${zone.department}」`,
+          })
         } else {
           if (zone.seats.length < dep.agents.length) {
-            errors.push({ file: f, path: `${p}.seats`, message: `部門區「${zone.id}」只有 ${zone.seats.length} 個座位，但部門「${dep.id}」有 ${dep.agents.length} 個 agent` })
+            errors.push({
+              file: f,
+              path: `${p}.seats`,
+              message: `部門區「${zone.id}」只有 ${zone.seats.length} 個座位，但部門「${dep.id}」有 ${dep.agents.length} 個 agent`,
+            })
           }
           zone.seats.forEach((seat, si) => {
             if (seat.agent !== undefined && !dep.agents.some((a) => a.id === seat.agent)) {
-              errors.push({ file: f, path: `${p}.seats[${si}].agent`, message: `座位指定的 agent「${seat.agent}」不在部門「${dep.id}」裡` })
+              errors.push({
+                file: f,
+                path: `${p}.seats[${si}].agent`,
+                message: `座位指定的 agent「${seat.agent}」不在部門「${dep.id}」裡`,
+              })
             }
           })
         }
@@ -276,9 +367,14 @@ function checkLayout(file: LayoutFile, departments: Map<string, DepartmentConfig
       errors.push({ file: f, path: `${p}.department`, message: `共用區「${zone.id}」不能指定部門` })
     }
     zone.seats.forEach((seat, si) => {
-      const inside = seat.x >= zone.x && seat.x < zone.x + zone.w && seat.y >= zone.y && seat.y < zone.y + zone.h
+      const inside =
+        seat.x >= zone.x && seat.x < zone.x + zone.w && seat.y >= zone.y && seat.y < zone.y + zone.h
       if (!inside) {
-        errors.push({ file: f, path: `${p}.seats[${si}]`, message: `區域「${zone.id}」的座位 (${seat.x},${seat.y}) 在區域外` })
+        errors.push({
+          file: f,
+          path: `${p}.seats[${si}]`,
+          message: `區域「${zone.id}」的座位 (${seat.x},${seat.y}) 在區域外`,
+        })
       }
     })
   })
@@ -288,7 +384,8 @@ function checkLayout(file: LayoutFile, departments: Map<string, DepartmentConfig
       const za = file.zones[a]
       const zb = file.zones[b]
       if (!za || !zb) continue
-      const overlap = za.x < zb.x + zb.w && zb.x < za.x + za.w && za.y < zb.y + zb.h && zb.y < za.y + za.h
+      const overlap =
+        za.x < zb.x + zb.w && zb.x < za.x + za.w && za.y < zb.y + zb.h && zb.y < za.y + za.h
       if (overlap) {
         errors.push({ file: f, path: `zones[${b}]`, message: `區域「${zb.id}」和「${za.id}」重疊` })
       }
@@ -296,9 +393,15 @@ function checkLayout(file: LayoutFile, departments: Map<string, DepartmentConfig
   }
   // 每個部門剛好一區
   for (const dep of departments.values()) {
-    const count = file.zones.filter((z) => z.kind === 'department' && z.department === dep.id).length
+    const count = file.zones.filter(
+      (z) => z.kind === 'department' && z.department === dep.id,
+    ).length
     if (count !== 1) {
-      errors.push({ file: f, path: 'zones', message: `部門「${dep.id}」要剛好一個部門區，目前有 ${count} 個` })
+      errors.push({
+        file: f,
+        path: 'zones',
+        message: `部門「${dep.id}」要剛好一個部門區，目前有 ${count} 個`,
+      })
     }
   }
   const kindNames: Record<(typeof SHARED_ZONE_KINDS)[number], string> = {
@@ -308,7 +411,11 @@ function checkLayout(file: LayoutFile, departments: Map<string, DepartmentConfig
   }
   for (const kind of SHARED_ZONE_KINDS) {
     if (!file.zones.some((z) => z.kind === kind)) {
-      errors.push({ file: f, path: 'zones', message: `缺少共用區「${kindNames[kind]}」（kind: ${kind}）` })
+      errors.push({
+        file: f,
+        path: 'zones',
+        message: `缺少共用區「${kindNames[kind]}」（kind: ${kind}）`,
+      })
     }
   }
 }
@@ -320,7 +427,12 @@ function checkLayout(file: LayoutFile, departments: Map<string, DepartmentConfig
 export function validateCompanyConfig(raw: Record<ConfigFileKey, unknown>): ValidationResult {
   const errors: ConfigError[] = []
   const company = parseFile(companyTemplateSchema, raw.company, CONFIG_FILES.company, errors)
-  const departments = parseFile(departmentsFileSchema, raw.departments, CONFIG_FILES.departments, errors)
+  const departments = parseFile(
+    departmentsFileSchema,
+    raw.departments,
+    CONFIG_FILES.departments,
+    errors,
+  )
   const flows = parseFile(flowsFileSchema, raw.flows, CONFIG_FILES.flows, errors)
   const layout = parseFile(layoutFileSchema, raw.layout, CONFIG_FILES.layout, errors)
   if (!company || !departments || !flows || !layout) return { ok: false, errors }

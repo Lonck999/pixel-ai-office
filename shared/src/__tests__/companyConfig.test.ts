@@ -136,9 +136,9 @@ describe('錯誤的設定', () => {
     const raw = loadDefaults()
     const node = (raw.flows as Loose).flows[0].nodes.find((n: Loose) => n.id === 'tech-research')
     node.agent = 'design-1'
-    expect(
-      messages(raw).some((m) => m.includes('agent「design-1」不在部門「research」裡')),
-    ).toBe(true)
+    expect(messages(raw).some((m) => m.includes('agent「design-1」不在部門「research」裡'))).toBe(
+      true,
+    )
   })
 
   it('沒有找使用者權限的部門連到使用者', () => {

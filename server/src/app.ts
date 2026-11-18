@@ -1,0 +1,103 @@
+import Fastify from 'fastify'
+import type { FastifyInstance, FastifyServerOptions } from 'fastify'
+import { COMPANY_ACTIONS } from '@pixel-ai-office/shared'
+import type {
+  ApiErrorResponse,
+  CompanyAction,
+  CompanyListResponse,
+  CompanyResponse,
+  HealthResponse,
+} from '@pixel-ai-office/shared'
+import { ServiceError } from './companies/companyService.ts'
+import type { CompanyService } from './companies/companyService.ts'
+
+export interface AppOptions {
+  service: CompanyService
+  version: string
+  dockerEnabled: boolean
+  logger?: FastifyServerOptions['logger']
+}
+
+function errorBody(code: string, message: string, details?: unknown): ApiErrorResponse {
+  return { error: details === undefined ? { code, message } : { code, message, details } }
+}
+
+/** 建立 Fastify app（不 listen；測試用 app.inject 直接打） */
+export function buildApp(options: AppOptions): FastifyInstance {
+  const app = Fastify({ logger: options.logger ?? false })
+  const { service } = options
+
+  app.setErrorHandler((err, request, reply) => {
+    if (err instanceof ServiceError) {
+      return reply.status(err.statusCode).send(errorBody(err.code, err.message, err.details))
+    }
+    const e = err as { statusCode?: number; message?: string }
+    // Fastify 自己的錯誤（例如 JSON 格式錯）
+    if (typeof e.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 500) {
+      return reply
+        .status(e.statusCode)
+        .send(errorBody('BAD_REQUEST', `請求格式不對：${e.message ?? ''}`))
+    }
+    request.log.error(err)
+    return reply
+      .status(500)
+      .send(errorBody('INTERNAL_ERROR', `伺服器內部錯誤：${e.message ?? String(err)}`))
+  })
+
+  app.setNotFoundHandler((request, reply) => {
+    reply.status(404).send(errorBody('NOT_FOUND', `沒有這個 API：${request.method} ${request.url}`))
+  })
+
+  app.get('/api/health', async (): Promise<HealthResponse> => ({
+    status: 'ok',
+    version: options.version,
+    time: new Date().toISOString(),
+    docker: { enabled: options.dockerEnabled },
+  }))
+
+  app.get<{ Querystring: { includeArchived?: string } }>(
+    '/api/companies',
+    async (request): Promise<CompanyListResponse> => {
+      const includeArchived = request.query.includeArchived === 'true'
+      return { companies: await service.list({ includeArchived }) }
+    },
+  )
+
+  app.get<{ Params: { id: string } }>(
+    '/api/companies/:id',
+    async (request): Promise<CompanyResponse> => ({
+      company: await service.get(request.params.id),
+    }),
+  )
+
+  app.post('/api/companies', async (request, reply): Promise<CompanyResponse> => {
+    const company = await service.create(request.body ?? {})
+    reply.status(201)
+    return { company }
+  })
+
+  app.post<{ Params: { id: string; action: string } }>(
+    '/api/companies/:id/:action',
+    async (request): Promise<CompanyResponse> => {
+      const { id, action } = request.params
+      if (!(COMPANY_ACTIONS as readonly string[]).includes(action)) {
+        throw new ServiceError(
+          404,
+          'NOT_FOUND',
+          `沒有這個動作：${action}（可用：${COMPANY_ACTIONS.join('、')}）`,
+        )
+      }
+      return { company: await service.act(id, action as CompanyAction) }
+    },
+  )
+
+  // 刪除 = 封存：結束公司，資料保留、不再顯示（docs「大樓總覽第一版功能」⑥）
+  app.delete<{ Params: { id: string } }>(
+    '/api/companies/:id',
+    async (request): Promise<CompanyResponse> => ({
+      company: await service.act(request.params.id, 'archive'),
+    }),
+  )
+
+  return app
+}

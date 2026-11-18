@@ -8,8 +8,18 @@
       "description": "對應 docs 圖 1（v7）。專案經理只開案，需求、資料蒐集、規劃、設計之間直接互相找。技能部門任何部門都能直接找、文件部門每一關都收到一份，由部門權限處理，不畫在圖上。",
       "nodes": [
         { "type": "start", "id": "start", "label": "你提出一個想法或工作" },
-        { "type": "department", "id": "pm-intake", "label": "專案經理：收件、開案", "department": "pm" },
-        { "type": "department", "id": "req", "label": "需求部門：了解需求、反向追問細節", "department": "requirements" },
+        {
+          "type": "department",
+          "id": "pm-intake",
+          "label": "專案經理：收件、開案",
+          "department": "pm"
+        },
+        {
+          "type": "department",
+          "id": "req",
+          "label": "需求部門：了解需求、反向追問細節",
+          "department": "requirements"
+        },
         {
           "type": "department",
           "id": "req-research",
@@ -18,7 +28,12 @@
           "agent": "requirement-research"
         },
         { "type": "user", "id": "user-answer", "label": "你回答：要不要照別人的做法、其他細節" },
-        { "type": "department", "id": "plan", "label": "規劃部門：規劃架構、檢查少了哪些層面", "department": "planning" },
+        {
+          "type": "department",
+          "id": "plan",
+          "label": "規劃部門：規劃架構、檢查少了哪些層面",
+          "department": "planning"
+        },
         {
           "type": "department",
           "id": "tech-research",
@@ -26,14 +41,24 @@
           "department": "research",
           "agent": "tech-research"
         },
-        { "type": "department", "id": "design", "label": "設計部門：UI/UX、互動設計", "department": "design" },
+        {
+          "type": "department",
+          "id": "design",
+          "label": "設計部門：UI/UX、互動設計",
+          "department": "design"
+        },
         {
           "type": "userGate",
           "id": "confirm-plan",
           "label": "你確認規劃（每家公司可設定，預設要確認）",
           "settingKey": "requireUserConfirmPlan"
         },
-        { "type": "end", "id": "to-dispatch", "label": "接圖 2：分派與開發", "next": "dispatch-to-done" }
+        {
+          "type": "end",
+          "id": "to-dispatch",
+          "label": "接圖 2：分派與開發",
+          "next": "dispatch-to-done"
+        }
       ],
       "edges": [
         { "id": "e-submit", "from": "start", "to": "pm-intake", "kind": "handoff" },
@@ -54,9 +79,21 @@
           "label": "反向追問（一次一題）",
           "bidirectional": true
         },
-        { "id": "e-req-notify-design", "from": "req", "to": "design", "kind": "notify", "label": "需求要有畫面" },
+        {
+          "id": "e-req-notify-design",
+          "from": "req",
+          "to": "design",
+          "kind": "notify",
+          "label": "需求要有畫面"
+        },
         { "id": "e-req-plan", "from": "req", "to": "plan", "kind": "handoff", "label": "需求文件" },
-        { "id": "e-plan-reject", "from": "plan", "to": "req", "kind": "reject", "label": "有缺，退回" },
+        {
+          "id": "e-plan-reject",
+          "from": "plan",
+          "to": "req",
+          "kind": "reject",
+          "label": "有缺，退回"
+        },
         {
           "id": "e-plan-tech-research",
           "from": "plan",
@@ -80,8 +117,20 @@
           "kind": "handoff",
           "label": "規劃書（2～3 個方案，經專案經理轉給你）"
         },
-        { "id": "e-confirm-revise", "from": "confirm-plan", "to": "plan", "kind": "revise", "label": "要改" },
-        { "id": "e-confirm-ok", "from": "confirm-plan", "to": "to-dispatch", "kind": "approve", "label": "可以" }
+        {
+          "id": "e-confirm-revise",
+          "from": "confirm-plan",
+          "to": "plan",
+          "kind": "revise",
+          "label": "要改"
+        },
+        {
+          "id": "e-confirm-ok",
+          "from": "confirm-plan",
+          "to": "to-dispatch",
+          "kind": "approve",
+          "label": "可以"
+        }
       ]
     },
     {
@@ -90,24 +139,68 @@
       "description": "對應 docs 圖 2（v7）的第一版：審查是最後一關，通過就由審查部門合併。資安、部署部門之後才加（加在審查與回報之間）。",
       "nodes": [
         { "type": "start", "id": "start", "label": "接圖 1：規劃已確認" },
-        { "type": "department", "id": "pm-dispatch", "label": "專案經理：拆工作、分派、追進度", "department": "pm" },
-        { "type": "department", "id": "dev", "label": "開發部門：照規劃與設計稿做", "department": "development" },
+        {
+          "type": "department",
+          "id": "pm-dispatch",
+          "label": "專案經理：拆工作、分派、追進度",
+          "department": "pm"
+        },
+        {
+          "type": "department",
+          "id": "dev",
+          "label": "開發部門：照規劃與設計稿做",
+          "department": "development"
+        },
         {
           "type": "department",
           "id": "verify",
           "label": "驗證部門：功能對不對、畫面和互動跟設計稿一致嗎",
           "department": "verification"
         },
-        { "type": "department", "id": "review", "label": "審查部門：寫得好嗎、有安全問題嗎", "department": "review" },
-        { "type": "department", "id": "pm-report", "label": "專案經理：回報給你", "department": "pm" },
+        {
+          "type": "department",
+          "id": "review",
+          "label": "審查部門：寫得好嗎、有安全問題嗎",
+          "department": "review"
+        },
+        {
+          "type": "department",
+          "id": "pm-report",
+          "label": "專案經理：回報給你",
+          "department": "pm"
+        },
         { "type": "end", "id": "done", "label": "完成（你點頭結案）" }
       ],
       "edges": [
         { "id": "e-start", "from": "start", "to": "pm-dispatch", "kind": "handoff" },
-        { "id": "e-dispatch", "from": "pm-dispatch", "to": "dev", "kind": "handoff", "label": "工作單" },
-        { "id": "e-dev-verify", "from": "dev", "to": "verify", "kind": "handoff", "label": "程式改動與說明" },
-        { "id": "e-verify-reject", "from": "verify", "to": "dev", "kind": "reject", "label": "不過" },
-        { "id": "e-verify-review", "from": "verify", "to": "review", "kind": "handoff", "label": "過" },
+        {
+          "id": "e-dispatch",
+          "from": "pm-dispatch",
+          "to": "dev",
+          "kind": "handoff",
+          "label": "工作單"
+        },
+        {
+          "id": "e-dev-verify",
+          "from": "dev",
+          "to": "verify",
+          "kind": "handoff",
+          "label": "程式改動與說明"
+        },
+        {
+          "id": "e-verify-reject",
+          "from": "verify",
+          "to": "dev",
+          "kind": "reject",
+          "label": "不過"
+        },
+        {
+          "id": "e-verify-review",
+          "from": "verify",
+          "to": "review",
+          "kind": "handoff",
+          "label": "過"
+        },
         {
           "id": "e-review-reject",
           "from": "review",
@@ -122,7 +215,13 @@
           "kind": "handoff",
           "label": "過：審查部門合併進正式版本"
         },
-        { "id": "e-report", "from": "pm-report", "to": "done", "kind": "handoff", "label": "完成報告" }
+        {
+          "id": "e-report",
+          "from": "pm-report",
+          "to": "done",
+          "kind": "handoff",
+          "label": "完成報告"
+        }
       ]
     }
   ]

@@ -1,7 +1,6 @@
 import { z } from 'zod'
 import { idSchema, nameSchema } from './schemas/common.ts'
-import { companySettingsSchema } from './schemas/company.ts'
-import type { CompanySettings, CompanyStatus } from './schemas/company.ts'
+import { companySettingsSchema, companyStatusSchema } from './schemas/company.ts'
 
 /**
  * REST API 的請求與回應格式（後端 server/ 與前端 web/ 共用）。
@@ -23,28 +22,35 @@ export const CONTAINER_STATES = [
 ] as const
 export type ContainerState = (typeof CONTAINER_STATES)[number]
 
-export interface CompanyContainerInfo {
-  /** 容器名稱，例如 pao-company-acme */
-  name: string
-  state: ContainerState
-  /** 最後一次 docker 操作的錯誤（中文說明＋docker 原始訊息）；沒有就是 null */
-  lastError: string | null
-}
+export const companyContainerInfoSchema = z
+  .object({
+    /** 容器名稱，例如 pao-company-acme */
+    name: z.string().min(1),
+    state: z.enum(CONTAINER_STATES),
+    /** 最後一次 docker 操作的錯誤（中文說明＋docker 原始訊息）；沒有就是 null */
+    lastError: z.string().nullable(),
+  })
+  .strict()
+export type CompanyContainerInfo = z.infer<typeof companyContainerInfoSchema>
 
 /** 存在資料目錄 companies/<id>/company.json 的公司狀態 */
-export interface CompanyRecord {
-  id: string
-  name: string
-  floor: number
-  status: CompanyStatus
-  priority: boolean
-  settings: CompanySettings
-  /** 從哪個範本建立 */
-  templateId: string
-  createdAt: string
-  updatedAt: string
-  container: CompanyContainerInfo
-}
+export const companyRecordSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    id: idSchema,
+    name: nameSchema,
+    floor: z.number().int().min(1),
+    status: companyStatusSchema,
+    priority: z.boolean(),
+    settings: companySettingsSchema,
+    /** 從哪個範本建立 */
+    templateId: idSchema,
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+    container: companyContainerInfoSchema,
+  })
+  .strict()
+export type CompanyRecord = z.infer<typeof companyRecordSchema>
 
 export const createCompanyRequestSchema = z
   .object({
