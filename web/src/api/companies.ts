@@ -21,7 +21,7 @@ export class ApiError extends Error {
 }
 
 /** 所有請求都打同源的 /api，開發時由 Vite proxy 轉到後端（web/vite.config.ts） */
-async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
+export async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
   let res: Response
   try {
     res = await fetch(url, {
