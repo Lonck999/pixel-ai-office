@@ -42,6 +42,17 @@ export interface CompanyServiceOptions {
   templateDir: string
   now?: () => Date
   generateId?: () => string
+  /** 公司狀態改變前後要通知誰（agent 執行層：暫停前先讓正在跑的 agent 結束） */
+  hooks?: CompanyLifecycleHooks
+}
+
+export interface CompanyLifecycleHooks {
+  /** 暫停前：停止這家公司正在跑的 agent（排隊中的不會開始） */
+  beforePause?: (companyId: string) => Promise<void>
+  /** 恢復後：被暫停的工作重新排隊 */
+  afterResume?: (companyId: string) => Promise<void>
+  /** 封存前：取消這家公司所有工作 */
+  beforeArchive?: (companyId: string) => Promise<void>
 }
 
 const zhTW = z.locales.zhTW()
@@ -57,6 +68,7 @@ export class CompanyService {
   private readonly templateDir: string
   private readonly now: () => Date
   private readonly generateId: () => string
+  private readonly hooks: CompanyLifecycleHooks
   private queue: Promise<unknown> = Promise.resolve()
 
   constructor(options: CompanyServiceOptions) {
@@ -66,6 +78,7 @@ export class CompanyService {
     this.templateDir = options.templateDir
     this.now = options.now ?? (() => new Date())
     this.generateId = options.generateId ?? (() => `c-${randomBytes(4).toString('hex')}`)
+    this.hooks = options.hooks ?? {}
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -157,6 +170,7 @@ export class CompanyService {
         )
       }
       if (action === 'pause') {
+        await this.hooks.beforePause?.(id)
         record.status = 'paused'
         await this.dockerStep(record, async () => {
           const state = await this.docker.status(id)
@@ -166,8 +180,10 @@ export class CompanyService {
       } else if (action === 'resume') {
         record.status = 'active'
         await this.dockerStep(record, () => this.ensureRunning(record))
+        await this.hooks.afterResume?.(id)
       } else {
         // 封存：刪容器，工作區與容器家目錄 volume 都保留
+        await this.hooks.beforeArchive?.(id)
         record.status = 'archived'
         await this.dockerStep(record, () => this.docker.remove(id))
       }

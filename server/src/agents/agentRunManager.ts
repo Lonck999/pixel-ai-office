@@ -1,0 +1,844 @@
+import { randomBytes } from 'node:crypto'
+import {
+  LineSplitter,
+  fakeScriptSchema,
+  formatPath,
+  parseAgentEventLine,
+  startRunRequestSchema,
+} from '@pixel-ai-office/shared'
+import type {
+  AgentEvent,
+  AgentKey,
+  AgentListResponse,
+  AgentMode,
+  AgentRun,
+  AgentStatus,
+  QuotaSnapshot,
+  QuotaStatus,
+  RunStatus,
+  RunnerJob,
+  SlotsInfo,
+  ToolActivity,
+} from '@pixel-ai-office/shared'
+import { z } from 'zod'
+import { ServiceError } from '../companies/companyService.ts'
+import type { ClaudeAuthMode } from '../config.ts'
+import type { EventBus } from './eventBus.ts'
+import { lowWindows } from './quota.ts'
+import type { QuotaProvider } from './quota.ts'
+import type { RunnerHandle, RunnerLauncher } from './runnerLauncher.ts'
+import type { RuntimeState, RuntimeStore } from './runtimeStore.ts'
+import { agentKeyOf, computeAgentStatuses, pickRunsToStart } from './scheduler.ts'
+import type { AgentMeta, CompanyInfo, DepartmentInfo } from './scheduler.ts'
+
+/** 公司資料從哪裡來（CompanyStore＋各公司設定檔）；測試可換成假的 */
+export interface CompanyDirectory {
+  /** 所有公司（含封存） */
+  list(): Promise<CompanyInfo[]>
+  /** 這家公司的部門與 agent（讀這家公司自己的 departments.json） */
+  departments(companyId: string): Promise<DepartmentInfo[]>
+  /** 主機上的工作區（local launcher 用） */
+  workspaceDir(companyId: string): string
+}
+
+export interface AgentRunManagerSettings {
+  maxConcurrent: number
+  quotaPausePercent: number
+  quotaPollMs: number
+  cancelGraceMs: number
+  defaultMode: AgentMode
+  auth: ClaudeAuthMode
+  containerWorkspace: string
+}
+
+export type Logger = (level: 'info' | 'warn' | 'error', message: string, data?: object) => void
+
+export interface AgentRunManagerOptions {
+  directory: CompanyDirectory
+  launcher: RunnerLauncher
+  quota: QuotaProvider
+  store: RuntimeStore
+  bus: EventBus
+  settings: AgentRunManagerSettings
+  log?: Logger
+  now?: () => Date
+  newRunId?: () => string
+}
+
+/** 執行中的工作被中斷的原因 */
+type Interrupt = 'user' | 'quota' | 'company' | 'shutdown'
+
+interface ProcState {
+  handle: RunnerHandle
+  interrupt: Interrupt | null
+  finish: Extract<AgentEvent, { type: 'session.finished' }> | null
+  killTimer: NodeJS.Timeout | null
+  /** 事件依序寫檔 */
+  writeChain: Promise<void>
+  stderrTail: string
+  invalidLines: number
+  exited: Promise<void>
+  resolveExited: () => void
+}
+
+const zhTW = z.locales.zhTW()
+
+/**
+ * agent 執行管理：排隊（全平台名額、優先公司插隊）、啟動 runner、把事件轉成 agent 狀態、
+ * 額度不足暫停、公司暫停、存檔，並把變化發到事件匯流排（SSE）。
+ */
+export class AgentRunManager {
+  private readonly o: AgentRunManagerOptions
+  private readonly log: Logger
+  private readonly now: () => Date
+  private readonly newRunId: () => string
+  private state: RuntimeState = {
+    schemaVersion: 1,
+    nextSeq: 1,
+    quotaPause: null,
+    agents: {},
+    runs: [],
+  }
+  private readonly procs = new Map<string, ProcState>()
+  private readonly activities = new Map<string, ToolActivity | null>()
+  private companies = new Map<string, CompanyInfo>()
+  private readonly departments = new Map<string, DepartmentInfo[]>()
+  /** 暫停／封存進行中時，先把公司當成已暫停，避免這段時間又被排程 */
+  private readonly companyOverride = new Map<string, CompanyInfo['status']>()
+  private lastSnapshot: QuotaSnapshot | null = null
+  private lastSnapshotJson = ''
+  private readonly lastEmitted = new Map<string, string>()
+  private lastSlotsJson = ''
+  private pumpChain: Promise<void> = Promise.resolve()
+  private pollTimer: NodeJS.Timeout | null = null
+  private closed = false
+
+  constructor(options: AgentRunManagerOptions) {
+    this.o = options
+    this.log = options.log ?? (() => {})
+    this.now = options.now ?? (() => new Date())
+    this.newRunId =
+      options.newRunId ?? (() => `r-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`)
+  }
+
+  get settings(): AgentRunManagerSettings {
+    return this.o.settings
+  }
+
+  get quotaProvider(): QuotaProvider {
+    return this.o.quota
+  }
+
+  /** 載入存檔、開始定期查額度 */
+  async init(options: { startPolling?: boolean } = {}): Promise<void> {
+    this.state = await this.o.store.load()
+    // 上次平台關掉時還在跑的工作：runner 已因 stdin 關閉而自行取消，重新排隊（下次是全新對話）
+    for (const r of this.state.runs) {
+      if (r.status === 'running') {
+        r.status = 'queued'
+        this.log('warn', `工作 ${r.id} 在平台重新啟動時中斷，重新排隊`)
+      }
+    }
+    await this.refreshCompanies()
+    await this.readQuota()
+    await this.o.store.save(this.state)
+    if (options.startPolling !== false) {
+      this.pollTimer = setInterval(() => {
+        void this.checkQuota().catch((err: unknown) =>
+          this.log('error', `查額度失敗：${String(err)}`),
+        )
+      }, this.o.settings.quotaPollMs)
+      this.pollTimer.unref()
+    }
+    void this.pump()
+  }
+
+  /** 平台關閉：停止查額度；正在跑的請 runner 結束，下次啟動重新排隊 */
+  async close(): Promise<void> {
+    this.closed = true
+    if (this.pollTimer) clearInterval(this.pollTimer)
+    const waits = [...this.procs.entries()].map(([runId, p]) => {
+      const run = this.findRun(runId)
+      if (run && run.status === 'running') this.interrupt(run, 'shutdown')
+      return p.exited
+    })
+    await this.waitWithTimeout(waits, this.o.settings.cancelGraceMs + 2000)
+    await this.o.store.save(this.state)
+  }
+
+  /* ───────── 查詢 ───────── */
+
+  slots(): SlotsInfo {
+    return {
+      used: this.state.runs.filter((r) => r.status === 'running').length,
+      max: this.o.settings.maxConcurrent,
+      queued: this.state.runs.filter((r) => r.status === 'queued').length,
+    }
+  }
+
+  quotaStatus(): QuotaStatus {
+    return {
+      snapshot: this.lastSnapshot,
+      pauseAtPercent: this.o.settings.quotaPausePercent,
+      paused: this.state.quotaPause,
+    }
+  }
+
+  async listAgents(companyId?: string): Promise<AgentListResponse> {
+    await this.refreshCompanies()
+    const agents = this.computeStatuses().filter((a) => !companyId || a.companyId === companyId)
+    return {
+      agents,
+      slots: this.slots(),
+      quota: this.quotaStatus(),
+      defaultMode: this.o.settings.defaultMode,
+      auth: this.o.settings.auth,
+    }
+  }
+
+  listRuns(filter: { companyId?: string; status?: RunStatus } = {}): AgentRun[] {
+    return this.state.runs
+      .filter(
+        (r) =>
+          (!filter.companyId || r.companyId === filter.companyId) &&
+          (!filter.status || r.status === filter.status),
+      )
+      .sort((a, b) => b.seq - a.seq)
+  }
+
+  getRun(runId: string): AgentRun {
+    const run = this.findRun(runId)
+    if (!run) throw new ServiceError(404, 'RUN_NOT_FOUND', `找不到工作「${runId}」`)
+    return run
+  }
+
+  async runEvents(runId: string): Promise<AgentEvent[]> {
+    return this.o.store.readEvents(this.getRun(runId))
+  }
+
+  /* ───────── 開始、取消 ───────── */
+
+  async startRun(key: AgentKey, body: unknown): Promise<AgentRun> {
+    const parsed = startRunRequestSchema.safeParse(body ?? {}, { error: zhTW.localeError })
+    if (!parsed.success) {
+      throw new ServiceError(
+        400,
+        'INVALID_REQUEST',
+        '開始工作的資料不對',
+        parsed.error.issues.map((i) => ({ path: formatPath(i.path), message: i.message })),
+      )
+    }
+    const req = parsed.data
+    await this.refreshCompanies()
+    const company = this.companies.get(key.companyId)
+    if (!company) throw new ServiceError(404, 'COMPANY_NOT_FOUND', `找不到公司「${key.companyId}」`)
+    if (company.status === 'archived') {
+      throw new ServiceError(409, 'COMPANY_ARCHIVED', `公司「${company.name}」已封存，不能再派工作`)
+    }
+    const dept = (this.departments.get(key.companyId) ?? []).find((d) => d.id === key.departmentId)
+    if (!dept) {
+      throw new ServiceError(
+        404,
+        'DEPARTMENT_NOT_FOUND',
+        `公司「${company.name}」沒有部門「${key.departmentId}」`,
+      )
+    }
+    if (!dept.agents.some((a) => a.id === key.agentId)) {
+      throw new ServiceError(
+        404,
+        'AGENT_NOT_FOUND',
+        `部門「${dept.name}」沒有 agent「${key.agentId}」`,
+      )
+    }
+    const mode = req.mode ?? this.o.settings.defaultMode
+    if (mode === 'claude') {
+      if (this.o.settings.auth === 'none') {
+        throw new ServiceError(
+          409,
+          'CLAUDE_NOT_LOGGED_IN',
+          '還沒設定 Claude 登入方式（PAO_CLAUDE_AUTH=none），目前只能用 fake 模式',
+        )
+      }
+      if (this.o.launcher.kind !== 'docker') {
+        throw new ServiceError(
+          409,
+          'CLAUDE_NEEDS_DOCKER',
+          'claude 模式只能在公司容器裡跑（需要 Docker）',
+        )
+      }
+    }
+    const k = agentKeyOf(key)
+    const busy = this.state.runs.find(
+      (r) =>
+        agentKeyOf(r) === k &&
+        (r.status === 'queued' || r.status === 'running' || r.status === 'paused'),
+    )
+    if (busy) {
+      throw new ServiceError(
+        409,
+        'AGENT_BUSY',
+        `這個 agent 已經有工作（${busy.id}，${busy.status}）`,
+      )
+    }
+    const time = this.now().toISOString()
+    const run: AgentRun = {
+      id: this.newRunId(),
+      ...key,
+      prompt: req.prompt,
+      mode,
+      fake: mode === 'fake' ? fakeScriptSchema.parse(stripUndefined(req.fake ?? {})) : null,
+      status: 'queued',
+      seq: this.state.nextSeq++,
+      attempt: 0,
+      pausedReason: null,
+      createdAt: time,
+      startedAt: null,
+      finishedAt: null,
+      outcome: null,
+      summary: null,
+      question: null,
+      error: null,
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+      eventCount: 0,
+    }
+    this.state.runs.push(run)
+    // 新工作（例如使用者回答問題後重派）會清掉「等使用者／等交付」
+    this.setMeta(k, { state: 'idle', question: null, waitingFor: null })
+    this.log('info', `新工作 ${run.id}：${k}（${mode}）`)
+    this.changed(run)
+    await this.pump()
+    return run
+  }
+
+  async cancelRun(runId: string): Promise<AgentRun> {
+    const run = this.getRun(runId)
+    if (run.status === 'queued' || run.status === 'paused' || run.status === 'waiting_user') {
+      run.status = 'cancelled'
+      run.outcome = run.outcome ?? 'cancelled'
+      run.pausedReason = null
+      run.finishedAt = this.now().toISOString()
+      this.setMeta(agentKeyOf(run), {
+        state: 'idle',
+        question: null,
+        lastOutcome: 'cancelled',
+        lastRunId: run.id,
+      })
+      this.changed(run)
+      void this.pump()
+      return run
+    }
+    if (run.status === 'running') {
+      this.interrupt(run, 'user')
+      return run
+    }
+    throw new ServiceError(409, 'RUN_FINISHED', `工作「${runId}」已經結束（${run.status}）`)
+  }
+
+  /** 流程引擎（#64）用：設定 agent 在等別的部門交付（不佔名額） */
+  async setWaitingHandoff(key: AgentKey, waitingFor: string | null): Promise<AgentStatus> {
+    return this.setIdleOrHandoff(key, 'waiting_handoff', waitingFor)
+  }
+
+  async setIdle(key: AgentKey): Promise<AgentStatus> {
+    return this.setIdleOrHandoff(key, 'idle', null)
+  }
+
+  private async setIdleOrHandoff(
+    key: AgentKey,
+    state: 'idle' | 'waiting_handoff',
+    waitingFor: string | null,
+  ): Promise<AgentStatus> {
+    await this.refreshCompanies()
+    const k = agentKeyOf(key)
+    const found = this.computeStatuses().find((a) => agentKeyOf(a) === k)
+    if (!found) throw new ServiceError(404, 'AGENT_NOT_FOUND', `找不到 agent「${k}」`)
+    this.setMeta(k, { state, waitingFor, question: null })
+    this.persist()
+    this.emitStatuses()
+    return this.computeStatuses().find((a) => agentKeyOf(a) === k) as AgentStatus
+  }
+
+  /* ───────── 額度 ───────── */
+
+  /** 查額度；到暫停線就暫停（定期執行，也可由 API 觸發） */
+  async checkQuota(): Promise<QuotaStatus> {
+    const snap = await this.readQuota()
+    const low = lowWindows(snap, this.o.settings.quotaPausePercent)
+    if (!this.state.quotaPause && low.length > 0 && snap) this.triggerQuotaPause(snap, low)
+    return this.quotaStatus()
+  }
+
+  /** 使用者按「恢復」：額度回到暫停線以上才可以 */
+  async resumeAfterQuota(): Promise<QuotaStatus> {
+    if (!this.state.quotaPause) {
+      throw new ServiceError(409, 'QUOTA_NOT_PAUSED', '目前沒有因為額度暫停')
+    }
+    const snap = await this.readQuota()
+    const low = lowWindows(snap, this.o.settings.quotaPausePercent)
+    if (low.length > 0) {
+      throw new ServiceError(
+        409,
+        'QUOTA_STILL_LOW',
+        `額度還在 ${this.o.settings.quotaPausePercent}% 以下（${low.map(windowName).join('、')}），不能恢復`,
+      )
+    }
+    this.state.quotaPause = null
+    for (const r of this.state.runs) {
+      if (r.status === 'paused' && r.pausedReason === 'quota') {
+        r.status = 'queued'
+        r.pausedReason = null
+        this.publishRun(r)
+      }
+    }
+    this.o.bus.publish({ type: 'quota.resumed', at: this.now().toISOString() })
+    this.log('info', '使用者恢復：額度暫停解除')
+    this.persist()
+    this.emitStatuses()
+    await this.pump()
+    return this.quotaStatus()
+  }
+
+  private triggerQuotaPause(snap: QuotaSnapshot, windows: Array<'fiveHour' | 'weekly'>): void {
+    const running = this.state.runs.filter((r) => r.status === 'running')
+    const detail = windows
+      .map((w) => `${windowName(w)}剩 ${snap[w]?.remainingPercent ?? '?'}%`)
+      .join('、')
+    const pause = {
+      reason: `額度不足（${detail}，暫停線 ${this.o.settings.quotaPausePercent}%），全部暫停，等使用者恢復`,
+      windows,
+      at: this.now().toISOString(),
+      snapshot: snap,
+      interruptedRunIds: running.map((r) => r.id),
+    }
+    this.state.quotaPause = pause
+    for (const r of running) this.interrupt(r, 'quota')
+    this.log('warn', pause.reason, { interrupted: pause.interruptedRunIds })
+    this.o.bus.publish({ type: 'quota.paused', pause })
+    this.persist()
+    this.emitStatuses()
+  }
+
+  private async readQuota(): Promise<QuotaSnapshot | null> {
+    try {
+      const snap = await this.o.quota.get()
+      this.lastSnapshot = snap
+      const json = JSON.stringify(snap)
+      if (snap && json !== this.lastSnapshotJson) {
+        this.lastSnapshotJson = json
+        this.o.bus.publish({ type: 'quota.updated', snapshot: snap })
+      }
+      return snap
+    } catch (err) {
+      this.log('error', `讀額度失敗：${String(err)}`)
+      return this.lastSnapshot
+    }
+  }
+
+  /* ───────── 公司暫停／恢復／封存（CompanyService 的 hooks） ───────── */
+
+  async pauseCompany(companyId: string): Promise<void> {
+    this.companyOverride.set(companyId, 'paused')
+    this.applyOverrides()
+    const waits = this.state.runs
+      .filter((r) => r.companyId === companyId && r.status === 'running')
+      .map((r) => {
+        this.interrupt(r, 'company')
+        return this.procs.get(r.id)?.exited ?? Promise.resolve()
+      })
+    this.emitStatuses()
+    await this.waitWithTimeout(waits, this.o.settings.cancelGraceMs + 2000)
+  }
+
+  async resumeCompany(companyId: string): Promise<void> {
+    this.companyOverride.delete(companyId)
+    await this.refreshCompanies()
+    for (const r of this.state.runs) {
+      if (r.companyId === companyId && r.status === 'paused' && r.pausedReason === 'company') {
+        r.status = 'queued'
+        r.pausedReason = null
+        this.publishRun(r)
+      }
+    }
+    this.persist()
+    this.emitStatuses()
+    await this.pump()
+  }
+
+  async archiveCompany(companyId: string): Promise<void> {
+    this.companyOverride.set(companyId, 'archived')
+    this.applyOverrides()
+    const waits: Array<Promise<void>> = []
+    for (const r of this.state.runs.filter((x) => x.companyId === companyId)) {
+      if (r.status === 'running') {
+        this.interrupt(r, 'user')
+        waits.push(this.procs.get(r.id)?.exited ?? Promise.resolve())
+      } else if (r.status === 'queued' || r.status === 'paused') {
+        r.status = 'cancelled'
+        r.outcome = 'cancelled'
+        r.finishedAt = this.now().toISOString()
+        this.publishRun(r)
+      }
+    }
+    this.persist()
+    await this.waitWithTimeout(waits, this.o.settings.cancelGraceMs + 2000)
+  }
+
+  /* ───────── 排程 ───────── */
+
+  /** 有空名額就依排隊規則開始下一件（依序執行，不會同時開超過名額） */
+  pump(): Promise<void> {
+    this.pumpChain = this.pumpChain
+      .then(() => this.pumpOnce())
+      .catch((err: unknown) => this.log('error', `排程失敗：${String(err)}`))
+    return this.pumpChain
+  }
+
+  private async pumpOnce(): Promise<void> {
+    if (this.closed || this.state.quotaPause) return
+    const slots = this.slots()
+    if (slots.queued === 0 || slots.used >= slots.max) return
+    await this.refreshCompanies()
+    // 每次開始新工作前先看額度
+    const snap = await this.readQuota()
+    const low = lowWindows(snap, this.o.settings.quotaPausePercent)
+    if (low.length > 0 && snap) {
+      this.triggerQuotaPause(snap, low)
+      return
+    }
+    const toStart = pickRunsToStart(
+      this.state.runs,
+      this.companies,
+      this.slots().used,
+      this.o.settings.maxConcurrent,
+      this.state.quotaPause !== null,
+    )
+    for (const run of toStart) this.launch(run)
+  }
+
+  private launch(run: AgentRun): void {
+    const company = this.companies.get(run.companyId)
+    if (!company) return
+    run.status = 'running'
+    run.attempt += 1
+    run.startedAt = this.now().toISOString()
+    run.finishedAt = null
+    run.outcome = null
+    run.summary = null
+    run.question = null
+    run.error = null
+    run.pausedReason = null
+    const job: RunnerJob = {
+      v: 1,
+      runId: run.id,
+      mode: run.mode,
+      prompt: run.prompt,
+      cwd:
+        this.o.launcher.kind === 'docker'
+          ? this.o.settings.containerWorkspace
+          : this.o.directory.workspaceDir(run.companyId),
+    }
+    if (run.fake) job.fake = run.fake
+    let handle: RunnerHandle
+    try {
+      handle = this.o.launcher.launch({
+        job,
+        companyId: run.companyId,
+        containerName: company.containerName,
+      })
+    } catch (err) {
+      run.status = 'failed'
+      run.error = `無法啟動 runner：${err instanceof Error ? err.message : String(err)}`
+      run.finishedAt = this.now().toISOString()
+      this.setMeta(agentKeyOf(run), { state: 'idle', lastOutcome: 'failed', lastRunId: run.id })
+      this.log('error', run.error)
+      this.changed(run)
+      return
+    }
+    let resolveExited: () => void = () => {}
+    const exited = new Promise<void>((resolve) => {
+      resolveExited = resolve
+    })
+    const proc: ProcState = {
+      handle,
+      interrupt: null,
+      finish: null,
+      killTimer: null,
+      writeChain: Promise.resolve(),
+      stderrTail: '',
+      invalidLines: 0,
+      exited,
+      resolveExited,
+    }
+    this.procs.set(run.id, proc)
+    this.log('info', `開始工作 ${run.id}（第 ${run.attempt} 次，全新對話）：${handle.description}`)
+    const splitter = new LineSplitter()
+    handle.onStdout((chunk) => {
+      for (const line of splitter.push(chunk)) this.onLine(run, proc, line)
+    })
+    handle.onStderr((chunk) => {
+      proc.stderrTail = (proc.stderrTail + chunk).slice(-2000)
+      this.writeLog(run, proc, chunk)
+    })
+    handle.onExit((info) => {
+      for (const line of splitter.end()) this.onLine(run, proc, line)
+      this.onExit(run, proc, info)
+    })
+    this.changed(run)
+  }
+
+  private onLine(run: AgentRun, proc: ProcState, line: string): void {
+    const parsed = parseAgentEventLine(line)
+    if (parsed === null) return
+    if (!parsed.ok) {
+      proc.invalidLines += 1
+      this.writeLog(run, proc, `[看不懂的輸出] ${parsed.reason}：${parsed.line}`)
+      return
+    }
+    const ev = parsed.event
+    run.eventCount += 1
+    proc.writeChain = proc.writeChain
+      .then(() => this.o.store.appendEvent(run, ev))
+      .catch((err: unknown) => this.log('error', `寫工作紀錄失敗：${String(err)}`))
+    this.o.bus.publish({
+      type: 'run.event',
+      runId: run.id,
+      companyId: run.companyId,
+      departmentId: run.departmentId,
+      agentId: run.agentId,
+      event: ev,
+    })
+    switch (ev.type) {
+      case 'tool.started':
+        this.activities.set(run.id, { tool: ev.tool, kind: ev.kind, detail: ev.detail })
+        this.emitStatuses()
+        break
+      case 'tool.finished':
+        this.activities.set(run.id, null)
+        this.emitStatuses()
+        break
+      case 'usage':
+        run.usage = {
+          inputTokens: run.usage.inputTokens + (ev.inputTokens ?? 0),
+          outputTokens: run.usage.outputTokens + (ev.outputTokens ?? 0),
+          costUsd: run.usage.costUsd + (ev.costUsd ?? 0),
+        }
+        break
+      case 'error':
+        if (ev.fatal) run.error = ev.message
+        break
+      case 'waiting.user':
+        run.question = ev.question
+        if (run.status === 'running' && proc.interrupt === null) {
+          // 等使用者不佔名額：馬上釋放，讓下一個排隊的開始
+          run.status = 'waiting_user'
+          this.activities.delete(run.id)
+          this.setMeta(agentKeyOf(run), {
+            state: 'waiting_user',
+            question: ev.question,
+            lastRunId: run.id,
+          })
+          this.scheduleKill(proc)
+          this.changed(run)
+          void this.pump()
+        }
+        break
+      case 'session.finished':
+        proc.finish = ev
+        run.outcome = ev.outcome
+        run.summary = ev.summary
+        this.scheduleKill(proc)
+        break
+      default:
+        break
+    }
+  }
+
+  private onExit(
+    run: AgentRun,
+    proc: ProcState,
+    info: { code: number | null; error: string | null },
+  ): void {
+    if (proc.killTimer) clearTimeout(proc.killTimer)
+    this.procs.delete(run.id)
+    this.activities.delete(run.id)
+    const fin = proc.finish
+    const k = agentKeyOf(run)
+    const time = this.now().toISOString()
+    if (run.status === 'waiting_user') {
+      run.finishedAt = time
+      this.setMeta(k, { lastOutcome: fin?.outcome ?? 'ok', lastRunId: run.id })
+    } else if (proc.interrupt === 'quota' || proc.interrupt === 'company') {
+      const reason = proc.interrupt
+      const stillPaused =
+        reason === 'quota'
+          ? this.state.quotaPause !== null
+          : this.companies.get(run.companyId)?.status !== 'active'
+      // 被暫停：之後恢復時從頭開一個新對話（不接續）
+      run.status = stillPaused ? 'paused' : 'queued'
+      run.pausedReason = stillPaused ? reason : null
+      run.outcome = fin?.outcome ?? 'cancelled'
+      run.summary = fin?.summary ?? null
+      this.setMeta(k, { state: 'idle', lastOutcome: 'cancelled', lastRunId: run.id })
+    } else if (proc.interrupt === 'shutdown') {
+      run.status = 'queued'
+    } else if (fin) {
+      run.status =
+        fin.outcome === 'ok' ? 'succeeded' : fin.outcome === 'failed' ? 'failed' : 'cancelled'
+      run.finishedAt = time
+      this.setMeta(k, { state: 'idle', lastOutcome: fin.outcome, lastRunId: run.id })
+    } else {
+      run.status = proc.interrupt === 'user' ? 'cancelled' : 'failed'
+      run.outcome = proc.interrupt === 'user' ? 'cancelled' : 'failed'
+      if (run.status === 'failed') {
+        const tail = proc.stderrTail.trim().split('\n').slice(-3).join(' / ')
+        run.error =
+          run.error ??
+          `runner 結束了但沒有回報結果（結束代碼 ${info.code ?? '無'}${info.error ? `，${info.error}` : ''}）${tail ? `：${tail}` : ''}`
+      }
+      run.finishedAt = time
+      this.setMeta(k, { state: 'idle', lastOutcome: run.outcome, lastRunId: run.id })
+    }
+    if (proc.invalidLines > 0) {
+      this.log('warn', `工作 ${run.id} 有 ${proc.invalidLines} 行看不懂的輸出（已記在 .log）`)
+    }
+    this.log('info', `工作 ${run.id} 結束：${run.status}${run.error ? `（${run.error}）` : ''}`)
+    this.changed(run)
+    proc.resolveExited()
+    void this.pump()
+  }
+
+  private interrupt(run: AgentRun, reason: Interrupt): void {
+    const proc = this.procs.get(run.id)
+    if (!proc) return
+    // 先記下的原因優先（例如額度暫停後使用者又按取消，仍算取消）
+    if (proc.interrupt === null || reason === 'user') proc.interrupt = reason
+    proc.handle.requestCancel()
+    this.scheduleKill(proc)
+  }
+
+  private scheduleKill(proc: ProcState): void {
+    if (proc.killTimer) return
+    proc.killTimer = setTimeout(() => {
+      this.log('warn', 'runner 沒有在時間內結束，強制結束')
+      void proc.handle.kill()
+    }, this.o.settings.cancelGraceMs)
+    proc.killTimer.unref()
+  }
+
+  /* ───────── 內部：狀態、存檔、發事件 ───────── */
+
+  private findRun(runId: string): AgentRun | undefined {
+    return this.state.runs.find((r) => r.id === runId)
+  }
+
+  private setMeta(key: string, patch: Partial<AgentMeta>): void {
+    const prev: AgentMeta = this.state.agents[key] ?? {
+      state: 'idle',
+      question: null,
+      waitingFor: null,
+      lastOutcome: null,
+      lastRunId: null,
+      updatedAt: this.now().toISOString(),
+    }
+    this.state.agents[key] = { ...prev, ...patch, updatedAt: this.now().toISOString() }
+  }
+
+  private async refreshCompanies(): Promise<void> {
+    const list = await this.o.directory.list()
+    const map = new Map<string, CompanyInfo>()
+    for (const c of list) map.set(c.id, { ...c })
+    this.companies = map
+    this.applyOverrides()
+    for (const c of list) {
+      if (c.status === 'archived' || this.departments.has(c.id)) continue
+      try {
+        this.departments.set(c.id, await this.o.directory.departments(c.id))
+      } catch (err) {
+        this.log(
+          'warn',
+          `讀不到公司「${c.id}」的部門設定：${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+  }
+
+  private applyOverrides(): void {
+    for (const [id, status] of this.companyOverride) {
+      const c = this.companies.get(id)
+      if (!c) continue
+      // 暫停中的覆寫在資料也變成暫停後就不需要了，但留著無妨；恢復時會清掉
+      c.status = status
+    }
+  }
+
+  private computeStatuses(): AgentStatus[] {
+    return computeAgentStatuses({
+      companies: this.companies,
+      departments: this.departments,
+      runs: this.state.runs,
+      meta: new Map(Object.entries(this.state.agents)),
+      activities: this.activities,
+      quotaPaused: this.state.quotaPause !== null,
+      now: this.now().toISOString(),
+    })
+  }
+
+  private persist(): void {
+    void this.o.store.save(this.state).catch(() => undefined)
+  }
+
+  private publishRun(run: AgentRun): void {
+    this.o.bus.publish({ type: 'run.updated', run: { ...run } })
+  }
+
+  /** 工作有變化：存檔、發 run.updated、發有變的 agent 狀態與名額 */
+  private changed(run: AgentRun): void {
+    this.persist()
+    this.publishRun(run)
+    this.emitStatuses()
+  }
+
+  private emitStatuses(): void {
+    for (const a of this.computeStatuses()) {
+      const k = agentKeyOf(a)
+      // updatedAt 不算變化（只有狀態內容變了才發）
+      const json = JSON.stringify({ ...a, updatedAt: '' })
+      if (this.lastEmitted.get(k) !== json) {
+        this.lastEmitted.set(k, json)
+        this.o.bus.publish({ type: 'agent.status', agent: a })
+      }
+    }
+    const slots = this.slots()
+    const json = JSON.stringify(slots)
+    if (json !== this.lastSlotsJson) {
+      this.lastSlotsJson = json
+      this.o.bus.publish({ type: 'slots.updated', ...slots })
+    }
+  }
+
+  private writeLog(run: AgentRun, proc: ProcState, text: string): void {
+    proc.writeChain = proc.writeChain
+      .then(() => this.o.store.appendLog(run, text))
+      .catch((err: unknown) => this.log('error', `寫工作紀錄失敗：${String(err)}`))
+  }
+
+  private async waitWithTimeout(waits: Array<Promise<void>>, ms: number): Promise<void> {
+    if (waits.length === 0) return
+    let timer: NodeJS.Timeout | undefined
+    await Promise.race([
+      Promise.all(waits),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms)
+      }),
+    ])
+    if (timer) clearTimeout(timer)
+  }
+}
+
+function windowName(w: 'fiveHour' | 'weekly'): string {
+  return w === 'fiveHour' ? '5 小時額度' : '每週額度'
+}
+
+function stripUndefined<T extends object>(obj: T): Partial<T> {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>
+}

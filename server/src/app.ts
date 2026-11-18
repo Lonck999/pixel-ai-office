@@ -10,12 +10,16 @@ import type {
 } from '@pixel-ai-office/shared'
 import { ServiceError } from './companies/companyService.ts'
 import type { CompanyService } from './companies/companyService.ts'
+import { registerAgentRoutes } from './agents/routes.ts'
+import type { AgentRoutesOptions } from './agents/routes.ts'
 
 export interface AppOptions {
   service: CompanyService
   version: string
   dockerEnabled: boolean
   logger?: FastifyServerOptions['logger']
+  /** agent 執行層（#63）；不給就不註冊 agent 相關 API */
+  agents?: AgentRoutesOptions
 }
 
 function errorBody(code: string, message: string, details?: unknown): ApiErrorResponse {
@@ -98,6 +102,8 @@ export function buildApp(options: AppOptions): FastifyInstance {
       company: await service.act(request.params.id, 'archive'),
     }),
   )
+
+  if (options.agents) registerAgentRoutes(app, options.agents)
 
   return app
 }

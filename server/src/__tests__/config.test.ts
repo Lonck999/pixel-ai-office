@@ -8,15 +8,50 @@ import { ConfigLoadError, loadCompanyConfigDir } from '../configLoader.ts'
 const defaultsDir = join(REPO_ROOT, 'config', 'defaults')
 
 describe('loadServerConfig', () => {
-  it('預設值：只聽本機、資料在專案的 data/、憑證是家目錄的單一檔案', () => {
+  it('預設值：只聽本機、資料在專案的 data/、不登入（auth=none，不掛憑證）', () => {
     const home = resolve('/home/tester')
     const c = loadServerConfig({}, home)
     expect(c.host).toBe('127.0.0.1')
     expect(c.port).toBe(3170)
     expect(c.dataDir).toBe(join(REPO_ROOT, 'data'))
     expect(c.configDir).toBe(join(REPO_ROOT, 'config'))
-    expect(c.docker.credentialsFile).toBe(join(home, '.claude', '.credentials.json'))
+    expect(c.docker.credentialsFile).toBeNull()
     expect(c.docker.enabled).toBe(true)
+    expect(c.agents).toMatchObject({
+      auth: 'none',
+      defaultMode: 'fake',
+      maxConcurrent: 3,
+      quotaPausePercent: 20,
+      launcher: 'auto',
+      quotaProvider: 'fake',
+    })
+  })
+
+  it('auth=credentials-file-ro 才掛憑證檔（家目錄的單一檔案）；設 none 會被擋', () => {
+    const home = resolve('/home/tester')
+    const c = loadServerConfig({ PAO_CLAUDE_AUTH: 'credentials-file-ro' }, home)
+    expect(c.docker.credentialsFile).toBe(join(home, '.claude', '.credentials.json'))
+    expect(() =>
+      loadServerConfig(
+        { PAO_CLAUDE_AUTH: 'credentials-file-ro', PAO_CLAUDE_CREDENTIALS_FILE: 'none' },
+        home,
+      ),
+    ).toThrow(ConfigError)
+    // oauth-token-env 不掛檔案（token 由 docker exec 的環境變數傳）
+    expect(
+      loadServerConfig({ PAO_CLAUDE_AUTH: 'oauth-token-env' }, home).docker.credentialsFile,
+    ).toBeNull()
+  })
+
+  it('agent 設定：錯的值給中文錯誤', () => {
+    expect(() => loadServerConfig({ PAO_CLAUDE_AUTH: 'password' })).toThrow(
+      /PAO_CLAUDE_AUTH 只能是/,
+    )
+    expect(() => loadServerConfig({ PAO_MAX_CONCURRENT_AGENTS: '0' })).toThrow(
+      /PAO_MAX_CONCURRENT_AGENTS/,
+    )
+    expect(() => loadServerConfig({ PAO_AGENT_MODE: 'gpt' })).toThrow(/PAO_AGENT_MODE/)
+    expect(loadServerConfig({ PAO_MAX_CONCURRENT_AGENTS: '5' }).agents.maxConcurrent).toBe(5)
   })
 
   it('環境變數覆寫', () => {

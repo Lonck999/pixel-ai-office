@@ -1,6 +1,7 @@
 import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { PLATFORM_RULES } from '@pixel-ai-office/shared'
 
 /**
  * 伺服器設定：全部從環境變數讀（可放在專案根目錄的 .env，見 .env.example），
@@ -26,6 +27,42 @@ export interface DockerSettings {
   containerWorkspace: string
 }
 
+/**
+ * Claude 登入方式（docs/04_agent執行層說明.md「登入方式」）：
+ * - none：不登入（預設；使用者 2026-11-18 決定先不登入），只能跑 fake 模式
+ * - oauth-token-env：平台的 .env 設 CLAUDE_CODE_OAUTH_TOKEN，執行 docker exec 時以環境變數傳進容器（值不進參數、不記錄）
+ * - credentials-file-ro：主機單一憑證檔唯讀掛進容器（#62 骨架原本的做法）
+ */
+export const CLAUDE_AUTH_MODES = ['none', 'oauth-token-env', 'credentials-file-ro'] as const
+export type ClaudeAuthMode = (typeof CLAUDE_AUTH_MODES)[number]
+
+export interface AgentSettings {
+  /** 沒指定時用哪個模式：fake（預設）或 claude */
+  defaultMode: 'fake' | 'claude'
+  auth: ClaudeAuthMode
+  /** 全平台同時在跑的 agent 上限 */
+  maxConcurrent: number
+  /** 額度剩下幾 % 以下就全部暫停 */
+  quotaPausePercent: number
+  /** 多久查一次額度（毫秒） */
+  quotaPollMs: number
+  /** 額度來源：目前只有 fake（假的，開發用；真的讀法見文件） */
+  quotaProvider: 'fake'
+  /** fake 額度的初始值（%） */
+  fakeQuotaFiveHour: number
+  fakeQuotaWeekly: number
+  /** 怎麼啟動 runner：docker（在公司容器裡）、local（主機上直接跑，只能 fake）、auto（Docker 開著就用 docker） */
+  launcher: 'auto' | 'docker' | 'local'
+  /** 容器裡 runner 的路徑 */
+  containerRunnerPath: string
+  /** 主機上 runner 的路徑（local 用） */
+  localRunnerPath: string
+  /** 取消後等多久還沒結束就強制結束（毫秒） */
+  cancelGraceMs: number
+  /** 開發用 API（設定假額度、設定等交付） */
+  devRoutes: boolean
+}
+
 export interface ServerConfig {
   host: string
   port: number
@@ -37,6 +74,7 @@ export interface ServerConfig {
   templateName: string
   logLevel: string
   docker: DockerSettings
+  agents: AgentSettings
 }
 
 /** 專案根目錄：server/src 或 server/dist 的上兩層 */
@@ -64,6 +102,35 @@ function parseBool(value: string | undefined, fallback: boolean, name: string): 
   throw new ConfigError(`環境變數 ${name} 只能是 true 或 false，目前是「${value}」`)
 }
 
+function parseIntIn(
+  value: string | undefined,
+  fallback: number,
+  name: string,
+  min: number,
+  max: number,
+): number {
+  if (value === undefined || value.trim() === '') return fallback
+  const n = Number(value)
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new ConfigError(`環境變數 ${name} 要是 ${min}～${max} 的整數，目前是「${value}」`)
+  }
+  return n
+}
+
+function parseEnum<T extends string>(
+  value: string | undefined,
+  allowed: readonly T[],
+  fallback: T,
+  name: string,
+): T {
+  if (value === undefined || value.trim() === '') return fallback
+  const v = value.trim().toLowerCase()
+  if (!(allowed as readonly string[]).includes(v)) {
+    throw new ConfigError(`環境變數 ${name} 只能是 ${allowed.join('、')}，目前是「${value}」`)
+  }
+  return v as T
+}
+
 function parsePort(value: string | undefined, fallback: number): number {
   if (value === undefined || value === '') return fallback
   const port = Number(value)
@@ -87,6 +154,15 @@ export const DEFAULTS = {
   credentialsFile: '~/.claude/.credentials.json',
   containerHome: '/home/node',
   containerWorkspace: '/workspace',
+  claudeAuth: 'none',
+  agentMode: 'fake',
+  // 全平台最多 3 個、額度剩 20% 暫停（使用者 2026-11-18 決定，見 shared 的 PLATFORM_RULES）
+  maxConcurrentAgents: PLATFORM_RULES.maxConcurrentAgents,
+  quotaPausePercent: Math.round(PLATFORM_RULES.pauseWhenQuotaRemainingRatio * 100),
+  quotaPollMs: 10_000,
+  containerRunnerPath: '/opt/agent-runner/dist/main.js',
+  localRunnerPath: 'agent-runner/dist/main.js',
+  cancelGraceMs: 10_000,
 } as const
 
 export function loadServerConfig(
@@ -100,11 +176,24 @@ export function loadServerConfig(
       `第一版沒有登入，只能聽本機（127.0.0.1、::1、localhost）；PAO_HOST 目前是「${host}」`,
     )
   }
+  const auth = parseEnum(
+    env.PAO_CLAUDE_AUTH,
+    CLAUDE_AUTH_MODES,
+    DEFAULTS.claudeAuth,
+    'PAO_CLAUDE_AUTH',
+  )
   const cred = env.PAO_CLAUDE_CREDENTIALS_FILE
+  // 憑證檔只有 auth=credentials-file-ro 才掛；預設 none 不掛任何登入資料
   const credentialsFile =
-    cred !== undefined && ['', 'none', 'off'].includes(cred.trim().toLowerCase())
+    auth !== 'credentials-file-ro' ||
+    (cred !== undefined && ['', 'none', 'off'].includes(cred.trim().toLowerCase()))
       ? null
       : expandPath(cred?.trim() || DEFAULTS.credentialsFile, home)
+  if (auth === 'credentials-file-ro' && credentialsFile === null) {
+    throw new ConfigError(
+      'PAO_CLAUDE_AUTH=credentials-file-ro 時，PAO_CLAUDE_CREDENTIALS_FILE 不能是 none',
+    )
+  }
   const namePrefix = env.PAO_DOCKER_NAME_PREFIX?.trim() || DEFAULTS.dockerNamePrefix
   if (!/^[a-z][a-z0-9-]{0,20}$/.test(namePrefix)) {
     throw new ConfigError(
@@ -126,6 +215,63 @@ export function loadServerConfig(
       credentialsFile,
       containerHome: env.PAO_CONTAINER_HOME?.trim() || DEFAULTS.containerHome,
       containerWorkspace: env.PAO_CONTAINER_WORKSPACE?.trim() || DEFAULTS.containerWorkspace,
+    },
+    agents: {
+      defaultMode: parseEnum(
+        env.PAO_AGENT_MODE,
+        ['fake', 'claude'] as const,
+        DEFAULTS.agentMode,
+        'PAO_AGENT_MODE',
+      ),
+      auth,
+      maxConcurrent: parseIntIn(
+        env.PAO_MAX_CONCURRENT_AGENTS,
+        DEFAULTS.maxConcurrentAgents,
+        'PAO_MAX_CONCURRENT_AGENTS',
+        1,
+        50,
+      ),
+      quotaPausePercent: parseIntIn(
+        env.PAO_QUOTA_PAUSE_PERCENT,
+        DEFAULTS.quotaPausePercent,
+        'PAO_QUOTA_PAUSE_PERCENT',
+        0,
+        100,
+      ),
+      quotaPollMs: parseIntIn(
+        env.PAO_QUOTA_POLL_MS,
+        DEFAULTS.quotaPollMs,
+        'PAO_QUOTA_POLL_MS',
+        200,
+        3_600_000,
+      ),
+      quotaProvider: parseEnum(
+        env.PAO_QUOTA_PROVIDER,
+        ['fake'] as const,
+        'fake',
+        'PAO_QUOTA_PROVIDER',
+      ),
+      fakeQuotaFiveHour: parseIntIn(env.PAO_FAKE_QUOTA_5H, 100, 'PAO_FAKE_QUOTA_5H', 0, 100),
+      fakeQuotaWeekly: parseIntIn(env.PAO_FAKE_QUOTA_WEEKLY, 100, 'PAO_FAKE_QUOTA_WEEKLY', 0, 100),
+      launcher: parseEnum(
+        env.PAO_AGENT_LAUNCHER,
+        ['auto', 'docker', 'local'] as const,
+        'auto',
+        'PAO_AGENT_LAUNCHER',
+      ),
+      containerRunnerPath: env.PAO_CONTAINER_RUNNER_PATH?.trim() || DEFAULTS.containerRunnerPath,
+      localRunnerPath: expandPath(
+        env.PAO_LOCAL_RUNNER_PATH?.trim() || DEFAULTS.localRunnerPath,
+        home,
+      ),
+      cancelGraceMs: parseIntIn(
+        env.PAO_CANCEL_GRACE_MS,
+        DEFAULTS.cancelGraceMs,
+        'PAO_CANCEL_GRACE_MS',
+        100,
+        600_000,
+      ),
+      devRoutes: parseBool(env.PAO_DEV_ROUTES, true, 'PAO_DEV_ROUTES'),
     },
   }
 }

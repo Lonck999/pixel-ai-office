@@ -1,19 +1,40 @@
 # 每家公司容器的基礎映像檔
-# 建置：npm run docker:build-image（= docker build -t pixel-ai-office/company-base:dev docker/company-base）
+# 建置：npm run docker:build-image
+#   （先建 shared 與 agent-runner，再以「專案根目錄」為建置目錄：
+#     docker build -f docker/company-base/Dockerfile -t pixel-ai-office/company-base:dev .）
+#   建置目錄只會送進 .dockerignore 允許的檔案：agent-runner 與 shared 的 package.json、dist/
 #
 # 容器裡：
-#   /workspace                          綁定主機的 <資料目錄>/companies/<id>/workspace
-#   /home/node                          這家公司自己的 volume（容器裡的 ~/.claude 等記憶屬於這家公司）
-#   /home/node/.claude/.credentials.json  主機上的單一憑證檔，唯讀掛進來（絕不掛整個 ~/.claude/）
+#   /workspace                 綁定主機的 <資料目錄>/companies/<id>/workspace
+#   /home/node                 這家公司自己的 volume（容器裡的 ~/.claude 等記憶屬於這家公司）
+#   /opt/agent-runner          agent-runner（平台用 docker exec -i 啟動，每件工作開一個全新對話）
+#   Claude 登入（PAO_CLAUDE_AUTH）：
+#     none（預設）            不登入，只能跑 fake 模式
+#     oauth-token-env         平台執行 docker exec 時用 -e CLAUDE_CODE_OAUTH_TOKEN 傳進來（值不在參數裡）
+#     credentials-file-ro     主機單一憑證檔唯讀掛到 /home/node/.claude/.credentials.json（絕不掛整個 ~/.claude/）
 FROM node:24-slim
 
+# procps：取消工作時，平台用 pkill 找出這件工作的 runner（主機端的 docker exec 斷線，容器裡的程序不一定會結束）
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git bash ca-certificates curl \
+  && apt-get install -y --no-install-recommends git bash ca-certificates curl procps \
   && rm -rf /var/lib/apt/lists/*
 
-# TODO(#63 agent 執行層)：安裝 Claude Code / Claude Agent SDK，例如
-# RUN npm install -g @anthropic-ai/claude-code
-# 版本要固定，並確認唯讀憑證檔下的登入與權杖更新行為。
+# Claude Code（版本固定；容器裡不自動更新，要升級就改這裡重建映像檔）
+# 只安裝、不登入（使用者決定先不登入，見 docs/04_agent執行層說明.md）
+ENV DISABLE_AUTOUPDATER=1
+RUN npm install -g @anthropic-ai/claude-code@2.1.327 --no-audit --no-fund \
+  && npm cache clean --force
+
+# agent-runner：Claude Agent SDK（版本固定，見 agent-runner/package.json）＋ zod
+WORKDIR /opt/agent-runner
+COPY agent-runner/package.json ./package.json
+# devDependencies 只有 monorepo 裡的 @pixel-ai-office/shared（npm 上沒有），改成下面直接複製 dist
+RUN npm pkg delete devDependencies \
+  && npm install --omit=dev --no-audit --no-fund \
+  && npm cache clean --force
+COPY shared/package.json node_modules/@pixel-ai-office/shared/package.json
+COPY shared/dist node_modules/@pixel-ai-office/shared/dist
+COPY agent-runner/dist ./dist
 
 # 先建立 ~/.claude，讓第一次掛上 volume 時目錄擁有者是 node
 RUN mkdir -p /home/node/.claude /workspace \
