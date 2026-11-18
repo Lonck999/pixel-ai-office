@@ -2833,7 +2833,7 @@ export class FlowEngine {
           ? '還在需求到規劃階段：規劃書要依新版需求重做、再給你確認'
           : `${picked.length} 個工作項目要重做，其他照常`),
       affectedWorkItemIds: picked.map((w) => w.id),
-      redo: live.length === 0 ? ['規劃書依新版需求重做'] : picked.map((w) => `重做：${w.title}`),
+      redo: live.length === 0 ? ['規劃書依新版需求重做'] : picked.map((w) => w.title),
       extraHours: spec ? spec.hours : 4 * n,
       extraCost: spec ? spec.cost : 2000 * n,
       currency: 'TWD',
