@@ -8,6 +8,8 @@
 
 第一版開發項目 3「流程引擎」（分支 `feat/flow-engine`）：照各公司的 `flows.json`＋`departments.json` 推動案件（圖 1 需求到規劃、使用者確認規劃書、圖 2 開發→驗證→審查、回報、使用者點頭結案）；交接單固定「做了什麼／還缺什麼／要注意什麼」；退件迴圈（改完從驗證重測）、退件 3 次或卡住 30 分鐘找使用者、等使用者每天提醒；只有專案經理與需求部門能找使用者；案件 API、SSE 與案件除錯頁 `/cases`。同樣只用假 agent 驗證。說明見 `docs/05_流程引擎說明.md`。
 
+第一版開發項目 4「10 個部門」（分支 `feat/departments`）：每個部門的工作說明（`config/defaults/prompts/`）、工具權限（對應 Claude Agent SDK 的 options，路徑與指令限制用 PreToolUse hook）、各交付格式的結構化內容與檢查、claude 模式解析交付 JSON；公司映像檔加 Playwright＋Chromium（`WITH_BROWSER` 建置參數）。新增部門只要加設定與一個工作說明檔。說明見 `docs/06_部門說明.md`。
+
 ## 需要的環境
 
 - Node.js 24（見 `.nvmrc`），npm 11
