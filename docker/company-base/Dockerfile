@@ -2,17 +2,26 @@
 # 建置：npm run docker:build-image
 #   （先建 shared 與 agent-runner，再以「專案根目錄」為建置目錄：
 #     docker build -f docker/company-base/Dockerfile -t pixel-ai-office/company-base:dev .）
-#   建置目錄只會送進 .dockerignore 允許的檔案：agent-runner 與 shared 的 package.json、dist/
+#   建置目錄只會送進 .dockerignore 允許的檔案：agent-runner 與 shared 的 package.json、dist/、config/defaults/prompts/
 #
 # 容器裡：
 #   /workspace                 綁定主機的 <資料目錄>/companies/<id>/workspace
 #   /home/node                 這家公司自己的 volume（容器裡的 ~/.claude 等記憶屬於這家公司）
 #   /opt/agent-runner          agent-runner（平台用 docker exec -i 啟動，每件工作開一個全新對話）
+#   /opt/agent-runner/prompts  部門工作說明的預設版本（參考用，#65）
+#   /opt/ms-playwright         Playwright 的 Chromium（WITH_BROWSER=1 時，#65）
 #   Claude 登入（PAO_CLAUDE_AUTH）：
 #     none（預設）            不登入，只能跑 fake 模式
 #     oauth-token-env         平台執行 docker exec 時用 -e CLAUDE_CODE_OAUTH_TOKEN 傳進來（值不在參數裡）
 #     credentials-file-ro     主機單一憑證檔唯讀掛到 /home/node/.claude/.credentials.json（絕不掛整個 ~/.claude/）
 FROM node:24-slim
+
+# 驗證部門的瀏覽器自動操作與截圖（#65）：Playwright＋Chromium（headless shell）
+#   WITH_BROWSER=1（預設）：安裝；映像檔大約多 400～500 MB（實測數字見 docs/06_部門說明.md）
+#   WITH_BROWSER=0：不裝（映像檔較小；驗證部門就不能截圖、比對畫面）
+#   docker build --build-arg WITH_BROWSER=0 ...
+ARG WITH_BROWSER=1
+ARG PLAYWRIGHT_VERSION=1.65.1
 
 # procps：取消工作時，平台用 pkill 找出這件工作的 runner（主機端的 docker exec 斷線，容器裡的程序不一定會結束）
 RUN apt-get update \
@@ -25,6 +34,20 @@ ENV DISABLE_AUTOUPDATER=1
 RUN npm install -g @anthropic-ai/claude-code@2.1.327 --no-audit --no-fund \
   && npm cache clean --force
 
+# Playwright：裝在全域（指令 `playwright`），瀏覽器放 /opt/ms-playwright（node 使用者可讀）；
+# NODE_PATH 讓驗證部門寫的腳本可以直接 require('playwright')
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+  NODE_PATH=/usr/local/lib/node_modules
+RUN if [ "$WITH_BROWSER" = "1" ]; then \
+    npm install -g "playwright@${PLAYWRIGHT_VERSION}" --no-audit --no-fund \
+    && playwright install --with-deps --only-shell chromium \
+    && chmod -R a+rX /opt/ms-playwright \
+    && npm cache clean --force \
+    && rm -rf /var/lib/apt/lists/*; \
+  else \
+    echo "WITH_BROWSER=0：不安裝 Playwright 與 Chromium"; \
+  fi
+
 # agent-runner：Claude Agent SDK（版本固定，見 agent-runner/package.json）＋ zod
 WORKDIR /opt/agent-runner
 COPY agent-runner/package.json ./package.json
@@ -35,6 +58,9 @@ RUN npm pkg delete devDependencies \
 COPY shared/package.json node_modules/@pixel-ai-office/shared/package.json
 COPY shared/dist node_modules/@pixel-ai-office/shared/dist
 COPY agent-runner/dist ./dist
+# 部門工作說明的預設版本（參考用）：實際執行時用的是平台從「公司自己的設定資料夾」讀出、
+# 隨工作內容（stdin）送進來的版本，公司各自改過的說明不用重建映像檔
+COPY config/defaults/prompts ./prompts
 
 # 先建立 ~/.claude，讓第一次掛上 volume 時目錄擁有者是 node
 RUN mkdir -p /home/node/.claude /workspace \

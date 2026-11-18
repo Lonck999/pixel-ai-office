@@ -120,7 +120,7 @@
           "git checkout master",
           "git switch main",
           "git switch master",
-          "docker ",
+          "docker",
           "npm publish"
         ]
       }
@@ -155,7 +155,7 @@
           "git switch",
           "git stash",
           "git apply",
-          "docker ",
+          "docker",
           "npm publish"
         ]
       }

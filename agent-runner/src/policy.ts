@@ -114,6 +114,12 @@ function squash(cmd: string): string {
   return cmd.replace(/\s+/g, ' ').trim()
 }
 
+/** 指令裡有沒有這一段（前後要是指令邊界：開頭結尾、空白、; & | ( )；`git merge-base` 不算 `git merge`） */
+export function containsCommand(cmd: string, fragment: string): boolean {
+  const f = squash(fragment).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(^|[\\s;&|(])${f}($|[\\s;&|)])`).test(cmd)
+}
+
 export function checkBash(profile: ToolProfile, command: string): PolicyDecision {
   const cmd = squash(command)
   if (profile.bash.policy === 'none') {
@@ -123,7 +129,7 @@ export function checkBash(profile: ToolProfile, command: string): PolicyDecision
     if (re.test(cmd)) return { allow: false, reason: '不能讀取或印出登入憑證、環境變數或 token' }
   }
   for (const d of profile.bash.deny) {
-    if (cmd.includes(squash(d))) {
+    if (containsCommand(cmd, d)) {
       return { allow: false, reason: `「${profile.name}」不能執行「${d}」` }
     }
   }

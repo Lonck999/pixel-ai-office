@@ -194,6 +194,9 @@ describe('PreToolUse hook 的規則（policy.ts）', () => {
     expect(checkBash(p, 'git commit -m "x"').allow).toBe(true)
     expect(checkBash(p, 'git  merge work/x').allow).toBe(false)
     expect(checkBash(p, 'npm test && git push').allow).toBe(false)
+    expect(checkBash(p, 'docker ps').allow).toBe(false)
+    expect(checkBash(p, 'cat docker-compose.yml').allow).toBe(true)
+    expect(checkBash(p, 'git merge-base main HEAD').allow).toBe(true)
   })
 
   it('所有部門都不能碰登入憑證與環境變數', () => {
