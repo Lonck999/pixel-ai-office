@@ -469,8 +469,12 @@ export const fakeRuleSchema = z
     workItem: z.number().int().min(1).optional(),
     /** 只在案件需要畫面時才套用 */
     when: z.enum(['needsUi']).optional(),
-    /** 限定步驟種類（main／request／copy） */
+    /** 限定步驟種類（main／request／copy…）；不填 = 只套用在 main 與 request */
     stepKind: z.enum(STEP_KINDS).optional(),
+    /** 只在案件目前在這張流程圖時套用 */
+    flow: idSchema.optional(),
+    /** 這條規則只套用一次（第一次符合時） */
+    once: z.boolean().optional(),
     decision: z.enum(HANDOFF_DECISIONS).default('pass'),
     rejectReason: text(4000).optional(),
     question: text(4000).optional(),

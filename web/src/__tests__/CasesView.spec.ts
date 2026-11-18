@@ -20,7 +20,7 @@ const company = {
   floor: 1,
   status: 'active',
   priority: false,
-  settings: { requireUserConfirmPlan: true },
+  settings: { requireUserConfirmPlan: true, escalationPolicy: 'reassign-then-ask-user' },
   templateId: 'default',
   createdAt: T,
   updatedAt: T,
@@ -40,6 +40,8 @@ const question: CaseQuestion & { companyName: string; caseTitle: string } = {
   stepId: 's1',
   workItemId: 'wi-1',
   note: null,
+  choices: [],
+  choice: null,
   createdAt: T,
   answeredAt: null,
   lastReminderAt: null,
@@ -64,12 +66,39 @@ const gate: CaseGate & { companyName: string; caseTitle: string } = {
   chosenOptionId: null,
   comment: null,
   auto: false,
+  changeRequestId: null,
+  detail: null,
   createdAt: T,
   resolvedAt: null,
   lastReminderAt: null,
   reminderCount: 0,
   companyName: '測試公司',
   caseTitle: '記帳',
+}
+
+const escalation: CaseQuestion & { companyName: string; caseTitle: string } = {
+  ...question,
+  id: 'case-1-q5',
+  kind: 'escalation-reject',
+  askedBy: { departmentId: 'pm', agentId: 'pm-1' },
+  via: null,
+  text: '工作項目「登入」已經被退件 3 次',
+  choices: [
+    { id: 'reassign', label: '改派給「工程師 2」（development-2）', agentId: 'development-2' },
+    { id: 'restart', label: '用新的對話重做', agentId: null },
+    { id: 'cancel-item', label: '取消這個工作項目', agentId: null },
+    { id: 'instruct', label: '文字指示（寫在回答裡）', agentId: null },
+  ],
+}
+
+const changeGate: CaseGate & { companyName: string; caseTitle: string } = {
+  ...gate,
+  id: 'case-1-g12',
+  kind: 'change',
+  nodeId: null,
+  options: [],
+  changeRequestId: 'case-1-cr7',
+  detail: '要改：要匯出 Excel\n估計多花：4 小時、2000 TWD',
 }
 
 const flowCase = {
@@ -104,6 +133,35 @@ const flowCase = {
   ],
   rejectCounts: {},
   dispatchCounts: {},
+  requirementVersions: [
+    {
+      version: 1,
+      status: 'superseded',
+      createdAt: T,
+      reason: '初版需求文件',
+      departmentId: 'requirements',
+      agentId: 'requirements-1',
+      diffSummary: '第一版',
+      handoffId: 'case-1-h3',
+      changeRequestId: null,
+      decidedAt: null,
+    },
+    {
+      version: 2,
+      status: 'current',
+      createdAt: T,
+      reason: '需求變更：要匯出 Excel',
+      departmentId: 'requirements',
+      agentId: 'requirements-1',
+      diffSummary: '跟 v1 比，改了：要做什麼',
+      handoffId: 'case-1-h9',
+      changeRequestId: 'case-1-cr7',
+      decidedAt: T,
+    },
+  ],
+  changeRequests: [],
+  reassignments: [],
+  mismatches: [],
   nextSeq: 2,
   createdAt: T,
   updatedAt: T,
@@ -116,7 +174,10 @@ beforeEach(() => {
   setActivePinia(createPinia())
   fetchMock = vi.fn<typeof fetch>()
   vi.stubGlobal('fetch', fetchMock)
-  const inbox: InboxResponse = { questions: [question], gates: [gate] }
+  const inbox: InboxResponse = {
+    questions: [question, escalation],
+    gates: [gate, changeGate],
+  }
   fetchMock.mockImplementation(async (input, init) => {
     const url = String(input)
     const method = init?.method ?? 'GET'
@@ -134,6 +195,7 @@ beforeEach(() => {
             openQuestions: 1,
             openGates: 1,
             workItems: { total: 0, done: 0 },
+            requirementVersion: 2,
             createdAt: T,
             updatedAt: T,
           },
@@ -197,5 +259,57 @@ describe('CasesView', () => {
     await flushPromises()
     expect(calls('POST', '/api/companies/acme/cases')).toHaveLength(1)
     expect(wrapper.find('[data-test="timeline"]').text()).toContain('交給「專案經理」開案')
+  })
+})
+
+describe('CasesView：需求變更、改派選項、版本紀錄', () => {
+  it('找使用者的問題有選項按鈕：按「改派」送 choice 與 agentId', async () => {
+    const wrapper = mount(CasesView)
+    await flushPromises()
+    const q = wrapper.findAll('[data-test="question"]')[1]!
+    expect(q.findAll('[data-test="choices"] button').map((b) => b.text())).toEqual([
+      '改派給「工程師 2」（development-2）',
+      '用新的對話重做',
+      '取消這個工作項目',
+    ])
+    await q.find('[data-test="choice-reassign"]').trigger('click')
+    await flushPromises()
+    const ans = calls('POST', '/api/questions/case-1-q5/answer')
+    expect(JSON.parse(String(ans[0]?.[1]?.body))).toEqual({
+      choice: 'reassign',
+      agentId: 'development-2',
+    })
+  })
+
+  it('需求變更關卡顯示影響評估，按同意打 approve API', async () => {
+    const wrapper = mount(CasesView)
+    await flushPromises()
+    const g = wrapper.findAll('[data-test="gate"]')[1]!
+    expect(g.find('[data-test="change-detail"]').text()).toContain('4 小時、2000 TWD')
+    await g.find('[data-test="approve-change"]').trigger('click')
+    await flushPromises()
+    expect(calls('POST', '/api/change-requests/case-1-cr7/approve')).toHaveLength(1)
+    await g.find('[data-test="decline-change"]').trigger('click')
+    await flushPromises()
+    expect(calls('POST', '/api/change-requests/case-1-cr7/decline')).toHaveLength(1)
+  })
+
+  it('案件頁顯示需求文件版本，並可以提出需求變更', async () => {
+    const wrapper = mount(CasesView)
+    await flushPromises()
+    await wrapper.find('[data-test="case-row"]').trigger('click')
+    await flushPromises()
+    const rows = wrapper.findAll('[data-test="version-row"]')
+    expect(rows.map((r) => r.text())).toEqual([
+      expect.stringContaining('v1已被取代'),
+      expect.stringContaining('v2現行'),
+    ])
+    expect(rows[1]!.text()).toContain('需求變更：要匯出 Excel')
+    await wrapper.find('input[name="change"]').setValue('加上月報')
+    await wrapper.find('input[name="changeReason"]').setValue('老闆要看')
+    await wrapper.find('[data-test="change-form"]').trigger('submit')
+    await flushPromises()
+    const cr = calls('POST', '/api/cases/case-1/change-requests')
+    expect(JSON.parse(String(cr[0]?.[1]?.body))).toEqual({ change: '加上月報', reason: '老闆要看' })
   })
 })

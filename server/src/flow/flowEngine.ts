@@ -408,7 +408,9 @@ export class FlowEngine {
         to: this.deptParty(to.departmentId, to.agentId),
         question: q.text,
         answer: answerText,
-        done: choice ? `使用者選「${choice.label}」${req.answer ? `：${req.answer}` : ''}` : `使用者回答：${answerText}`,
+        done: choice
+          ? `使用者選「${choice.label}」${req.answer ? `：${req.answer}` : ''}`
+          : `使用者回答：${answerText}`,
         workItemId: q.workItemId,
       })
       const inputs = [answer.id]
@@ -442,14 +444,29 @@ export class FlowEngine {
       const step = c.steps.find((s) => s.id === q.stepId)
       if (step && step.status !== 'done' && step.status !== 'cancelled') {
         if (choice?.id === 'cancel-item' && step.workItemId) {
-          await this.cancelWorkItem(c, cfg, step.workItemId, `使用者選擇取消（${q.text.slice(0, 60)}）`)
+          await this.cancelWorkItem(
+            c,
+            cfg,
+            step.workItemId,
+            `使用者選擇取消（${q.text.slice(0, 60)}）`,
+          )
           this.touch(c)
           return c
         }
         step.inputHandoffIds.push(...inputs)
         step.updatedAt = this.iso()
         if (choice?.id === 'reassign' && choice.agentId) {
-          this.reassign(c, cfg, step, choice.agentId, 'user', `使用者選擇改派：${q.text.slice(0, 200)}`)
+          this.reassign(
+            c,
+            cfg,
+            step,
+            choice.agentId,
+            'user',
+            `使用者選擇改派：${q.text.slice(0, 200)}`,
+          )
+        } else if (choice?.id === 'restart') {
+          // 同一個 agent、全新對話重做
+          step.agentId = this.currentAgentOf(c, cfg, step)
         }
         if (q.kind === 'escalation-stuck') {
           if (step.status === 'dispatched' && step.currentRunId) {
@@ -810,7 +827,13 @@ export class FlowEngine {
         answer: req.comment ?? null,
         attachments: [
           ...(proposed
-            ? [{ kind: 'handoff' as const, ref: proposed.handoffId, label: `需求文件 v${proposed.version}` }]
+            ? [
+                {
+                  kind: 'handoff' as const,
+                  ref: proposed.handoffId,
+                  label: `需求文件 v${proposed.version}`,
+                },
+              ]
             : []),
           ...(cr.impactHandoffId
             ? [{ kind: 'handoff' as const, ref: cr.impactHandoffId, label: '影響評估' }]
@@ -902,7 +925,7 @@ export class FlowEngine {
             stepId: s.id,
             workItemId: s.workItemId,
             note: run.id,
-            choices: cfg ? this.escalationChoices(cfg, s) : [],
+            choices: cfg ? this.escalationChoices(c, cfg, s) : [],
           })
         }
         const remind = (
@@ -1262,7 +1285,9 @@ export class FlowEngine {
       `「${this.deptName(cfg, step.departmentId)}」更新需求文件草稿 v${v.version}，交給「${this.deptName(cfg, owner.departmentId)}」評估影響`,
       { handoffId: h.id, stepId: step.id },
     )
-    const ask = c.handoffs.find((x) => x.kind === 'change-request' && step.inputHandoffIds.includes(x.id))
+    const ask = c.handoffs.find(
+      (x) => x.kind === 'change-request' && step.inputHandoffIds.includes(x.id),
+    )
     this.createStep(c, {
       kind: 'change-impact',
       flowId: null,
@@ -1432,7 +1457,10 @@ export class FlowEngine {
         to: this.nodeParty(st.target),
         done: `工作單（需求變更重做）：${item.title}`,
         sections: [
-          { title: '做什麼', body: `依需求文件 ${version ? `v${version.version}` : ''} 重做：${cr.change}` },
+          {
+            title: '做什麼',
+            body: `依需求文件 ${version ? `v${version.version}` : ''} 重做：${cr.change}`,
+          },
           { title: '交給誰', body: this.deptName(cfg, st.target.department) },
           { title: '什麼時候算做完', body: item.doneWhen },
         ],
@@ -1637,7 +1665,9 @@ export class FlowEngine {
       ],
     })
     const owner = this.deptName(cfg, step.departmentId)
-    const label = { 'doc-wrong': '文件寫錯了', 'impl-wrong': '做出來的不對', unclear: '判斷不了' }[cls]
+    const label = { 'doc-wrong': '文件寫錯了', 'impl-wrong': '做出來的不對', unclear: '判斷不了' }[
+      cls
+    ]
     this.note(c, 'mismatch.classified', `「${owner}」判斷「${m.document}」：${label}`, {
       handoffId: h.id,
       stepId: step.id,
@@ -1671,7 +1701,12 @@ export class FlowEngine {
     })
   }
 
-  private startDocFix(c: FlowCase, cfg: FlowCompanyConfig, m: CaseMismatch, inputs: string[]): void {
+  private startDocFix(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    m: CaseMismatch,
+    inputs: string[],
+  ): void {
     const docs = findDepartment(cfg.departments, m.reportedBy.departmentId)
     if (!docs) return
     m.status = 'doc-fix'
@@ -1768,7 +1803,12 @@ export class FlowEngine {
     m.questionId = q.id
   }
 
-  private resolveMismatch(c: FlowCase, m: CaseMismatch, resolution: string, handoffId: string | null): void {
+  private resolveMismatch(
+    c: FlowCase,
+    m: CaseMismatch,
+    resolution: string,
+    handoffId: string | null,
+  ): void {
     m.status = 'resolved'
     m.resolution = resolution
     m.resolvedAt = this.iso()
@@ -1890,7 +1930,14 @@ export class FlowEngine {
       // 專案經理決定：公司政策允許、部門裡有同職能的其他 agent、這件事還沒改派過 → 先改派；否則找使用者
       const alt = this.autoReassignTarget(c, cfg, s, key)
       if (alt) {
-        this.reassign(c, cfg, s, alt.id, 'reject', `${subject}被退件 ${n} 次（最後一次：${reason}）`)
+        this.reassign(
+          c,
+          cfg,
+          s,
+          alt.id,
+          'reject',
+          `${subject}被退件 ${n} 次（最後一次：${reason}）`,
+        )
         return
       }
       s.status = 'held'
@@ -1902,7 +1949,7 @@ export class FlowEngine {
         stepId: s.id,
         workItemId,
         note: key,
-        choices: this.escalationChoices(cfg, s),
+        choices: this.escalationChoices(c, cfg, s),
       })
     }
   }
@@ -1931,7 +1978,11 @@ export class FlowEngine {
   }
 
   /** 同部門、同職能（skill 標籤相同）的其他 agent；沒有標籤的 agent 不互相改派（例如資料蒐集部兩個不同角色） */
-  private alternativeAgents(cfg: FlowCompanyConfig, departmentId: string, agentId: string | null): AgentConfig[] {
+  private alternativeAgents(
+    cfg: FlowCompanyConfig,
+    departmentId: string,
+    agentId: string | null,
+  ): AgentConfig[] {
     const dept = findDepartment(cfg.departments, departmentId)
     const cur = dept?.agents.find((a) => a.id === agentId)
     if (!dept || !cur?.skill) return []
@@ -1980,7 +2031,8 @@ export class FlowEngine {
       from: owner,
       to: this.deptParty(s.departmentId, toAgentId, s.nodeId),
       done: `專案經理改派：「${fromName}」→「${toName}」。原因：${reason}`,
-      notes: '你是新接手的人，沒有之前的對話記憶；下面附上這件事完整的交接歷史（含每次退件原因），請讀完再做',
+      notes:
+        '你是新接手的人，沒有之前的對話記憶；下面附上這件事完整的交接歷史（含每次退件原因），請讀完再做',
       workItemId: s.workItemId,
     })
     const key = this.escalationKey(s)
@@ -2012,8 +2064,8 @@ export class FlowEngine {
   }
 
   /** 找使用者時給的選項：改派（有同職能的人才有）／用新對話重做／取消這個工作項目／文字指示 */
-  private escalationChoices(cfg: FlowCompanyConfig, s: FlowStep): QuestionChoice[] {
-    const cur = s.agentId ?? this.firstAgentId(cfg, s.departmentId)
+  private escalationChoices(c: FlowCase, cfg: FlowCompanyConfig, s: FlowStep): QuestionChoice[] {
+    const cur = this.currentAgentOf(c, cfg, s)
     return [
       ...this.alternativeAgents(cfg, s.departmentId, cur).map((a) => ({
         id: 'reassign' as const,
@@ -2057,7 +2109,12 @@ export class FlowEngine {
     const cancels: string[] = []
     if (s.currentRunId) {
       const run = this.o.manager.peekRun(s.currentRunId)
-      if (run && run.status !== 'succeeded' && run.status !== 'failed' && run.status !== 'cancelled') {
+      if (
+        run &&
+        run.status !== 'succeeded' &&
+        run.status !== 'failed' &&
+        run.status !== 'cancelled'
+      ) {
         cancels.push(s.currentRunId)
       }
     }
@@ -2639,7 +2696,10 @@ export class FlowEngine {
           h.workItemId === s.workItemId &&
           h.kind !== 'copy' &&
           h.kind !== 'docs' &&
-          (s.workItemId !== null || ids.has(h.id) || h.to.departmentId === s.departmentId || h.from.departmentId === s.departmentId),
+          (s.workItemId !== null ||
+            ids.has(h.id) ||
+            h.to.departmentId === s.departmentId ||
+            h.from.departmentId === s.departmentId),
       )
       for (const h of all) ids.add(h.id)
       if (c.approvedPlanHandoffId) ids.add(c.approvedPlanHandoffId)
@@ -2682,14 +2742,20 @@ export class FlowEngine {
       ? c.workItems.findIndex((w) => w.id === s.workItemId) + 1
       : undefined
     const rule = script.rules.find(
-      (r) =>
+      (r, i) =>
         r.department === s.departmentId &&
         (!r.agent || r.agent === agentId) &&
         (r.nth === undefined || r.nth === nth) &&
         (r.workItem === undefined || r.workItem === wiIndex) &&
         (r.when !== 'needsUi' || c.needsUi) &&
+        (!r.flow || r.flow === c.flowId) &&
+        (!r.once || !c.dispatchCounts[`rule#${i}`]) &&
         (r.stepKind ? r.stepKind === s.kind : s.kind === 'main' || s.kind === 'request'),
     )
+    if (rule?.once) {
+      const i = script.rules.indexOf(rule)
+      c.dispatchCounts[`rule#${i}`] = 1
+    }
     const item = s.workItemId ? c.workItems.find((w) => w.id === s.workItemId) : undefined
     const result: FakeResultSpec = {
       decision: rule?.decision ?? 'pass',
@@ -2745,7 +2811,12 @@ export class FlowEngine {
   private fakeImpact(
     c: FlowCase,
     spec:
-      | { workItems?: number[] | undefined; hours: number; cost: number; summary?: string | undefined }
+      | {
+          workItems?: number[] | undefined
+          hours: number
+          cost: number
+          summary?: string | undefined
+        }
       | undefined,
   ): ImpactAssessment {
     const live = c.workItems.filter((w) => w.status !== 'cancelled')
@@ -2762,8 +2833,7 @@ export class FlowEngine {
           ? '還在需求到規劃階段：規劃書要依新版需求重做、再給你確認'
           : `${picked.length} 個工作項目要重做，其他照常`),
       affectedWorkItemIds: picked.map((w) => w.id),
-      redo:
-        live.length === 0 ? ['規劃書依新版需求重做'] : picked.map((w) => `重做：${w.title}`),
+      redo: live.length === 0 ? ['規劃書依新版需求重做'] : picked.map((w) => `重做：${w.title}`),
       extraHours: spec ? spec.hours : 4 * n,
       extraCost: spec ? spec.cost : 2000 * n,
       currency: 'TWD',
@@ -3193,7 +3263,11 @@ export class FlowEngine {
 }
 
 /** 需求文件兩個版本差在哪（比段落與三段） */
-export function diffSummary(base: Handoff | undefined, next: Handoff, baseVersion: number | null): string {
+export function diffSummary(
+  base: Handoff | undefined,
+  next: Handoff,
+  baseVersion: number | null,
+): string {
   if (!base) return '第一版'
   const map = (h: Handoff) =>
     new Map<string, string>([

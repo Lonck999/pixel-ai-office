@@ -222,8 +222,12 @@
       "name": "技能",
       "description": "任何部門缺技能都能直接找；先查技能庫、再到外面找、找不到自己寫；外來技能要使用者點頭",
       "agents": [
-        { "id": "skills-1",
-          "skill": "skill-library", "name": "技能管理", "role": "查找或撰寫技能、送審查與驗證、放進技能庫" }
+        {
+          "id": "skills-1",
+          "skill": "skill-library",
+          "name": "技能管理",
+          "role": "查找或撰寫技能、送審查與驗證、放進技能庫"
+        }
       ],
       "tools": ["skill-library:read-write", "web:search", "query:review", "query:verification"],
       "permissions": { "reachableFromAnyDepartment": true },
@@ -234,8 +238,12 @@
       "name": "開發",
       "description": "照規劃與設計稿寫程式，每項工作在自己的分支，自己先跑過測試再交出；在公司自己的容器裡執行",
       "agents": [
-        { "id": "development-1",
-          "skill": "development", "name": "工程師", "role": "寫程式與自動測試，交出程式改動與說明" }
+        {
+          "id": "development-1",
+          "skill": "development",
+          "name": "工程師",
+          "role": "寫程式與自動測試，交出程式改動與說明"
+        }
       ],
       "tools": ["code:read-write", "shell:container", "git"],
       "permissions": {},
@@ -246,8 +254,12 @@
       "name": "驗證",
       "description": "在隔離環境實際跑起來，逐項測功能、比對畫面與設計稿；過了交審查，不過退回開發",
       "agents": [
-        { "id": "verification-1",
-          "skill": "verification", "name": "驗證員", "role": "實際執行與測試、截圖、寫驗證報告" }
+        {
+          "id": "verification-1",
+          "skill": "verification",
+          "name": "驗證員",
+          "role": "實際執行與測試、截圖、寫驗證報告"
+        }
       ],
       "tools": ["shell:container", "browser:automation", "docs:read"],
       "permissions": {},

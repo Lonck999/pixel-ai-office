@@ -2,11 +2,14 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type {
   CaseGate,
+  CaseQuestion,
   CaseStatus,
   CaseSummary,
   FlowCase,
   Handoff,
   InboxResponse,
+  QuestionChoice,
+  RequirementVersion,
 } from '@pixel-ai-office/shared'
 import * as api from '@/api/cases'
 import { useCompaniesStore } from '@/stores/companies'
@@ -22,6 +25,8 @@ const inbox = ref<InboxResponse>({ questions: [], gates: [] })
 const answers = ref<Record<string, string>>({})
 const comments = ref<Record<string, string>>({})
 const chosen = ref<Record<string, string>>({})
+const change = ref('')
+const changeReason = ref('')
 const error = ref<string | null>(null)
 const connected = ref(false)
 let source: EventSource | null = null
@@ -90,7 +95,29 @@ function party(p: Handoff['from']): string {
 }
 
 function gateLabel(g: CaseGate): string {
+  if (g.kind === 'change') return '需求變更等你決定（看過影響評估才改）'
   return g.kind === 'plan' ? '規劃書等你確認' : '完成報告等你點頭結案'
+}
+
+const versionStatus: Record<RequirementVersion['status'], string> = {
+  current: '現行',
+  superseded: '已被取代',
+  proposed: '草稿（等你決定）',
+  declined: '不採用',
+}
+
+async function submitChange(): Promise<void> {
+  if (!selected.value || !change.value.trim()) return
+  const id = selected.value.id
+  await act(async () => {
+    selected.value = await api.submitChangeRequest(id, change.value, changeReason.value)
+    change.value = ''
+    changeReason.value = ''
+  })
+}
+
+function answerWith(q: CaseQuestion, choice?: QuestionChoice): Promise<void> {
+  return act(() => api.answerQuestion(q.id, answers.value[q.id] ?? '', choice?.id, choice?.agentId))
 }
 
 function recommended(g: CaseGate): string {
@@ -142,10 +169,18 @@ onUnmounted(() => {
           <span v-if="q.via">（由 {{ q.via.departmentId }} 轉）</span>問：
         </div>
         <div class="text">{{ q.text }}</div>
-        <form
-          class="row"
-          @submit.prevent="act(() => api.answerQuestion(q.id, answers[q.id] ?? ''))"
-        >
+        <div v-if="q.choices.length > 0" class="row" data-test="choices">
+          <button
+            v-for="ch in q.choices.filter((x) => x.id !== 'instruct')"
+            :key="`${ch.id}-${ch.agentId ?? ''}`"
+            type="button"
+            :data-test="`choice-${ch.id}`"
+            @click="answerWith(q, ch)"
+          >
+            {{ ch.label }}
+          </button>
+        </div>
+        <form class="row" @submit.prevent="answerWith(q)">
           <input
             v-model="answers[q.id]"
             name="answer"
@@ -185,6 +220,26 @@ onUnmounted(() => {
               @click="act(() => api.returnPlan(g.caseId, comments[g.id] ?? ''))"
             >
               退回規劃
+            </button>
+          </div>
+        </template>
+        <template v-else-if="g.kind === 'change'">
+          <pre class="detail" data-test="change-detail">{{ g.detail }}</pre>
+          <div class="row">
+            <button
+              type="button"
+              data-test="approve-change"
+              @click="act(() => api.approveChange(g.changeRequestId ?? ''))"
+            >
+              同意，照新的需求改
+            </button>
+            <input v-model="comments[g.id]" size="30" placeholder="不同意的原因（可不寫）" />
+            <button
+              type="button"
+              data-test="decline-change"
+              @click="act(() => api.declineChange(g.changeRequestId ?? '', comments[g.id] ?? ''))"
+            >
+              不同意，維持原本的需求
             </button>
           </div>
         </template>
@@ -261,9 +316,81 @@ onUnmounted(() => {
       </p>
       <ul v-if="selected.workItems.length > 0">
         <li v-for="w in selected.workItems" :key="w.id">
-          {{ w.id }} {{ w.title }}：{{ w.status }}（退件 {{ w.rejects }} 次）
+          {{ w.id }} {{ w.title }}：{{ w.status }}（退件 {{ w.rejects }} 次<span v-if="w.redoCount"
+            >、需求變更重做 {{ w.redoCount }} 次</span
+          ><span v-if="w.source === 'mismatch'">、文件對不上而開的</span>）
         </li>
       </ul>
+
+      <h3>需求文件版本</h3>
+      <p v-if="selected.requirementVersions.length === 0">還沒有需求文件</p>
+      <table v-else data-test="versions">
+        <thead>
+          <tr>
+            <th>版本</th>
+            <th>狀態</th>
+            <th>日期</th>
+            <th>為什麼改</th>
+            <th>誰改</th>
+            <th>改了什麼</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="v in selected.requirementVersions" :key="v.version" data-test="version-row">
+            <td>v{{ v.version }}</td>
+            <td>{{ versionStatus[v.status] }}</td>
+            <td>{{ v.createdAt.slice(0, 16).replace('T', ' ') }}</td>
+            <td>{{ v.reason }}</td>
+            <td>
+              {{ v.departmentId }}<span v-if="v.agentId">／{{ v.agentId }}</span>
+            </td>
+            <td>{{ v.diffSummary }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <form
+        v-if="selected.status !== 'closed' && selected.status !== 'cancelled'"
+        class="row"
+        data-test="change-form"
+        @submit.prevent="submitChange"
+      >
+        <label>需求要改什麼 <input v-model="change" name="change" size="36" /></label>
+        <label>為什麼 <input v-model="changeReason" name="changeReason" size="20" /></label>
+        <button type="submit" :disabled="!change.trim()">提出需求變更</button>
+      </form>
+      <ul v-if="selected.changeRequests.length > 0" data-test="change-requests">
+        <li v-for="cr in selected.changeRequests" :key="cr.id">
+          {{ cr.id }}「{{ cr.change }}」：{{ cr.status }}
+          <span v-if="cr.impact"
+            >（{{ cr.impact.summary }}；多 {{ cr.impact.extraHours }} 小時、{{
+              cr.impact.extraCost
+            }}
+            {{ cr.impact.currency }}）</span
+          >
+        </li>
+      </ul>
+
+      <template v-if="selected.reassignments.length > 0">
+        <h3>改派</h3>
+        <ul data-test="reassignments">
+          <li v-for="r in selected.reassignments" :key="r.id">
+            {{ r.at.slice(11, 19) }} {{ r.departmentId }} {{ r.workItemId ?? '' }}：{{
+              r.fromAgentId ?? '?'
+            }}
+            → {{ r.toAgentId }}（{{ r.trigger }}）{{ r.reason }}
+          </li>
+        </ul>
+      </template>
+
+      <template v-if="selected.mismatches.length > 0">
+        <h3>文件與實際對不上</h3>
+        <ul data-test="mismatches">
+          <li v-for="m in selected.mismatches" :key="m.id">
+            {{ m.document }}：文件寫「{{ m.says }}」，實際「{{ m.reality }}」→
+            {{ m.classification ?? '判斷中' }}／{{ m.status }}
+          </li>
+        </ul>
+      </template>
       <h3>時間軸</h3>
       <ol class="timeline" data-test="timeline">
         <li v-for="(t, i) in selected.timeline" :key="i">
@@ -324,6 +451,13 @@ onUnmounted(() => {
 }
 .option {
   display: block;
+}
+.detail {
+  white-space: pre-wrap;
+  background: #f7f7f7;
+  padding: 6px;
+  margin: 4px 0;
+  font-size: 13px;
 }
 table {
   border-collapse: collapse;
