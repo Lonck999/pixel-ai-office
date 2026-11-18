@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><title>像素辦公室 AI 工作平台 v2：工作怎麼流動</title>
+<style>
+  body { margin:0; padding:24px 32px; background:#fff;
+         font-family:"Microsoft JhengHei","Noto Sans TC",sans-serif; color:#1f2933; }
+  h1 { font-size:22px; margin:0 0 4px; }  p.sub { margin:0 0 16px; font-size:14px; color:#52606d; }
+  .legend { font-size:14px; margin-top:12px; }
+  .legend span { display:inline-block; padding:2px 10px; border-radius:4px; margin-right:12px; }
+  .ok { background:#e3f2ec; border:1px solid #2f7d5b; }
+  .ask { background:#fff4d6; border:1px dashed #b7791f; }
+  #wrap { width:900px; }
+</style></head><body><div id="wrap">
+<h1>像素辦公室 AI 工作平台 v2：工作怎麼流動</h1><p class="sub">2026-11-18｜討論中，還沒決定做不做。角色動作（忙碌／轉椅子／玩貓）照 v1 不變</p>
+<pre class="mermaid">
+flowchart TD
+    U([你提出一個想法或工作]) --> R1[需求部門：了解需求]
+    R1 --> R2[反向詢問更多細節<br/>讓需求明確、完整]
+    R2 --> Q[你回答]:::ask
+    Q --> R3{需求夠清楚了？}
+    R3 -- 還不夠 --> R2
+    R3 -- 清楚了 --> P1[規劃部門：規劃架構]
+    P1 --> P2{合理嗎？<br/>有沒有少考慮的層面或資訊？}
+    P2 -- 有缺 --> R1
+    P2 -- 沒缺 --> S1[資料蒐集部門：找這方面<br/>或類似的現成資訊]
+    S1 --> S2[蒐集結果交回規劃部門<br/>修正規劃]:::ask
+    S2 --> P2
+    P2 -- 沒缺、資料也齊了 --> M[主管 agent 把工作分派給<br/>負責的部門]
+    M --> X[各部門同時做事<br/>做完交給下一個]
+    X --> Z([完成])
+    N[前期每個部門 1 個 agent<br/>之後越來越多、分得越細]
+    classDef ask fill:#fff4d6,stroke:#b7791f,stroke-dasharray: 5 4,color:#1f2933;
+    classDef default fill:#e3f2ec,stroke:#2f7d5b,color:#1f2933;
+</pre>
+<div class="legend"><span class="ok">你說的</span><span class="ask">我補的假設，待確認</span></div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({ startOnLoad:false, theme:'base',
+    flowchart:{ useMaxWidth:true, htmlLabels:true },
+    themeVariables:{ fontFamily:'"Microsoft JhengHei", sans-serif', fontSize:'16px', lineColor:'#52606d' } });
+  mermaid.run().then(() => document.body.setAttribute('data-done','1'))
+               .catch(e => document.body.setAttribute('data-done','err:'+e));
+</script></body></html>

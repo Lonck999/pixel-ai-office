@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><title>像素辦公室 AI 工作平台 v1</title>
+<style>
+  body { margin:0; padding:24px 32px; background:#fff;
+         font-family:"Microsoft JhengHei","Noto Sans TC",sans-serif; color:#1f2933; }
+  h1 { font-size:22px; margin:0 0 4px; }  p.sub { margin:0 0 16px; font-size:14px; color:#52606d; }
+  .legend { font-size:14px; margin-top:12px; }
+  .legend span { display:inline-block; padding:2px 10px; border-radius:4px; margin-right:12px; }
+  .ok { background:#e3f2ec; border:1px solid #2f7d5b; }
+  .ask { background:#fff4d6; border:1px dashed #b7791f; }
+  #wrap { width:900px; }
+</style></head><body><div id="wrap">
+<h1>像素辦公室 AI 工作平台 v1</h1><p class="sub">2026-11-18｜討論中，還沒決定做不做</p>
+<pre class="mermaid">
+flowchart TD
+    A([建立一個專案]) --> B[專案 = 一家公司<br/>畫面：像素風辦公室]
+    B --> C[在公司裡建立幾個 agent 角色<br/>每個角色 = 一個部門]
+    C --> D[每個 agent 是獨立的新對話<br/>記憶互不相通，同時做事]
+    D --> E[交給 agent 一件工作]:::ask
+    E --> F{agent 現在的狀態}
+    F -- 正在做事 --> G[回到自己座位上忙碌工作]
+    F -- 在等別的 agent 交付 --> H[坐在自己椅子上轉圈圈]
+    F -- 沒事做 --> I[在公司閒晃、玩貓]
+    G --> J[做完，把結果交給下一個 agent]:::ask
+    J --> F
+    G --> K[工作太雜 → 拆成更細的新部門<br/>目標：每個部門工作單純單一]
+    K --> C
+    classDef ask fill:#fff4d6,stroke:#b7791f,stroke-dasharray: 5 4,color:#1f2933;
+    classDef default fill:#e3f2ec,stroke:#2f7d5b,color:#1f2933;
+</pre>
+<div class="legend"><span class="ok">你說的</span><span class="ask">我補的假設，待確認</span></div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({ startOnLoad:false, theme:'base',
+    flowchart:{ useMaxWidth:true, htmlLabels:true },
+    themeVariables:{ fontFamily:'"Microsoft JhengHei", sans-serif', fontSize:'16px', lineColor:'#52606d' } });
+  mermaid.run().then(() => document.body.setAttribute('data-done','1'))
+               .catch(e => document.body.setAttribute('data-done','err:'+e));
+</script></body></html>
