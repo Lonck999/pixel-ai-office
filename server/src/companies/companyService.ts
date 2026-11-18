@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { copyFile, mkdir } from 'node:fs/promises'
+import { copyFile, cp, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   CONFIG_FILES,
@@ -157,6 +157,12 @@ export class CompanyService {
           },
         )
       }
+      // 部門工作說明（#65）：整個 prompts/ 一起複製，之後各公司可以各自調整
+      await cp(join(this.templateDir, 'prompts'), join(this.store.configDir(id), 'prompts'), {
+        recursive: true,
+      }).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+      })
       await mkdir(this.store.workspaceDir(id), { recursive: true })
       await this.store.save(record)
       await this.dockerStep(record, async () => {

@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { deliverableSchema } from '@pixel-ai-office/shared'
 import type { FlowCase } from '@pixel-ai-office/shared'
 import { CaseStore } from '../flow/caseStore.ts'
 import { agentStatuses, createHarness, nodePath, script, settle, until } from './flowHarness.ts'
@@ -195,6 +196,36 @@ describe('流程引擎：完整流程', () => {
     c = await finish(c)
     expect(c.status).toBe('closed')
     expect(c.closedAt).not.toBeNull()
+
+    // #65：每份交付都通過各部門交付格式的檢查（details 結構化內容），交接單也帶著 details
+    const formats = new Set<string>()
+    for (const run of h.manager.listRuns({ companyId: 'acme' })) {
+      for (const e of await h.manager.runEvents(run.id)) {
+        if (e.type !== 'deliverable') continue
+        const r = deliverableSchema.safeParse(e.deliverable)
+        expect(r.success, `${run.departmentId} 的交付：${JSON.stringify(r.error?.issues)}`).toBe(
+          true,
+        )
+        expect(e.deliverable.details).not.toBeNull()
+        formats.add(e.deliverable.formatId)
+      }
+    }
+    expect([...formats].sort()).toEqual([
+      'change-note',
+      'design-spec',
+      'handover-doc',
+      'plan',
+      'requirements-doc',
+      'research-report',
+      'review-notes',
+      'verification-report',
+      'work-order',
+    ])
+    expect(
+      c.handoffs
+        .filter((x) => x.formatId === 'verification-report')
+        .every((x) => x.details !== null),
+    ).toBe(true)
 
     // 存檔：完整歷史
     const saved = await new CaseStore(h.tmp).loadAll()
@@ -635,6 +666,9 @@ describe('流程引擎：照設定，不寫死部門', () => {
           description: '碰到個資或對外服務才參與',
           agents: [{ id: 'security-1', name: '資安員', role: '檢查資安' }],
           tools: [],
+          // 新增部門 = 設定＋工作說明檔：沿用審查的工具權限與工作說明（不用改程式）
+          toolProfile: 'review',
+          prompt: 'prompts/review.md',
           permissions: {
             canContactUser: false,
             reachableFromAnyDepartment: false,

@@ -1,0 +1,799 @@
+import { z } from 'zod'
+import { idSchema } from './common.ts'
+
+/**
+ * 各交付格式的結構化內容（#65「10 個部門」）。
+ *
+ * 交付（deliverable）共同的欄位（decision、做了什麼／還缺什麼／要注意什麼、sections…）
+ * 在 handoff.ts；這裡是每種交付格式（departments.json 的 deliverableFormats id）
+ * 另外要交的 `details`，讓下一關與平台可以直接檢查，不用從文字猜。
+ *
+ * 規則：
+ * - 認得的格式 id（下面 FORMAT_DETAIL_SCHEMAS）：decision=pass 時一定要有 details 且格式正確；
+ *   reject／question 時可以不給，但給了就要正確。驗證報告與審查意見例外：退件也一定要有（退件的證據）
+ * - 不認得的格式 id（之後用設定檔新增的部門）：details 可以是任何物件或 null，只檢查共同欄位
+ *   （新增部門只要改設定加工作說明，不用改程式；要嚴格格式時才在這裡加一個 schema）
+ */
+
+const short = z.string().max(4000)
+const long = z.string().max(20_000)
+const nonEmpty = (max = 4000) => z.string().trim().min(1).max(max)
+const list = <T extends z.ZodType>(item: T, max = 100) => z.array(item).max(max)
+/** YYYY-MM-DD */
+const day = z.iso.date()
+const httpUrl = z.url({ protocol: /^https?$/, error: '要是 http(s) 網址' })
+
+/* ───────── 專案經理：工作單與進度回報（work-order） ───────── */
+
+export const workOrderSchema = z
+  .object({
+    /** 交給哪個部門 */
+    to: idSchema,
+    /** 對應規劃書的工作項目 id（沒有就 null） */
+    workItemId: idSchema.nullable(),
+    /** 做什麼 */
+    task: nonEmpty(),
+    /** 什麼時候算做完 */
+    doneWhen: nonEmpty(),
+  })
+  .strict()
+
+export const workOrderDetailsSchema = z
+  .object({
+    /** 給各部門的工作單（開案、分派時才有；追進度、影響評估時可以是空的） */
+    workOrders: list(workOrderSchema, 50).default([]),
+    /** 進度：誰在忙、在等、卡住 */
+    progress: z
+      .object({
+        busy: list(short, 50).default([]),
+        waiting: list(short, 50).default([]),
+        stuck: list(short, 50).default([]),
+      })
+      .strict()
+      .default({ busy: [], waiting: [], stuck: [] }),
+    /** 給使用者的進度回報或完成報告（白話繁體中文） */
+    reportToUser: long,
+  })
+  .strict()
+
+/* ───────── 需求：需求文件（requirements-doc） ───────── */
+
+export const pendingItemSchema = z
+  .object({
+    /** 要問使用者的題目 */
+    question: nonEmpty(),
+    /** 影響大小：先問影響最大的，小細節照常見做法填 */
+    impact: z.enum(['high', 'low']),
+    /** 暫定做法（等使用者回答前先照常見做法往下走） */
+    assumption: nonEmpty(),
+  })
+  .strict()
+
+export const requirementsDetailsSchema = z
+  .object({
+    /** 要做什麼 */
+    goal: nonEmpty(),
+    /** 給誰用 */
+    audience: nonEmpty(),
+    /** 不做什麼 */
+    outOfScope: list(nonEmpty()).min(1, { error: '要寫「不做什麼」（至少一項）' }),
+    /** 怎樣算做好（之後驗證部門逐項測） */
+    acceptance: list(nonEmpty()).min(1, { error: '要寫「怎樣算做好」（至少一項）' }),
+    /** 已確認清單 */
+    confirmed: list(nonEmpty()).default([]),
+    /** 待確認清單（每題附暫定做法）；交給規劃部門時要是空的 */
+    pending: list(pendingItemSchema).default([]),
+    /** 使用者回「都可以」時需求部門代選的做法（挑較簡單的，寫明是需求部門選的） */
+    chosenForUser: list(
+      z.object({ topic: nonEmpty(), choice: nonEmpty(), reason: nonEmpty() }).strict(),
+    ).default([]),
+    /** 這一版改了什麼（哪天、為什麼） */
+    version: z.object({ date: day, reason: nonEmpty() }).strict(),
+    /** 這個案件要不要畫面 */
+    needsUi: z.boolean(),
+  })
+  .strict()
+
+/* ───────── 資料蒐集：比較報告（research-report） ───────── */
+
+/** 新鮮度：官方且一年內／非官方或一年以上／查不到日期 */
+export const FRESHNESS_LABELS = ['official-recent', 'unofficial-or-old', 'no-date'] as const
+export type FreshnessLabel = (typeof FRESHNESS_LABELS)[number]
+export const FRESHNESS_NAMES: Record<FreshnessLabel, string> = {
+  'official-recent': '官方且一年內',
+  'unofficial-or-old': '非官方或一年以上',
+  'no-date': '查不到日期',
+}
+
+/** 引用其他公司舊報告的有效期限（天）：技術報告 30 天、產品比較 90 天（已確認） */
+export const REUSED_REPORT_MAX_AGE_DAYS = { tech: 30, product: 90 } as const
+
+export const researchItemSchema = z
+  .object({
+    id: idSchema,
+    /** 這一項說法 */
+    claim: nonEmpty(),
+    sourceUrl: httpUrl,
+    sourceTitle: nonEmpty(500),
+    /** 是不是官方來源（官方文件、版本紀錄、套件庫）；部落格與問答只當輔助 */
+    official: z.boolean(),
+    /** 來源的發布／更新日期；查不到就 null */
+    publishedAt: day.nullable(),
+    /** 查詢日期 */
+    checkedAt: day,
+    freshness: z.enum(FRESHNESS_LABELS),
+    /** 重要說法：至少兩個來源互相印證 */
+    important: z.boolean().default(false),
+    /** 互相印證的其他來源 */
+    corroboratingUrls: list(httpUrl, 10).default([]),
+  })
+  .strict()
+export type ResearchItem = z.infer<typeof researchItemSchema>
+
+export const researchDetailsSchema = z
+  .object({
+    /** requirement = 需求資料蒐集（產品比較）；tech = 技術資料蒐集（技術比較） */
+    queryKind: z.enum(['requirement', 'tech']),
+    /** 查詢單上的每個問題：有答案（附來源）或寫明「查不到」 */
+    questions: list(
+      z
+        .object({
+          question: nonEmpty(),
+          status: z.enum(['answered', 'not-found']),
+          answer: nonEmpty(),
+          /** 支持這個答案的 items id */
+          itemIds: list(idSchema, 20).default([]),
+        })
+        .strict(),
+      50,
+    ).min(1, { error: '查詢單至少要有一個問題' }),
+    items: list(researchItemSchema, 100).default([]),
+    /** 比較：優缺點、別人哪裡做得比較好、建議要不要採用 */
+    comparisons: list(
+      z
+        .object({
+          subject: nonEmpty(500),
+          pros: list(nonEmpty()).default([]),
+          cons: list(nonEmpty()).default([]),
+          betterAt: short.default(''),
+          recommendation: z.enum(['adopt', 'consider', 'skip']),
+          itemIds: list(idSchema, 20).min(1, { error: '比較要附來源（itemIds）' }),
+        })
+        .strict(),
+      50,
+    ).default([]),
+    /** 費用與授權（技術查詢一定要有） */
+    costAndLicense: list(
+      z
+        .object({
+          subject: nonEmpty(500),
+          cost: nonEmpty(),
+          license: nonEmpty(500),
+          itemIds: list(idSchema, 20).min(1),
+        })
+        .strict(),
+      50,
+    ).default([]),
+    /** 來源互相矛盾的地方（寫出來，不自己挑） */
+    conflicts: list(nonEmpty()).default([]),
+    /** 引用了其他公司的舊報告（只能讀不能改） */
+    reusedReports: list(
+      z
+        .object({
+          companyId: idSchema,
+          /** 報告位置（檔案路徑或交接單 id） */
+          ref: nonEmpty(500),
+          kind: z.enum(['tech', 'product']),
+          /** 那份報告的查詢日期 */
+          reportDate: day,
+          /** 這次引用的日期 */
+          usedAt: day,
+          /** 超過有效期限時有沒有重新查證 */
+          rechecked: z.boolean(),
+        })
+        .strict(),
+      20,
+    ).default([]),
+  })
+  .strict()
+
+const DAY_MS = 86_400_000
+function daysBetween(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS)
+}
+
+/** 依來源與日期算出應該標的新鮮度（一年 = 365 天，以查詢日期為準） */
+export function expectedFreshness(
+  item: Pick<ResearchItem, 'official' | 'publishedAt' | 'checkedAt'>,
+): FreshnessLabel {
+  if (item.publishedAt === null) return 'no-date'
+  const age = daysBetween(item.publishedAt, item.checkedAt)
+  return item.official && age >= 0 && age <= 365 ? 'official-recent' : 'unofficial-or-old'
+}
+
+/* ───────── 規劃：規劃書（plan） ───────── */
+
+export const planDetailsSchema = z
+  .object({
+    /** 架構：分成哪幾塊、用什麼技術、資料存哪裡 */
+    architecture: nonEmpty(20_000),
+    techChoices: list(z.object({ choice: nonEmpty(), reason: nonEmpty() }).strict(), 50).min(1),
+    risks: list(nonEmpty()).default([]),
+    /** 檢查過的層面（安全、費用、效能、維護、出錯時怎麼辦）；每項寫結論 */
+    coverage: z
+      .object({
+        security: nonEmpty(),
+        cost: nonEmpty(),
+        performance: nonEmpty(),
+        maintenance: nonEmpty(),
+        failure: nonEmpty(),
+      })
+      .strict(),
+    estimate: z
+      .object({
+        hours: z.number().min(0).max(100_000),
+        cost: z.number().min(0).max(100_000_000),
+        currency: z.string().trim().min(1).max(10).default('TWD'),
+      })
+      .strict(),
+    /** 工作項目的先後順序（workItems 的 id） */
+    order: list(idSchema, 50).default([]),
+  })
+  .strict()
+
+/* ───────── 設計：設計稿與設計說明（design-spec） ───────── */
+
+export const designDetailsSchema = z
+  .object({
+    /** 可以點的網頁原型（公司工作區裡的路徑，例如 prototype/index.html） */
+    prototypePath: nonEmpty(500),
+    /** 使用流程：從哪進、怎麼操作、看到什麼 */
+    userFlow: list(nonEmpty(), 50).min(1),
+    screens: list(
+      z
+        .object({
+          id: idSchema,
+          name: nonEmpty(200),
+          /** 這個畫面設計了哪些狀態（一般、載入中、錯誤、空資料…） */
+          states: list(z.enum(['normal', 'loading', 'error', 'empty']), 4).min(1),
+          /** 手機與電腦兩種尺寸都要有 */
+          viewports: list(z.enum(['desktop', 'mobile']), 2),
+        })
+        .strict(),
+      100,
+    ).min(1),
+    interactions: list(nonEmpty(), 100).default([]),
+    styleGuide: z.object({ colors: nonEmpty(), fonts: nonEmpty(), buttons: nonEmpty() }).strict(),
+  })
+  .strict()
+
+/* ───────── 技能：技能（skill） ───────── */
+
+export const skillDetailsSchema = z
+  .object({
+    skillId: idSchema,
+    /** internal = 自己寫的；external = 從外面找來的（要使用者點頭） */
+    origin: z.enum(['internal', 'external']),
+    /** 外來技能的來源網址 */
+    sourceUrl: httpUrl.nullable().default(null),
+    version: nonEmpty(50),
+    updatedAt: day,
+    whenToUse: nonEmpty(),
+    steps: list(nonEmpty(), 100).min(1),
+    cautions: list(nonEmpty(), 50).default([]),
+    review: z.enum(['pending', 'passed', 'failed']),
+    verification: z.enum(['pending', 'passed', 'failed']),
+    /** 外來技能才需要使用者點頭；自己寫的是 not-needed */
+    userApproval: z.enum(['not-needed', 'pending', 'approved', 'rejected']),
+    /** 已放進技能庫 */
+    inLibrary: z.boolean(),
+  })
+  .strict()
+
+/* ───────── 開發：程式改動說明（change-note） ───────── */
+
+export const changeNoteDetailsSchema = z
+  .object({
+    /** 這項工作的分支（不能是 main／master） */
+    branch: nonEmpty(200),
+    commits: list(nonEmpty(200), 100).default([]),
+    changedFiles: list(nonEmpty(500), 500).default([]),
+    tests: z
+      .object({
+        command: nonEmpty(500),
+        passed: z.boolean(),
+        summary: short,
+      })
+      .strict(),
+    notDone: list(nonEmpty(), 50).default([]),
+  })
+  .strict()
+
+/* ───────── 驗證：驗證報告（verification-report） ───────── */
+
+export const verificationDetailsSchema = z
+  .object({
+    /** 每項完成條件（需求的「怎樣算做好」、工作單的完成條件）測了什麼、結果 */
+    criteria: list(
+      z
+        .object({
+          id: idSchema,
+          criterion: nonEmpty(),
+          source: z.enum(['requirements', 'work-order', 'design', 'skill']),
+          tested: nonEmpty(),
+          result: z.enum(['pass', 'fail']),
+          evidence: short.default(''),
+          /** 截圖檔路徑（公司工作區裡） */
+          screenshots: list(nonEmpty(500), 20).default([]),
+          /** 不過時：重現步驟 */
+          reproSteps: list(nonEmpty(), 30).default([]),
+        })
+        .strict(),
+      200,
+    ).min(1, { error: '每項完成條件都要有測過的紀錄' }),
+    /** 畫面與互動跟設計稿比對（專案有畫面才有）：每個畫面 × 手機／電腦 */
+    uiChecks: list(
+      z
+        .object({
+          screen: nonEmpty(200),
+          viewport: z.enum(['desktop', 'mobile']),
+          matchesPrototype: z.boolean(),
+          screenshot: nonEmpty(500),
+          differences: short.default(''),
+        })
+        .strict(),
+      200,
+    ).default([]),
+    /** 重跑開發寫的自動測試 */
+    automatedTests: z.object({ command: nonEmpty(500), passed: z.boolean() }).strict(),
+  })
+  .strict()
+
+/* ───────── 審查：審查意見（review-notes） ───────── */
+
+export const REVIEW_SEVERITIES = ['must-fix', 'suggest'] as const
+export const reviewDetailsSchema = z
+  .object({
+    comments: list(
+      z
+        .object({
+          file: nonEmpty(500),
+          line: z.number().int().min(1).nullable().default(null),
+          problem: nonEmpty(),
+          suggestion: nonEmpty(),
+          /** must-fix = 一定要改；suggest = 建議改 */
+          severity: z.enum(REVIEW_SEVERITIES),
+        })
+        .strict(),
+      200,
+    ).default([]),
+    /** 看過的改動檔案（每個都要看） */
+    filesReviewed: list(nonEmpty(500), 500).min(1, { error: '要列出看過的改動檔案' }),
+    merge: z
+      .object({
+        merged: z.boolean(),
+        /** 合併後的 commit */
+        commit: z.string().max(100).nullable().default(null),
+        /** 合併前確認過的關卡（驗證、審查；之後加資安） */
+        gatesPassed: list(nonEmpty(100), 10).default([]),
+      })
+      .strict(),
+  })
+  .strict()
+
+/* ───────── 文件：交接文件（handover-doc） ───────── */
+
+export const handoverDetailsSchema = z
+  .object({
+    /** 給 agent 看的交接文件（格式固定、資訊完整） */
+    agentDoc: z
+      .object({
+        path: nonEmpty(500),
+        /** 現在做到哪 */
+        status: nonEmpty(),
+        next: list(nonEmpty(), 50).min(1),
+        cautions: list(nonEmpty(), 50).default([]),
+        decisions: list(
+          z.object({ date: day, who: nonEmpty(200), what: nonEmpty(), why: nonEmpty() }).strict(),
+          100,
+        ).default([]),
+      })
+      .strict(),
+    /** 給使用者的白話繁體中文摘要 */
+    userSummary: nonEmpty(4000),
+    /** 這次更新的文件（只能在 docs/ 下） */
+    updatedFiles: list(nonEmpty(500), 100).default([]),
+  })
+  .strict()
+
+/* ───────── 對照表與檢查 ───────── */
+
+/** 格式 id → details 的 schema（不在表裡的格式只檢查共同欄位） */
+export const FORMAT_DETAIL_SCHEMAS = {
+  'work-order': workOrderDetailsSchema,
+  'requirements-doc': requirementsDetailsSchema,
+  'research-report': researchDetailsSchema,
+  plan: planDetailsSchema,
+  'design-spec': designDetailsSchema,
+  skill: skillDetailsSchema,
+  'change-note': changeNoteDetailsSchema,
+  'verification-report': verificationDetailsSchema,
+  'review-notes': reviewDetailsSchema,
+  'handover-doc': handoverDetailsSchema,
+} as const satisfies Record<string, z.ZodType>
+export type KnownFormatId = keyof typeof FORMAT_DETAIL_SCHEMAS
+export type FormatDetails<F extends KnownFormatId> = z.infer<(typeof FORMAT_DETAIL_SCHEMAS)[F]>
+
+export function isKnownFormat(id: string): id is KnownFormatId {
+  return Object.hasOwn(FORMAT_DETAIL_SCHEMAS, id)
+}
+
+/** 退件也一定要有 details 的格式（退件的證據） */
+const DETAILS_REQUIRED_ON_REJECT = new Set<string>(['verification-report', 'review-notes'])
+
+export interface DetailIssue {
+  path: Array<string | number>
+  message: string
+}
+
+interface DeliverableLike {
+  decision: 'pass' | 'reject' | 'question'
+  formatId: string
+  details?: unknown
+  options?: ReadonlyArray<{ recommended: boolean }>
+  workItems?: ReadonlyArray<{ id: string }>
+}
+
+/**
+ * 檢查交付的 details：格式、以及跟 decision 有關的規則（例如驗證不能有不過的項目還交 pass、
+ * 審查有「一定要改」就不能 pass）。回傳問題清單（空 = 沒問題）。
+ */
+export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
+  const issues: DetailIssue[] = []
+  const add = (path: Array<string | number>, message: string) =>
+    issues.push({ path: ['details', ...path], message })
+  if (!isKnownFormat(d.formatId)) return issues
+  const required =
+    d.decision === 'pass' || (d.decision === 'reject' && DETAILS_REQUIRED_ON_REJECT.has(d.formatId))
+  if (d.details === undefined || d.details === null) {
+    if (required) add([], `交付格式「${d.formatId}」要有 details（結構化內容）`)
+    return issues
+  }
+  const parsed = FORMAT_DETAIL_SCHEMAS[d.formatId].safeParse(d.details)
+  if (!parsed.success) {
+    for (const i of parsed.error.issues) add(i.path as Array<string | number>, i.message)
+    return issues
+  }
+  const v = parsed.data
+  switch (d.formatId) {
+    case 'requirements-doc': {
+      const r = v as FormatDetails<'requirements-doc'>
+      if (d.decision === 'pass' && r.pending.length > 0) {
+        add(['pending'], '交給規劃部門時「待確認」要是空的（還有題目就 decision=question）')
+      }
+      break
+    }
+    case 'research-report': {
+      const r = v as FormatDetails<'research-report'>
+      const ids = new Set(r.items.map((x) => x.id))
+      r.items.forEach((it, i) => {
+        const want = expectedFreshness(it)
+        if (it.freshness !== want) {
+          add(['items', i, 'freshness'], `新鮮度應該是「${FRESHNESS_NAMES[want]}」（${want}）`)
+        }
+        if (it.important && it.corroboratingUrls.length === 0) {
+          add(['items', i, 'corroboratingUrls'], '重要說法至少要兩個來源互相印證')
+        }
+      })
+      r.questions.forEach((q, i) => {
+        if (q.status === 'answered' && q.itemIds.length === 0) {
+          add(['questions', i, 'itemIds'], '有答案的問題要附來源（itemIds）')
+        }
+        if (q.status === 'not-found' && !q.answer.includes('查不到')) {
+          add(['questions', i, 'answer'], '查不到的問題，answer 要寫明「查不到」')
+        }
+        q.itemIds.forEach((id, j) => {
+          if (!ids.has(id)) add(['questions', i, 'itemIds', j], `沒有 id 為「${id}」的來源項目`)
+        })
+      })
+      for (const [key, rows] of [
+        ['comparisons', r.comparisons],
+        ['costAndLicense', r.costAndLicense],
+      ] as const) {
+        rows.forEach((row, i) =>
+          row.itemIds.forEach((id, j) => {
+            if (!ids.has(id)) add([key, i, 'itemIds', j], `沒有 id 為「${id}」的來源項目`)
+          }),
+        )
+      }
+      if (r.queryKind === 'tech' && d.decision === 'pass' && r.costAndLicense.length === 0) {
+        add(['costAndLicense'], '技術比較報告要寫費用與授權')
+      }
+      r.reusedReports.forEach((rep, i) => {
+        const max = REUSED_REPORT_MAX_AGE_DAYS[rep.kind]
+        if (daysBetween(rep.reportDate, rep.usedAt) > max && !rep.rechecked) {
+          add(
+            ['reusedReports', i, 'rechecked'],
+            `引用的${rep.kind === 'tech' ? '技術報告' : '產品比較'}超過 ${max} 天，要重新查證`,
+          )
+        }
+      })
+      break
+    }
+    case 'plan': {
+      const p = v as FormatDetails<'plan'>
+      const wi = new Set((d.workItems ?? []).map((w) => w.id))
+      p.order.forEach((id, i) => {
+        if (!wi.has(id)) add(['order', i], `先後順序裡的「${id}」不在工作項目清單`)
+      })
+      // 2～3 個方案、剛好一個建議：交給使用者確認關卡時由 checkPlanForGate 檢查
+      // （規劃部門回覆設計部門的討論時不一定附方案）
+      break
+    }
+    case 'design-spec': {
+      const ds = v as FormatDetails<'design-spec'>
+      ds.screens.forEach((s, i) => {
+        for (const vp of ['desktop', 'mobile'] as const) {
+          if (!s.viewports.includes(vp))
+            add(
+              ['screens', i, 'viewports'],
+              `畫面「${s.name}」少了${vp === 'desktop' ? '電腦' : '手機'}尺寸`,
+            )
+        }
+      })
+      break
+    }
+    case 'skill': {
+      const s = v as FormatDetails<'skill'>
+      if (s.origin === 'external' && s.sourceUrl === null)
+        add(['sourceUrl'], '外來技能要寫來源網址')
+      if (s.origin === 'internal' && s.userApproval !== 'not-needed') {
+        add(['userApproval'], '自己寫的技能不用使用者點頭（not-needed）')
+      }
+      if (s.origin === 'external' && s.userApproval === 'not-needed') {
+        add(['userApproval'], '外來技能要使用者點頭才能放進技能庫')
+      }
+      if (s.inLibrary) {
+        if (s.review !== 'passed' || s.verification !== 'passed') {
+          add(['inLibrary'], '技能要通過審查與驗證才能放進技能庫')
+        }
+        if (s.origin === 'external' && s.userApproval !== 'approved') {
+          add(['inLibrary'], '外來技能要使用者點頭（approved）才能放進技能庫')
+        }
+      }
+      break
+    }
+    case 'change-note': {
+      const c = v as FormatDetails<'change-note'>
+      if (/^(main|master)$/i.test(c.branch.trim()))
+        add(['branch'], '開發要在自己的分支上做，不能是 main／master')
+      if (d.decision === 'pass' && !c.tests.passed)
+        add(['tests', 'passed'], '自己的測試要全過才能交給驗證部門')
+      break
+    }
+    case 'verification-report': {
+      const r = v as FormatDetails<'verification-report'>
+      const failed = r.criteria.filter((c) => c.result === 'fail')
+      const uiFailed = r.uiChecks.filter((u) => !u.matchesPrototype)
+      r.criteria.forEach((c, i) => {
+        if (c.result === 'fail' && c.reproSteps.length === 0)
+          add(['criteria', i, 'reproSteps'], '不過的項目要寫重現步驟')
+      })
+      if (
+        d.decision === 'pass' &&
+        (failed.length > 0 || uiFailed.length > 0 || !r.automatedTests.passed)
+      ) {
+        add([], '有不過的項目（或自動測試沒過）就不能交 pass；不能降低標準讓它過')
+      }
+      if (
+        d.decision === 'reject' &&
+        failed.length === 0 &&
+        uiFailed.length === 0 &&
+        r.automatedTests.passed
+      ) {
+        add([], '退件要指出哪一項不過')
+      }
+      break
+    }
+    case 'review-notes': {
+      const r = v as FormatDetails<'review-notes'>
+      const mustFix = r.comments.filter((c) => c.severity === 'must-fix').length
+      if (d.decision === 'pass' && mustFix > 0)
+        add(['comments'], `有 ${mustFix} 條「一定要改」就要退回開發`)
+      if (d.decision === 'reject' && mustFix === 0)
+        add(['comments'], '退回開發要至少一條「一定要改」')
+      if (r.merge.merged && d.decision !== 'pass') add(['merge', 'merged'], '沒通過不能合併')
+      break
+    }
+    default:
+      break
+  }
+  return issues
+}
+
+/** 讀出已驗證的 details（套上預設值）；格式不認得或不對就回 null */
+export function parseDetails<F extends KnownFormatId>(
+  formatId: F,
+  details: unknown,
+): FormatDetails<F> | null {
+  const r = FORMAT_DETAIL_SCHEMAS[formatId].safeParse(details)
+  return r.success ? (r.data as FormatDetails<F>) : null
+}
+
+/* ───────── 給 agent 看的格式說明（寫進工作說明） ───────── */
+
+/** 每個格式 details 的 JSON 範例（工作說明裡給 agent 照著填；測試會確認範例本身通過檢查） */
+export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
+  'work-order': {
+    workOrders: [
+      {
+        to: 'development',
+        workItemId: 'wi-1',
+        task: '做登入頁',
+        doneWhen: '能用帳號密碼登入，測試全過',
+      },
+    ],
+    progress: { busy: ['開發：wi-1'], waiting: [], stuck: [] },
+    reportToUser: '規劃已確認，開始分派第 1 項工作。',
+  },
+  'requirements-doc': {
+    goal: '做一個記帳網頁',
+    audience: '自己一個人用',
+    outOfScope: ['不做多人共用'],
+    acceptance: ['可以新增一筆支出並在清單看到'],
+    confirmed: ['只要電腦版與手機版網頁'],
+    pending: [],
+    chosenForUser: [
+      { topic: '資料存哪', choice: '存在瀏覽器', reason: '使用者回「都可以」，需求部門選較簡單的' },
+    ],
+    version: { date: '2026-11-18', reason: '第一版' },
+    needsUi: true,
+  },
+  'research-report': {
+    queryKind: 'tech',
+    questions: [
+      {
+        question: '有沒有現成的圖表套件？',
+        status: 'answered',
+        answer: '有，例如 Chart.js',
+        itemIds: ['src-1'],
+      },
+      { question: '授權費用多少？', status: 'not-found', answer: '查不到官方價格頁', itemIds: [] },
+    ],
+    items: [
+      {
+        id: 'src-1',
+        claim: 'Chart.js 4.x 是 MIT 授權',
+        sourceUrl: 'https://github.com/chartjs/Chart.js/blob/master/LICENSE.md',
+        sourceTitle: 'Chart.js LICENSE',
+        official: true,
+        publishedAt: '2026-06-01',
+        checkedAt: '2026-11-18',
+        freshness: 'official-recent',
+        important: false,
+        corroboratingUrls: [],
+      },
+    ],
+    comparisons: [
+      {
+        subject: 'Chart.js',
+        pros: ['文件完整'],
+        cons: ['大量資料較慢'],
+        betterAt: '上手快',
+        recommendation: 'adopt',
+        itemIds: ['src-1'],
+      },
+    ],
+    costAndLicense: [{ subject: 'Chart.js', cost: '免費', license: 'MIT', itemIds: ['src-1'] }],
+    conflicts: [],
+    reusedReports: [],
+  },
+  plan: {
+    architecture: '前端 Vue 單頁、後端 Node.js、資料存 SQLite',
+    techChoices: [{ choice: 'SQLite', reason: '單人使用、免架設' }],
+    risks: ['資料只存一台電腦，要備份'],
+    coverage: {
+      security: '只聽本機，不對外',
+      cost: '無雲端費用',
+      performance: '單人使用足夠',
+      maintenance: '套件版本固定',
+      failure: '存檔失敗時顯示錯誤並保留輸入',
+    },
+    estimate: { hours: 16, cost: 0, currency: 'TWD' },
+    order: ['wi-1'],
+  },
+  'design-spec': {
+    prototypePath: 'prototype/index.html',
+    userFlow: ['打開首頁', '按「新增」', '填金額後儲存', '回到清單看到新的一筆'],
+    screens: [
+      {
+        id: 'list',
+        name: '清單頁',
+        states: ['normal', 'loading', 'error', 'empty'],
+        viewports: ['desktop', 'mobile'],
+      },
+    ],
+    interactions: ['按「新增」打開表單；儲存中按鈕變灰'],
+    styleGuide: {
+      colors: '主色 #2f6fed',
+      fonts: 'Noto Sans TC 16px',
+      buttons: '圓角 6px，主要按鈕藍底白字',
+    },
+  },
+  skill: {
+    skillId: 'pixel-animation',
+    origin: 'internal',
+    sourceUrl: null,
+    version: '1.0.0',
+    updatedAt: '2026-11-18',
+    whenToUse: '要做像素角色走路動畫時',
+    steps: ['準備 4 格精靈圖', '用 requestAnimationFrame 換格'],
+    cautions: ['圖片要關掉平滑縮放'],
+    review: 'passed',
+    verification: 'passed',
+    userApproval: 'not-needed',
+    inLibrary: true,
+  },
+  'change-note': {
+    branch: 'work/wi-1-login',
+    commits: ['功能：登入頁'],
+    changedFiles: ['src/login.ts', 'src/__tests__/login.test.ts'],
+    tests: { command: 'npm test', passed: true, summary: '12 個測試全過' },
+    notDone: [],
+  },
+  'verification-report': {
+    criteria: [
+      {
+        id: 'c-1',
+        criterion: '可以新增一筆支出並在清單看到',
+        source: 'requirements',
+        tested: '在電腦與手機尺寸各新增一筆',
+        result: 'pass',
+        evidence: '清單多一筆，金額正確',
+        screenshots: ['verification/screens/list-desktop.png'],
+        reproSteps: [],
+      },
+    ],
+    uiChecks: [
+      {
+        screen: '清單頁',
+        viewport: 'desktop',
+        matchesPrototype: true,
+        screenshot: 'verification/screens/list-desktop.png',
+        differences: '',
+      },
+      {
+        screen: '清單頁',
+        viewport: 'mobile',
+        matchesPrototype: true,
+        screenshot: 'verification/screens/list-mobile.png',
+        differences: '',
+      },
+    ],
+    automatedTests: { command: 'npm test', passed: true },
+  },
+  'review-notes': {
+    comments: [
+      {
+        file: 'src/login.ts',
+        line: 42,
+        problem: '錯誤訊息直接顯示例外內容',
+        suggestion: '改成固定的中文訊息',
+        severity: 'suggest',
+      },
+    ],
+    filesReviewed: ['src/login.ts', 'src/__tests__/login.test.ts'],
+    merge: { merged: true, commit: 'abc1234', gatesPassed: ['verification', 'review'] },
+  },
+  'handover-doc': {
+    agentDoc: {
+      path: 'docs/交接.md',
+      status: '規劃書已確認，開發正在做 wi-1',
+      next: ['驗證部門測 wi-1'],
+      cautions: ['資料只存一台電腦'],
+      decisions: [{ date: '2026-11-18', who: '使用者', what: '選方案 B', why: '平衡時間與擴充性' }],
+    },
+    userSummary: '規劃已經確認，現在開始寫第一項功能（登入頁）。',
+    updatedFiles: ['docs/交接.md', 'docs/進度紀錄.md'],
+  },
+}

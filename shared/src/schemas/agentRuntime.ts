@@ -6,6 +6,7 @@ import {
   SESSION_OUTCOMES,
   TOOL_KINDS,
   agentEventSchema,
+  claudeJobOptionsSchema,
   fakeScriptSchema,
 } from './agentEvent.ts'
 import { fakeResultSpecSchema } from './handoff.ts'
@@ -92,6 +93,8 @@ export const agentRunSchema = z
     prompt: z.string(),
     mode: z.enum(AGENT_MODES),
     fake: fakeScriptSchema.nullable(),
+    /** claude 模式：部門工作說明、工具權限、交付格式（#65，派工時從公司設定組好；fake 是 null） */
+    claude: claudeJobOptionsSchema.nullable().default(null),
     status: z.enum(RUN_STATUSES),
     /** 排隊序號（先來先跑；越小越早） */
     seq: z.number().int().min(1),
@@ -121,6 +124,10 @@ export const agentStatusSchema = z
     /** 顯示名稱（從公司設定讀） */
     departmentName: z.string(),
     agentName: z.string(),
+    /** 部門的工具權限設定 id、工作說明檔、claude 模式可用的工具（#65，除錯頁顯示） */
+    toolProfile: z.string().nullable().default(null),
+    promptFile: z.string().nullable().default(null),
+    sdkTools: z.array(z.string()).default([]),
     state: z.enum(AGENT_STATES),
     /** queued 時排第幾位（1 起算），其他狀態 null */
     queuePosition: z.number().int().min(1).nullable(),

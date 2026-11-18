@@ -22,7 +22,7 @@ import {
   runnerJobSchema,
 } from '@pixel-ai-office/shared'
 import type { RunnerJob } from '@pixel-ai-office/shared'
-import { runClaude } from './claude.ts'
+import { describeSdkOptions, runClaude } from './claude.ts'
 import { EventWriter, clip } from './events.ts'
 import { runFake } from './fake.ts'
 
@@ -58,8 +58,25 @@ export async function runJob(job: RunnerJob, out: EventWriter, signal: AbortSign
   await runClaude(job, claudeJobOptionsSchema.parse(job.claude ?? {}), out, signal)
 }
 
+/**
+ * dry-run：`node main.js --print-sdk-options < job.json`
+ * 讀一份 claude 模式的工作內容，印出會傳給 SDK 的 options（不呼叫 SDK、不連網、不需要登入）
+ */
+export async function printSdkOptions(
+  input: NodeJS.ReadableStream = process.stdin,
+): Promise<string> {
+  let text = ''
+  for await (const chunk of input) text += String(chunk)
+  const job = runnerJobSchema.parse(JSON.parse(text.trim().split('\n')[0] ?? ''))
+  return `${JSON.stringify(describeSdkOptions(job, claudeJobOptionsSchema.parse(job.claude ?? {})), null, 2)}\n`
+}
+
 /** runner 主程式：讀 stdin、跑工作、寫事件；工作結束後自己關掉 stdin 並結束 */
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+  if (argv.includes('--print-sdk-options')) {
+    process.stdout.write(await printSdkOptions())
+    return
+  }
   // 手動測試用：`echo <job> | node main.js --no-cancel-on-eof`（平台啟動時不加，斷線就取消）
   const cancelOnEof = !argv.includes('--no-cancel-on-eof')
   const out = new EventWriter((line) => process.stdout.write(line))

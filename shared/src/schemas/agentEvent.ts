@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { idSchema } from './common.ts'
+import { toolProfileSchema } from './department.ts'
 import { deliverableSchema, fakeResultSpecSchema } from './handoff.ts'
 
 /**
@@ -304,8 +306,16 @@ export const claudeJobOptionsSchema = z
   .object({
     model: z.string().max(200).nullable().default(null),
     maxTurns: z.number().int().min(1).max(500).default(50),
-    /** 部門的工作說明（加在 Claude Code 預設系統提示後面） */
-    appendSystemPrompt: z.string().max(20_000).default(''),
+    /** 部門的工作說明（共同規則＋部門工作說明＋交付格式；加在 Claude Code 預設系統提示後面） */
+    appendSystemPrompt: z.string().max(80_000).default(''),
+    /** 工作說明檔名（給人看、紀錄用；內容已在 appendSystemPrompt） */
+    promptFile: z.string().max(500).nullable().default(null),
+    /** 部門的工具權限設定（#65）；claude 模式沒有這個就拒絕執行（寧可不跑，不放寬） */
+    toolProfile: toolProfileSchema.nullable().default(null),
+    /** 這次一定要交出的交付格式 id；最後的 ```json 區塊要通過檢查且格式相同 */
+    expectedFormatId: idSchema.nullable().default(null),
+    /** 這個部門可以直接找使用者（只有專案經理與需求部門；決定 AskUserQuestion 要不要給） */
+    canContactUser: z.boolean().default(false),
   })
   .strict()
 export type ClaudeJobOptions = z.infer<typeof claudeJobOptionsSchema>

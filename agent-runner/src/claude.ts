@@ -8,7 +8,10 @@
  * 規則：
  * - 每件工作都是全新對話：不傳 resume／continue，persistSession=false（不寫對話紀錄、無法接續）
  * - settingSources=[]：不讀容器裡 ~/.claude 或專案的設定檔，行為只由這裡決定
- * - 容器本身就是隔離環境，所以權限用 bypassPermissions（只在公司容器裡跑）
+ * - 工具權限照部門的 toolProfile（#65）：tools（看得到哪些工具）＋ allowedTools（自動核准）＋
+ *   disallowedTools（一律拒絕）＋ permissionMode（預設 dontAsk：沒核准的直接拒絕）；
+ *   路徑與 Bash 指令的限制由 PreToolUse hook（policy.ts）擋。沒有 toolProfile 就不跑
+ * - 最後一段回覆裡的 ```json 交付用 zod 檢查（deliverable.ts），通過才送 deliverable 事件
  * - SDK 訊息與 hooks 都轉成平台的統一事件
  */
 import type {
@@ -21,16 +24,21 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk'
 import { toolKindOf } from '@pixel-ai-office/shared'
 import type { AgentEventBody, ClaudeJobOptions, RunnerJob } from '@pixel-ai-office/shared'
+import { parseDeliverableText } from './deliverable.ts'
 import type { EventWriter } from './events.ts'
 import { clip } from './events.ts'
+import { checkToolUse } from './policy.ts'
 
 /** agent 需要問使用者時，最後一段話用這個開頭（平台據此判斷 waiting_user） */
 export const NEEDS_USER_MARKER = 'NEEDS_USER_INPUT:'
 
-const WAITING_USER_INSTRUCTION = [
+export const WAITING_USER_INSTRUCTION = [
   '你是像素辦公室 AI 工作平台裡某個部門的 agent。這是一次全新的工作，沒有之前的對話紀錄。',
   `如果一定要使用者回答才能繼續，不要用 AskUserQuestion 工具；把已經能做的先做完，最後一段話寫「${NEEDS_USER_MARKER} 你的問題」（一次只問一題），然後結束。`,
 ].join('\n')
+
+/** 每個部門都拿不到的工具：子 agent（會繼承權限、另開對話，平台看不到）、計畫模式切換 */
+export const ALWAYS_DISALLOWED_TOOLS = ['Agent', 'ExitPlanMode'] as const
 
 /** 從工具輸入挑一段給人看的說明（檔名、指令、網址） */
 export function toolDetail(input: unknown): string | null {
@@ -62,6 +70,7 @@ export interface MapState {
   sessionStarted: boolean
   toolStartedAt: Map<string, number>
   lastResultText: string | null
+  lastAssistantText: string | null
   resultIsError: boolean
   resultSubtype: string | null
 }
@@ -71,6 +80,7 @@ export function newMapState(): MapState {
     sessionStarted: false,
     toolStartedAt: new Map(),
     lastResultText: null,
+    lastAssistantText: null,
     resultIsError: false,
     resultSubtype: null,
   }
@@ -92,17 +102,24 @@ export function mapSdkMessage(msg: SDKMessage, state: MapState): AgentEventBody[
       }
       break
     case 'assistant': {
+      const texts: string[] = []
       for (const block of msg.message.content) {
         if (block.type === 'text' && block.text.trim() !== '') {
+          texts.push(block.text)
           out.push({ type: 'assistant.text', text: clip(block.text, 2000) })
         }
       }
+      // 最後一則有文字的回覆（result 沒帶文字時用來找交付）
+      if (texts.length > 0) state.lastAssistantText = texts.join('\n')
       break
     }
     case 'result': {
       state.resultSubtype = msg.subtype
       state.resultIsError = msg.is_error || msg.subtype !== 'success'
-      if (msg.subtype === 'success') state.lastResultText = msg.result
+      // 防呆：result 沒帶文字（或型別不對）就當成沒有，之後改用最後一則 assistant 文字
+      if (msg.subtype === 'success') {
+        state.lastResultText = typeof msg.result === 'string' ? msg.result : null
+      }
       out.push({
         type: 'usage',
         inputTokens: msg.usage.input_tokens,
@@ -212,36 +229,56 @@ export async function runClaude(
           },
         }
       }
+      if (input.hook_event_name === 'PreToolUse' && opts.toolProfile) {
+        const decision = checkToolUse(opts.toolProfile, job.cwd, input.tool_name, input.tool_input)
+        if (!decision.allow) {
+          out.emit({
+            type: 'notice',
+            message: clip(`擋下 ${input.tool_name}：${decision.reason}`, 2000),
+          })
+          return {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: decision.reason,
+            },
+          }
+        }
+      }
       emitAll(mapHookInput(input, state, now()))
       return {}
     }
   const matcher = (event: HookEvent): HookCallbackMatcher[] => [{ hooks: [hook(event)] }]
 
-  const options: Options = {
-    cwd: job.cwd,
+  const options = buildSdkOptions(job, opts, {
     abortController: abort,
-    persistSession: false,
-    settingSources: [],
-    permissionMode: 'bypassPermissions',
-    allowDangerouslySkipPermissions: true,
-    maxTurns: opts.maxTurns,
-    systemPrompt: {
-      type: 'preset',
-      preset: 'claude_code',
-      append: [WAITING_USER_INSTRUCTION, opts.appendSystemPrompt].filter(Boolean).join('\n\n'),
-    },
-    env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'pixel-ai-office-agent-runner/0.1.0' },
-    stderr: (data: string) => {
-      process.stderr.write(data)
-    },
     hooks: {
       PreToolUse: matcher('PreToolUse'),
       PostToolUse: matcher('PostToolUse'),
       PostToolUseFailure: matcher('PostToolUseFailure'),
       Notification: matcher('Notification'),
     },
+    env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'pixel-ai-office-agent-runner/0.1.0' },
+    stderr: (data: string) => {
+      process.stderr.write(data)
+    },
+  })
+
+  if (!opts.toolProfile) {
+    out.emit({
+      type: 'error',
+      message: '沒有這個部門的工具權限設定（toolProfile），不執行（寧可不跑，不放寬權限）',
+      fatal: true,
+    })
+    out.emit({
+      type: 'session.finished',
+      outcome: 'failed',
+      summary: '沒有工具權限設定。',
+      durationMs: 0,
+    })
+    signal.removeEventListener('abort', onAbort)
+    return
   }
-  if (opts.model) options.model = opts.model
 
   try {
     const queryFn = deps.query ?? (await import('@anthropic-ai/claude-agent-sdk')).query
@@ -251,6 +288,36 @@ export async function runClaude(
     if (question === null && state.lastResultText !== null) {
       question = extractNeedsUserQuestion(state.lastResultText)
       if (question !== null) out.emit({ type: 'waiting.user', question })
+    }
+    // 交付：最後一段回覆（result 的文字；沒有就用最後一則 assistant 文字）裡的 ```json
+    let deliverableProblem: string | null = null
+    if (!signal.aborted && !state.resultIsError) {
+      const texts = [state.lastResultText, state.lastAssistantText].filter(
+        (t): t is string => typeof t === 'string' && t.trim() !== '',
+      )
+      const finalText = texts.find((t) => /```[ \t]*json/i.test(t)) ?? texts[0] ?? ''
+      const parsed = parseDeliverableText(finalText, opts.expectedFormatId)
+      if (parsed.ok) {
+        if (parsed.warning) out.emit({ type: 'notice', message: parsed.warning })
+        out.emit({ type: 'deliverable', deliverable: parsed.deliverable })
+        if (
+          question === null &&
+          parsed.deliverable.decision === 'question' &&
+          parsed.deliverable.question
+        ) {
+          question = parsed.deliverable.question
+          out.emit({ type: 'waiting.user', question })
+        }
+      } else if (question === null) {
+        // 不是致命錯誤：工作照樣「結束」，但沒有 deliverable 事件，
+        // 流程引擎走既有的「沒有交出規定格式的交付內容」處理（重派／退件計數）
+        deliverableProblem = parsed.reason
+        out.emit({
+          type: 'error',
+          message: clip(`沒有有效的交付：${parsed.reason}`, 4000),
+          fatal: false,
+        })
+      }
     }
     const durationMs = Math.max(0, now() - started)
     if (signal.aborted) {
@@ -271,7 +338,12 @@ export async function runClaude(
       out.emit({
         type: 'session.finished',
         outcome: 'ok',
-        summary: clip(state.lastResultText ?? (question ? '需要使用者回答' : '完成'), 4000),
+        summary: clip(
+          deliverableProblem
+            ? `沒有有效的交付：${deliverableProblem}`
+            : (state.lastResultText ?? (question ? '需要使用者回答' : '完成')),
+          4000,
+        ),
         durationMs,
       })
     }
@@ -295,5 +367,99 @@ export async function runClaude(
     out.emit({ type: 'session.finished', outcome: 'failed', summary: '執行失敗。', durationMs })
   } finally {
     signal.removeEventListener('abort', onAbort)
+  }
+}
+
+/** buildSdkOptions 需要的「執行時才有」的東西（dry-run 時不給） */
+export interface SdkRuntimeParts {
+  abortController?: AbortController
+  hooks?: Options['hooks']
+  env?: Options['env']
+  stderr?: Options['stderr']
+}
+
+/**
+ * 照工作與部門設定組出 SDK 的 query() options（純函式，不連網）。
+ * dry-run（describeSdkOptions）與真的執行用同一個函式，確保印出來的就是會傳的。
+ */
+export function buildSdkOptions(
+  job: RunnerJob,
+  opts: ClaudeJobOptions,
+  parts: SdkRuntimeParts = {},
+): Options {
+  const profile = opts.toolProfile
+  const tools = [...(profile?.tools ?? [])]
+  // 只有可以直接找使用者的部門看得到 AskUserQuestion（runner 會攔下來轉成「等使用者」）
+  if (opts.canContactUser && !tools.includes('AskUserQuestion')) tools.push('AskUserQuestion')
+  const visible = opts.canContactUser ? tools : tools.filter((t) => t !== 'AskUserQuestion')
+  const disallowed = [
+    ...new Set([
+      ...ALWAYS_DISALLOWED_TOOLS,
+      ...(opts.canContactUser ? [] : ['AskUserQuestion']),
+      ...(profile?.disallowedTools ?? []),
+    ]),
+  ]
+  const options: Options = {
+    cwd: job.cwd,
+    persistSession: false,
+    settingSources: [],
+    tools: visible,
+    allowedTools: [...(profile?.allowedTools ?? [])],
+    disallowedTools: disallowed,
+    permissionMode: profile?.permissionMode ?? 'dontAsk',
+    maxTurns: opts.maxTurns,
+    systemPrompt: {
+      type: 'preset',
+      preset: 'claude_code',
+      append: [WAITING_USER_INSTRUCTION, opts.appendSystemPrompt].filter(Boolean).join('\n\n'),
+    },
+  }
+  if (opts.model) options.model = opts.model
+  if (parts.abortController) options.abortController = parts.abortController
+  if (parts.hooks) options.hooks = parts.hooks
+  if (parts.env) options.env = parts.env
+  if (parts.stderr) options.stderr = parts.stderr
+  return options
+}
+
+/**
+ * dry-run：印出「會傳給 SDK 的 options」（不呼叫 SDK、不連網、不含環境變數）。
+ * 系統提示只列長度與開頭，hooks 只列事件名稱。
+ */
+export function describeSdkOptions(
+  job: RunnerJob,
+  opts: ClaudeJobOptions,
+): Record<string, unknown> {
+  const o = buildSdkOptions(job, opts)
+  const append =
+    typeof o.systemPrompt === 'object' && o.systemPrompt !== null && 'append' in o.systemPrompt
+      ? (o.systemPrompt.append ?? '')
+      : ''
+  return {
+    cwd: o.cwd,
+    persistSession: o.persistSession,
+    settingSources: o.settingSources,
+    tools: o.tools,
+    allowedTools: o.allowedTools,
+    disallowedTools: o.disallowedTools,
+    permissionMode: o.permissionMode,
+    maxTurns: o.maxTurns,
+    model: o.model ?? null,
+    systemPrompt: {
+      type: 'preset',
+      preset: 'claude_code',
+      appendChars: append.length,
+      appendStartsWith: append.slice(0, 120),
+    },
+    hooks: ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Notification'],
+    env: '（執行時：容器的環境變數＋CLAUDE_AGENT_SDK_CLIENT_APP；dry-run 不列出）',
+    hookPolicy: opts.toolProfile
+      ? {
+          writePaths: opts.toolProfile.writePaths,
+          bash: opts.toolProfile.bash,
+        }
+      : null,
+    promptFile: opts.promptFile,
+    expectedFormatId: opts.expectedFormatId,
   }
 }

@@ -1,5 +1,11 @@
 import { z } from 'zod'
 import { idSchema } from './common.ts'
+import {
+  FORMAT_DETAIL_EXAMPLES,
+  checkDeliverableDetails,
+  isKnownFormat,
+} from './deliverableDetails.ts'
+import type { FormatDetails, KnownFormatId } from './deliverableDetails.ts'
 
 /**
  * 交付與交接格式（#64 流程引擎）。
@@ -148,8 +154,18 @@ export const deliverableSchema = z
     mismatches: z.array(mismatchReportSchema).max(20).default([]),
     /** 專案經理判斷「文件與實際對不上」時填 */
     classification: z.enum(MISMATCH_CLASSIFICATIONS).nullable().default(null),
+    /**
+     * 交付格式的結構化內容（#65，格式見 deliverableDetails.ts 的 FORMAT_DETAIL_SCHEMAS）。
+     * 認得的格式 decision=pass 一定要有；不認得的格式（設定檔新增的部門）可以是任何物件或 null
+     */
+    details: z.record(z.string(), z.unknown()).nullable().default(null),
   })
   .strict()
+  .superRefine((d, ctx) => {
+    for (const issue of checkDeliverableDetails(d)) {
+      ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message })
+    }
+  })
 export type Deliverable = z.infer<typeof deliverableSchema>
 
 /** 規劃書要給使用者確認時的檢查：2～3 個方案、剛好一個建議、至少一個工作項目；回傳錯誤說明或 null */
@@ -196,6 +212,8 @@ export const fakeResultSpecSchema = z
     mismatches: z.array(mismatchReportSchema).max(20).optional(),
     /** 對「文件與實際對不上」的判斷（專案經理） */
     classification: z.enum(MISMATCH_CLASSIFICATIONS).optional(),
+    /** agent 的職能標籤（資料蒐集部用來分需求／技術比較） */
+    agentSkill: idSchema.optional(),
   })
   .strict()
 export type FakeResultSpec = z.infer<typeof fakeResultSpecSchema>
@@ -203,7 +221,7 @@ export type FakeResultSpec = z.infer<typeof fakeResultSpecSchema>
 const REQUIRED = new Set(['做了什麼', '還缺什麼', '要注意什麼'])
 
 /** 假 agent 照劇本產生一份交付（內容是示範文字，但格式與真的一樣） */
-export function composeFakeDeliverable(spec: FakeResultSpec): Deliverable {
+export function composeFakeDeliverable(spec: FakeResultSpec, now: Date = new Date()): Deliverable {
   const who = spec.departmentName
   const item = spec.workItemTitle ? `（工作項目：${spec.workItemTitle}）` : ''
   const options: PlanOption[] = Array.from({ length: spec.options ?? 0 }, (_, i) => ({
@@ -267,5 +285,122 @@ export function composeFakeDeliverable(spec: FakeResultSpec): Deliverable {
     impact: spec.impact ?? null,
     mismatches: spec.mismatches ?? [],
     classification: spec.classification ?? null,
+    details: composeFakeDetails(spec, options, now),
+  }
+}
+
+/**
+ * 假 agent 的 details：從格式範例出發，依劇本改成跟 decision 一致的內容
+ * （驗證退件就有一項不過、審查退件就有一條「一定要改」等），保證通過 checkDeliverableDetails。
+ */
+export function composeFakeDetails(
+  spec: FakeResultSpec,
+  options: PlanOption[] = [],
+  now: Date = new Date(),
+): Record<string, unknown> | null {
+  if (!isKnownFormat(spec.formatId)) return null
+  const id: KnownFormatId = spec.formatId
+  const today = now.toISOString().slice(0, 10)
+  const item = spec.workItemTitle ?? '這一關的工作'
+  const reject = spec.decision === 'reject'
+  const ex = <F extends KnownFormatId>(f: F) =>
+    structuredClone(FORMAT_DETAIL_EXAMPLES[f]) as FormatDetails<F>
+  switch (id) {
+    case 'work-order': {
+      const d = ex('work-order')
+      d.workOrders = (spec.workItems ?? []).map((w) => ({
+        to: 'development',
+        workItemId: w.id,
+        task: w.title,
+        doneWhen: w.doneWhen || '依規劃書',
+      }))
+      d.reportToUser = `（假 agent）${spec.departmentName}：${item}`
+      return d
+    }
+    case 'requirements-doc': {
+      const d = ex('requirements-doc')
+      d.version = { date: today, reason: spec.context ?? '假 agent 產生的需求文件' }
+      d.needsUi = spec.needsUi ?? false
+      d.pending =
+        spec.decision === 'question'
+          ? [
+              {
+                question: spec.question ?? '請回答一題',
+                impact: 'high',
+                assumption: '先照常見做法（暫定）',
+              },
+            ]
+          : []
+      return d
+    }
+    case 'research-report': {
+      const d = ex('research-report')
+      const tech = (spec.agentSkill ?? '').includes('tech')
+      d.queryKind = tech ? 'tech' : 'requirement'
+      for (const it of d.items) {
+        it.checkedAt = today
+        it.publishedAt = today
+      }
+      if (!tech) d.costAndLicense = []
+      return d
+    }
+    case 'plan': {
+      const d = ex('plan')
+      d.order = (spec.workItems ?? []).map((w) => w.id)
+      if (options.length > 0)
+        d.architecture = `${d.architecture}（建議：${options.find((o) => o.recommended)?.title ?? options[0]!.title}）`
+      return d
+    }
+    case 'design-spec':
+      return ex('design-spec')
+    case 'skill': {
+      const d = ex('skill')
+      d.updatedAt = today
+      return d
+    }
+    case 'change-note': {
+      const d = ex('change-note')
+      d.branch = `work/${spec.workItems?.[0]?.id ?? 'item'}`
+      d.tests.passed = !reject
+      return d
+    }
+    case 'verification-report': {
+      const d = ex('verification-report')
+      d.criteria[0]!.criterion = spec.workItemTitle
+        ? `${spec.workItemTitle}：完成條件`
+        : d.criteria[0]!.criterion
+      if (reject) {
+        d.criteria[0]!.result = 'fail'
+        d.criteria[0]!.evidence = spec.rejectReason ?? '不過'
+        d.criteria[0]!.reproSteps = [
+          '打開首頁',
+          '照完成條件操作',
+          `看到：${spec.rejectReason ?? '結果不對'}`,
+        ]
+      }
+      return d
+    }
+    case 'review-notes': {
+      const d = ex('review-notes')
+      if (reject) {
+        d.comments.push({
+          file: 'src/app.ts',
+          line: 1,
+          problem: spec.rejectReason ?? '有一定要改的問題',
+          suggestion: '照意見修改後從驗證重測',
+          severity: 'must-fix',
+        })
+        d.merge = { merged: false, commit: null, gatesPassed: ['verification'] }
+      } else if (spec.decision !== 'pass') {
+        d.merge = { merged: false, commit: null, gatesPassed: [] }
+      }
+      return d
+    }
+    case 'handover-doc': {
+      const d = ex('handover-doc')
+      for (const x of d.agentDoc.decisions) x.date = today
+      d.userSummary = `（假 agent）${item}已經更新到文件。`
+      return d
+    }
   }
 }

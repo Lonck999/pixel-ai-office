@@ -99,6 +99,8 @@ export const handoffSchema = z
     options: z.array(planOptionSchema),
     workItems: z.array(workItemSpecSchema),
     attachments: z.array(attachmentRefSchema),
+    /** 交付格式的結構化內容（#65；舊資料沒有這欄，當成 null） */
+    details: z.record(z.string(), z.unknown()).nullable().default(null),
     /** 產生這份交接單的工作（run id） */
     runId: z.string().nullable(),
     createdAt: iso,
