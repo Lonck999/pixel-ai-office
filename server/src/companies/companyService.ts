@@ -1,0 +1,237 @@
+import { randomBytes } from 'node:crypto'
+import { copyFile, mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import {
+  CONFIG_FILES,
+  companySettingsSchema,
+  createCompanyRequestSchema,
+  formatPath,
+} from '@pixel-ai-office/shared'
+import type {
+  CompanyAction,
+  CompanyConfig,
+  CompanyRecord,
+  ContainerState,
+  CreateCompanyRequest,
+} from '@pixel-ai-office/shared'
+import { z } from 'zod'
+import { DockerError, MountSecurityError } from '../docker/dockerManager.ts'
+import type { DockerManager } from '../docker/dockerManager.ts'
+import type { CompanyStore } from './companyStore.ts'
+
+/** 給 API 回應用的錯誤：HTTP 狀態碼＋代碼＋中文訊息 */
+export class ServiceError extends Error {
+  override name = 'ServiceError'
+  readonly statusCode: number
+  readonly code: string
+  readonly details: unknown
+  constructor(statusCode: number, code: string, message: string, details?: unknown) {
+    super(message)
+    this.statusCode = statusCode
+    this.code = code
+    this.details = details
+  }
+}
+
+export interface CompanyServiceOptions {
+  store: CompanyStore
+  docker: DockerManager
+  /** 已驗證過的公司範本 */
+  template: CompanyConfig
+  /** 範本所在資料夾（開公司時把四個設定檔複製一份給這家公司） */
+  templateDir: string
+  now?: () => Date
+  generateId?: () => string
+}
+
+const zhTW = z.locales.zhTW()
+
+/**
+ * 公司的生命週期：開公司（從範本建立＋建立容器）、暫停、恢復、封存（結束公司，資料保留）。
+ * 所有操作排成一列依序執行，避免同時改同一家公司的狀態檔。
+ */
+export class CompanyService {
+  private readonly store: CompanyStore
+  private readonly docker: DockerManager
+  private readonly template: CompanyConfig
+  private readonly templateDir: string
+  private readonly now: () => Date
+  private readonly generateId: () => string
+  private queue: Promise<unknown> = Promise.resolve()
+
+  constructor(options: CompanyServiceOptions) {
+    this.store = options.store
+    this.docker = options.docker
+    this.template = options.template
+    this.templateDir = options.templateDir
+    this.now = options.now ?? (() => new Date())
+    this.generateId = options.generateId ?? (() => `c-${randomBytes(4).toString('hex')}`)
+  }
+
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(fn, fn)
+    this.queue = next.catch(() => undefined)
+    return next
+  }
+
+  async list(options: { includeArchived?: boolean } = {}): Promise<CompanyRecord[]> {
+    const all = await this.store.list()
+    const visible = options.includeArchived ? all : all.filter((c) => c.status !== 'archived')
+    return Promise.all(visible.map((c) => this.withLiveState(c)))
+  }
+
+  async get(id: string): Promise<CompanyRecord> {
+    return this.withLiveState(await this.require(id))
+  }
+
+  create(input: unknown): Promise<CompanyRecord> {
+    return this.serial(async () => {
+      const parsed = createCompanyRequestSchema.safeParse(input, { error: zhTW.localeError })
+      if (!parsed.success) {
+        throw new ServiceError(
+          400,
+          'INVALID_REQUEST',
+          '開公司的資料不對',
+          parsed.error.issues.map((i) => ({
+            path: formatPath(i.path),
+            message: i.message,
+          })),
+        )
+      }
+      const req: CreateCompanyRequest = parsed.data
+      const id = req.id ?? this.generateId()
+      if (await this.store.get(id)) {
+        throw new ServiceError(409, 'COMPANY_EXISTS', `公司 id「${id}」已經存在`)
+      }
+      const all = await this.store.list()
+      const tpl = this.template.company
+      const usedFloors = new Set(all.map((c) => c.floor))
+      const floor =
+        tpl.floor !== null && !usedFloors.has(tpl.floor)
+          ? tpl.floor
+          : Math.max(0, ...all.map((c) => c.floor)) + 1
+      const time = this.now().toISOString()
+      const record: CompanyRecord = {
+        schemaVersion: 1,
+        id,
+        name: req.name,
+        floor,
+        status: 'active',
+        priority: req.priority ?? tpl.priority,
+        settings: companySettingsSchema.parse({
+          ...tpl.settings,
+          ...stripUndefined(req.settings ?? {}),
+        }),
+        templateId: tpl.templateId,
+        createdAt: time,
+        updatedAt: time,
+        container: {
+          name: this.docker.containerName(id),
+          state: this.docker.enabled ? 'not-created' : 'disabled',
+          lastError: null,
+        },
+      }
+      // 這家公司自己的一份設定（之後可以各自調整部門、流程、格局）
+      await mkdir(this.store.configDir(id), { recursive: true })
+      for (const file of Object.values(CONFIG_FILES)) {
+        await copyFile(join(this.templateDir, file), join(this.store.configDir(id), file))
+      }
+      await mkdir(this.store.workspaceDir(id), { recursive: true })
+      await this.store.save(record)
+      await this.dockerStep(record, async () => {
+        await this.docker.create({ companyId: id, workspaceDir: this.store.workspaceDir(id) })
+        await this.docker.start(id)
+      })
+      return record
+    })
+  }
+
+  act(id: string, action: CompanyAction): Promise<CompanyRecord> {
+    return this.serial(async () => {
+      const record = await this.require(id)
+      if (record.status === 'archived') {
+        throw new ServiceError(
+          409,
+          'COMPANY_ARCHIVED',
+          `公司「${record.name}」已封存，不能再${actionName(action)}`,
+        )
+      }
+      if (action === 'pause') {
+        record.status = 'paused'
+        await this.dockerStep(record, async () => {
+          const state = await this.docker.status(id)
+          if (state === 'running' || state === 'restarting' || state === 'paused')
+            await this.docker.stop(id)
+        })
+      } else if (action === 'resume') {
+        record.status = 'active'
+        await this.dockerStep(record, () => this.ensureRunning(record))
+      } else {
+        // 封存：刪容器，工作區與容器家目錄 volume 都保留
+        record.status = 'archived'
+        await this.dockerStep(record, () => this.docker.remove(id))
+      }
+      return record
+    })
+  }
+
+  private async ensureRunning(record: CompanyRecord): Promise<void> {
+    let state = await this.docker.status(record.id)
+    if (state === 'missing' || state === 'not-created') {
+      await this.docker.create({
+        companyId: record.id,
+        workspaceDir: this.store.workspaceDir(record.id),
+      })
+      state = 'created'
+    }
+    if (state !== 'running') await this.docker.start(record.id)
+  }
+
+  /** 執行 docker 動作；失敗不讓整個請求失敗，而是把錯誤記在 container.lastError */
+  private async dockerStep(record: CompanyRecord, fn: () => Promise<void>): Promise<void> {
+    if (this.docker.enabled) {
+      try {
+        await fn()
+        record.container.state = await this.docker.status(record.id)
+        record.container.lastError = null
+      } catch (err) {
+        if (!(err instanceof DockerError) && !(err instanceof MountSecurityError)) throw err
+        record.container.state = 'error'
+        record.container.lastError = err.message
+      }
+    } else {
+      record.container.state = 'disabled'
+    }
+    record.updatedAt = this.now().toISOString()
+    await this.store.save(record)
+  }
+
+  private async withLiveState(record: CompanyRecord): Promise<CompanyRecord> {
+    if (!this.docker.enabled)
+      return { ...record, container: { ...record.container, state: 'disabled' } }
+    let state: ContainerState
+    try {
+      state = await this.docker.status(record.id)
+    } catch (err) {
+      return {
+        ...record,
+        container: { ...record.container, state: 'error', lastError: (err as Error).message },
+      }
+    }
+    return { ...record, container: { ...record.container, state } }
+  }
+
+  private async require(id: string): Promise<CompanyRecord> {
+    const record = await this.store.get(id)
+    if (!record) throw new ServiceError(404, 'COMPANY_NOT_FOUND', `找不到公司「${id}」`)
+    return record
+  }
+}
+
+function actionName(action: CompanyAction): string {
+  return { pause: '暫停', resume: '恢復', archive: '封存' }[action]
+}
+
+function stripUndefined<T extends object>(obj: T): Partial<T> {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>
+}

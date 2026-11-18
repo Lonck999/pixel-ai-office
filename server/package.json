@@ -1,0 +1,21 @@
+{
+  "name": "@pixel-ai-office/server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "平台後端：REST API、公司狀態、每家公司的 Docker 容器",
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "node --env-file-if-exists=../.env --watch src/index.ts",
+    "start": "node --env-file-if-exists=../.env dist/index.js",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@pixel-ai-office/shared": "*",
+    "fastify": "^5.12.8",
+    "zod": "^4.6.7"
+  }
+}

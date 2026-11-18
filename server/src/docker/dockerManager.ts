@@ -1,0 +1,296 @@
+import { mkdir, stat } from 'node:fs/promises'
+import { basename, resolve } from 'node:path'
+import type { ContainerState } from '@pixel-ai-office/shared'
+import { CONTAINER_STATES } from '@pixel-ai-office/shared'
+import type { DockerSettings } from '../config.ts'
+import type { CommandResult, CommandRunner } from './commandRunner.ts'
+
+/** 所有平台建立的 Docker 物件都掛這兩個標籤，方便查詢與清理 */
+export const LABEL_MANAGED = 'pixel-ai-office.managed'
+export const LABEL_COMPANY = 'pixel-ai-office.company'
+
+/** 憑證檔案在容器裡的檔名（Claude Code 讀 ~/.claude/.credentials.json） */
+export const CREDENTIALS_FILENAME = '.credentials.json'
+
+export class DockerError extends Error {
+  override name = 'DockerError'
+  readonly result: CommandResult | undefined
+  constructor(message: string, result?: CommandResult) {
+    super(message)
+    this.result = result
+  }
+}
+
+/** 掛載安全檢查沒過（程式寫錯或設定錯，絕對不能執行） */
+export class MountSecurityError extends Error {
+  override name = 'MountSecurityError'
+}
+
+export interface ContainerTarget {
+  companyId: string
+  /** 主機上這家公司的工作區資料夾（綁定到容器的 /workspace） */
+  workspaceDir: string
+}
+
+interface MountSpec {
+  type: string
+  source: string
+  target: string
+  readonly: boolean
+}
+
+/** 解析 `--mount type=bind,source=...,target=...,readonly` */
+export function parseMountArg(value: string): MountSpec {
+  const spec: MountSpec = { type: 'volume', source: '', target: '', readonly: false }
+  for (const part of value.split(',')) {
+    const eq = part.indexOf('=')
+    const key = (eq === -1 ? part : part.slice(0, eq)).trim()
+    const val = eq === -1 ? '' : part.slice(eq + 1).trim()
+    if (key === 'type') spec.type = val
+    else if (key === 'source' || key === 'src') spec.source = val
+    else if (key === 'target' || key === 'destination' || key === 'dst') spec.target = val
+    else if (key === 'readonly' || key === 'ro')
+      spec.readonly = val === '' || val === 'true' || val === '1'
+  }
+  return spec
+}
+
+function hasClaudeSegment(p: string): boolean {
+  return p.split(/[\\/]+/).some((seg) => seg.toLowerCase() === '.claude')
+}
+
+/**
+ * 安全規則（docs「建置決定」→ 角色共用與長期記憶 ①）：
+ * 不可以把主機的 ~/.claude/ 整個掛進容器；唯一允許碰到 .claude 的掛載，
+ * 是「設定指定的那一個憑證檔」、唯讀、bind、目標檔名是 .credentials.json。
+ * 產生 docker 參數後一定先過這關才執行。
+ */
+export function assertSafeMounts(args: readonly string[], credentialsFile: string | null): void {
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i] ?? ''
+    if (
+      flag === '-v' ||
+      flag === '--volume' ||
+      flag.startsWith('-v=') ||
+      flag.startsWith('--volume=')
+    ) {
+      // 一律用 --mount：-v 在 Windows 路徑（有冒號）上容易解析錯，也難以檢查
+      throw new MountSecurityError('不允許用 -v／--volume 掛載，請用 --mount')
+    }
+    let value: string | undefined
+    if (flag === '--mount') value = args[i + 1]
+    else if (flag.startsWith('--mount=')) value = flag.slice('--mount='.length)
+    if (value === undefined) continue
+    const m = parseMountArg(value)
+    if (!hasClaudeSegment(m.source) && !hasClaudeSegment(m.target)) continue
+    const ok =
+      credentialsFile !== null &&
+      m.type === 'bind' &&
+      m.readonly &&
+      resolve(m.source) === resolve(credentialsFile) &&
+      basename(m.target) === CREDENTIALS_FILENAME &&
+      basename(m.source) !== '.claude'
+    if (!ok) {
+      throw new MountSecurityError(
+        `不允許的掛載「${value}」：.claude 只能以唯讀方式掛「設定指定的單一憑證檔」，不可以掛整個資料夾`,
+      )
+    }
+  }
+}
+
+/** docker 的錯誤訊息轉成中文說明 */
+function explain(action: string, result: CommandResult): string {
+  const raw = (result.stderr || result.stdout).trim()
+  let hint = ''
+  if (
+    /error during connect|cannot connect to the docker daemon|dockerDesktopLinuxEngine|the system cannot find the file specified/i.test(
+      raw,
+    )
+  ) {
+    hint = '連不到 Docker（Docker Desktop 有開嗎？）'
+  } else if (/ENOENT|not recognized|command not found/i.test(raw) || result.code === 127) {
+    hint = '找不到 docker 指令（PAO_DOCKER_BIN 設定對嗎？）'
+  } else if (/no such image|pull access denied|unable to find image/i.test(raw)) {
+    hint = '找不到公司映像檔，請先執行 npm run docker:build-image'
+  } else if (/already in use/i.test(raw)) {
+    hint = '容器名稱已被使用'
+  }
+  return `${action}失敗${hint ? `：${hint}` : ''}（docker 訊息：${raw || `結束代碼 ${result.code}`}）`
+}
+
+function isNoSuchObject(result: CommandResult): boolean {
+  return /no such (container|object|volume)/i.test(result.stderr + result.stdout)
+}
+
+function assertSafeHostPath(p: string, what: string): void {
+  // --mount 以逗號分隔欄位，路徑裡有逗號或引號會被解析錯
+  if (/[,"\n\r]/.test(p)) throw new DockerError(`${what}路徑不能包含逗號、引號或換行：${p}`)
+}
+
+/**
+ * 每家公司一個 Docker 容器的建立／啟動／停止／刪除／狀態。
+ * 只透過 CommandRunner 呼叫 docker CLI，測試時可換成假的。
+ */
+export class DockerManager {
+  private readonly settings: DockerSettings
+  private readonly run: CommandRunner
+
+  constructor(settings: DockerSettings, run: CommandRunner) {
+    this.settings = settings
+    this.run = run
+  }
+
+  get enabled(): boolean {
+    return this.settings.enabled
+  }
+
+  containerName(companyId: string): string {
+    return `${this.settings.namePrefix}-company-${companyId}`
+  }
+
+  /** 這家公司容器自己的家目錄（容器裡的 ~/.claude 等都在這，屬於這家公司） */
+  homeVolumeName(companyId: string): string {
+    return `${this.settings.namePrefix}-company-${companyId}-home`
+  }
+
+  private labels(companyId: string): string[] {
+    return ['--label', `${LABEL_MANAGED}=true`, '--label', `${LABEL_COMPANY}=${companyId}`]
+  }
+
+  /** 產生 `docker create` 的參數（不執行）；測試用來檢查掛載 */
+  buildCreateArgs(target: ContainerTarget): string[] {
+    const { companyId, workspaceDir } = target
+    const s = this.settings
+    assertSafeHostPath(workspaceDir, '工作區')
+    const args = [
+      'create',
+      '--name',
+      this.containerName(companyId),
+      '--hostname',
+      `company-${companyId}`.slice(0, 63),
+      ...this.labels(companyId),
+      '--mount',
+      `type=bind,source=${resolve(workspaceDir)},target=${s.containerWorkspace}`,
+      '--mount',
+      `type=volume,source=${this.homeVolumeName(companyId)},target=${s.containerHome}`,
+    ]
+    if (s.credentialsFile !== null) {
+      assertSafeHostPath(s.credentialsFile, '憑證檔')
+      args.push(
+        '--mount',
+        `type=bind,source=${resolve(s.credentialsFile)},target=${s.containerHome}/.claude/${CREDENTIALS_FILENAME},readonly`,
+      )
+    }
+    args.push('--workdir', s.containerWorkspace, '--init', s.image)
+    assertSafeMounts(args, s.credentialsFile)
+    return args
+  }
+
+  private async exec(action: string, args: string[]): Promise<CommandResult> {
+    const result = await this.run(this.settings.bin, args)
+    if (result.code !== 0) throw new DockerError(explain(action, result), result)
+    return result
+  }
+
+  /** Docker 能不能用（daemon 有沒有在跑） */
+  async isAvailable(): Promise<boolean> {
+    if (!this.enabled) return false
+    const result = await this.run(this.settings.bin, ['version', '--format', '{{.Server.Version}}'])
+    return result.code === 0 && result.stdout.trim() !== ''
+  }
+
+  /** 憑證必須是一個存在的「檔案」，不能是資料夾 */
+  private async checkCredentialsFile(): Promise<void> {
+    const file = this.settings.credentialsFile
+    if (file === null) return
+    let info
+    try {
+      info = await stat(file)
+    } catch {
+      throw new DockerError(
+        `找不到 Claude 憑證檔「${file}」。請確認已登入 Claude Code，或用 PAO_CLAUDE_CREDENTIALS_FILE 指定（設成 none 表示不掛憑證）`,
+      )
+    }
+    if (!info.isFile()) {
+      throw new MountSecurityError(
+        `PAO_CLAUDE_CREDENTIALS_FILE 必須是單一檔案，不能是資料夾：${file}`,
+      )
+    }
+  }
+
+  /** 建立這家公司的容器（工作區資料夾、家目錄 volume、容器），不啟動 */
+  async create(target: ContainerTarget): Promise<string> {
+    this.assertEnabled()
+    const args = this.buildCreateArgs(target)
+    await this.checkCredentialsFile()
+    await mkdir(target.workspaceDir, { recursive: true })
+    await this.exec('檢查映像檔', ['image', 'inspect', '--format', '{{.Id}}', this.settings.image])
+    await this.exec('建立 volume', [
+      'volume',
+      'create',
+      ...this.labels(target.companyId),
+      this.homeVolumeName(target.companyId),
+    ])
+    const result = await this.exec('建立容器', args)
+    return result.stdout.trim()
+  }
+
+  async start(companyId: string): Promise<void> {
+    this.assertEnabled()
+    await this.exec('啟動容器', ['start', this.containerName(companyId)])
+  }
+
+  async stop(companyId: string): Promise<void> {
+    this.assertEnabled()
+    await this.exec('停止容器', ['stop', '--time', '10', this.containerName(companyId)])
+  }
+
+  /**
+   * 刪除容器。工作區資料夾一定保留；家目錄 volume 預設保留，removeVolume 才刪。
+   * 容器本來就不存在不算錯。
+   */
+  async remove(companyId: string, options: { removeVolume?: boolean } = {}): Promise<void> {
+    this.assertEnabled()
+    const result = await this.run(this.settings.bin, [
+      'rm',
+      '--force',
+      this.containerName(companyId),
+    ])
+    if (result.code !== 0 && !isNoSuchObject(result)) {
+      throw new DockerError(explain('刪除容器', result), result)
+    }
+    if (options.removeVolume) {
+      const vol = await this.run(this.settings.bin, [
+        'volume',
+        'rm',
+        this.homeVolumeName(companyId),
+      ])
+      if (vol.code !== 0 && !isNoSuchObject(vol))
+        throw new DockerError(explain('刪除 volume', vol), vol)
+    }
+  }
+
+  /** 容器狀態；找不到容器回 missing，關掉 Docker 回 disabled */
+  async status(companyId: string): Promise<ContainerState> {
+    if (!this.enabled) return 'disabled'
+    const result = await this.run(this.settings.bin, [
+      'container',
+      'inspect',
+      '--format',
+      '{{.State.Status}}',
+      this.containerName(companyId),
+    ])
+    if (result.code !== 0) {
+      if (isNoSuchObject(result)) return 'missing'
+      throw new DockerError(explain('查詢容器狀態', result), result)
+    }
+    const state = result.stdout.trim()
+    return (CONTAINER_STATES as readonly string[]).includes(state)
+      ? (state as ContainerState)
+      : 'error'
+  }
+
+  private assertEnabled(): void {
+    if (!this.enabled) throw new DockerError('Docker 已在設定中關閉（PAO_DOCKER_ENABLED=false）')
+  }
+}
