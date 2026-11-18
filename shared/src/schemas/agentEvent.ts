@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { deliverableSchema, fakeResultSpecSchema } from './handoff.ts'
 
 /**
  * agent 執行層的統一事件格式（#63）。
@@ -155,6 +156,18 @@ export const sessionFinishedEventSchema = z
   })
   .strict()
 
+/**
+ * agent 交出的結構化交付（#64）：做了什麼／還缺什麼／要注意什麼、結論（過／退件／問題）、
+ * 交付格式的段落、查詢單等請求。一次工作最多一個；流程引擎用它決定下一關。
+ */
+export const deliverableEventSchema = z
+  .object({
+    ...base,
+    type: z.literal('deliverable'),
+    deliverable: deliverableSchema,
+  })
+  .strict()
+
 export const agentEventSchema = z.discriminatedUnion('type', [
   sessionStartedEventSchema,
   toolStartedEventSchema,
@@ -166,6 +179,7 @@ export const agentEventSchema = z.discriminatedUnion('type', [
   usageEventSchema,
   rateLimitEventSchema,
   errorEventSchema,
+  deliverableEventSchema,
   sessionFinishedEventSchema,
 ])
 export type AgentEvent = z.infer<typeof agentEventSchema>
@@ -280,6 +294,8 @@ export const fakeScriptSchema = z
     question: z.string().trim().min(1).max(4000).default('這個功能要給誰用？請回答一題就好。'),
     /** false 時每步時間固定（測試用） */
     jitter: z.boolean().default(true),
+    /** 這次要交出什麼（流程引擎派的工作才有）；有的話結束前送一個 deliverable 事件 */
+    result: fakeResultSpecSchema.optional(),
   })
   .strict()
 export type FakeScript = z.infer<typeof fakeScriptSchema>

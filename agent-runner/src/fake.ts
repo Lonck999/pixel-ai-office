@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { toolKindOf } from '@pixel-ai-office/shared'
+import { composeFakeDeliverable, toolKindOf } from '@pixel-ai-office/shared'
 import type { FakeScript, RunnerJob } from '@pixel-ai-office/shared'
 import type { EventWriter } from './events.ts'
 import { clip } from './events.ts'
@@ -114,16 +114,22 @@ export async function runFake(
     })
     out.emit({ type: 'turn.finished', turn })
 
+    // 流程引擎派的工作：照部門的交付格式交出一份結構化交付（#64）
+    const deliverable = script.result ? composeFakeDeliverable(script.result) : null
+    if (deliverable) out.emit({ type: 'deliverable', deliverable })
+    const outcome = deliverable?.decision === 'question' ? 'needs-user-input' : script.outcome
+    const question = deliverable?.question ?? script.question
+
     const durationMs = Math.max(0, now() - started)
-    if (script.outcome === 'needs-user-input') {
-      out.emit({ type: 'waiting.user', question: script.question })
+    if (outcome === 'needs-user-input') {
+      out.emit({ type: 'waiting.user', question })
       out.emit({
         type: 'session.finished',
         outcome: 'ok',
         summary: '需要使用者回答才能繼續，先結束這次工作。',
         durationMs,
       })
-    } else if (script.outcome === 'fail') {
+    } else if (outcome === 'fail') {
       out.emit({ type: 'error', message: '假 agent：測試沒過（劇本設定為失敗）', fatal: true })
       out.emit({
         type: 'session.finished',

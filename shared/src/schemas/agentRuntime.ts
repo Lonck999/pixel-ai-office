@@ -8,6 +8,8 @@ import {
   agentEventSchema,
   fakeScriptSchema,
 } from './agentEvent.ts'
+import { fakeResultSpecSchema } from './handoff.ts'
+import { flowPlatformEventSchemas } from './flowCase.ts'
 
 /**
  * 平台這一層的 agent 狀態、工作（run）、排隊與額度（#63）。
@@ -207,6 +209,8 @@ export const platformEventSchema = z.discriminatedUnion('type', [
       queued: z.number().int().min(0),
     })
     .strict(),
+  // 流程引擎（#64）：案件、交接單、問題、確認關卡、每日提醒
+  ...flowPlatformEventSchemas,
 ])
 export type PlatformEvent = z.infer<typeof platformEventSchema>
 export type PlatformEventType = PlatformEvent['type']
@@ -225,6 +229,7 @@ export const startRunRequestSchema = z
         stepMs: z.number().int().min(0).max(600_000).optional(),
         question: z.string().trim().min(1).max(4000).optional(),
         jitter: z.boolean().optional(),
+        result: fakeResultSpecSchema.optional(),
       })
       .strict()
       .optional(),
