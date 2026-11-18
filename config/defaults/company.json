@@ -7,6 +7,7 @@
   "status": "active",
   "priority": false,
   "settings": {
-    "requireUserConfirmPlan": true
+    "requireUserConfirmPlan": true,
+    "escalationPolicy": "reassign-then-ask-user"
   }
 }

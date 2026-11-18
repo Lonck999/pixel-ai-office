@@ -5,6 +5,7 @@ import type {
   CaseResponse,
   InboxResponse,
   QuestionListResponse,
+  RequirementVersionsResponse,
 } from '@pixel-ai-office/shared'
 import { ServiceError } from '../companies/companyService.ts'
 import type { FlowEngine } from './flowEngine.ts'
@@ -110,6 +111,37 @@ export function registerFlowRoutes(
     async (request): Promise<CaseResponse> => ({
       case: await engine.cancelCase(request.params.caseId),
     }),
+  )
+
+  // 需求中途改了：提出變更 → 需求部門更新需求文件 → 專案經理評估影響 → 使用者點頭／不同意
+  app.post<{ Params: { caseId: string } }>(
+    '/api/cases/:caseId/change-requests',
+    async (request, reply): Promise<CaseResponse> => {
+      const c = await engine.submitChangeRequest(request.params.caseId, request.body)
+      reply.status(201)
+      return { case: c }
+    },
+  )
+
+  app.post<{ Params: { id: string } }>(
+    '/api/change-requests/:id/approve',
+    async (request): Promise<CaseResponse> => ({
+      case: await engine.approveChange(request.params.id, request.body),
+    }),
+  )
+
+  app.post<{ Params: { id: string } }>(
+    '/api/change-requests/:id/decline',
+    async (request): Promise<CaseResponse> => ({
+      case: await engine.declineChange(request.params.id, request.body),
+    }),
+  )
+
+  // 需求文件版本紀錄（哪天、為什麼改、誰改、改了什麼）與變更單
+  app.get<{ Params: { caseId: string } }>(
+    '/api/cases/:caseId/requirements',
+    async (request): Promise<RequirementVersionsResponse> =>
+      engine.requirementVersions(request.params.caseId),
   )
 
   if (devRoutes) {

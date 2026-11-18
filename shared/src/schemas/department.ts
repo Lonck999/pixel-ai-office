@@ -20,6 +20,11 @@ export const agentSchema = z
     name: nameSchema,
     /** 這個 agent 負責什麼（之後會變成它的工作說明開頭） */
     role: z.string().trim().min(1, { error: '要寫這個 agent 負責什麼' }),
+    /**
+     * 職能標籤（#64 改派）：同一個部門裡標籤相同的 agent 可以互相改派；
+     * 沒寫就不會被改派、也不會改派給別人（例如資料蒐集部兩個 agent 做的事不同）
+     */
+    skill: idSchema.optional(),
   })
   .strict()
 export type AgentConfig = z.infer<typeof agentSchema>
@@ -34,6 +39,11 @@ export const departmentPermissionsSchema = z
     receivesAllDeliverables: z.boolean().default(false),
     /** 可以合併進正式版本（第一版只有審查部門） */
     canMerge: z.boolean().default(false),
+    /**
+     * 負責需求文件（#64：需求部門）：每次交出的需求文件留版本紀錄；
+     * 使用者中途改需求時由它更新需求文件
+     */
+    maintainsRequirements: z.boolean().default(false),
   })
   .strict()
 export type DepartmentPermissions = z.infer<typeof departmentPermissionsSchema>
@@ -51,6 +61,7 @@ export const departmentSchema = z
       reachableFromAnyDepartment: false,
       receivesAllDeliverables: false,
       canMerge: false,
+      maintainsRequirements: false,
     }),
     /** 交出的格式，對應 deliverableFormats 的 id */
     deliverableFormat: idSchema,

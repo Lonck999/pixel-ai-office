@@ -132,6 +132,7 @@
       "agents": [
         {
           "id": "pm-1",
+          "skill": "project-management",
           "name": "專案經理",
           "role": "收件開案、規劃確認後把工作項目變成工作單派給開發、追進度、回報使用者"
         }
@@ -153,12 +154,13 @@
       "agents": [
         {
           "id": "requirements-1",
+          "skill": "requirements-analysis",
           "name": "需求分析",
           "role": "了解需求、追問細節、寫需求文件交給規劃部門"
         }
       ],
       "tools": ["user:message", "requirements-doc:read-write", "query:research"],
-      "permissions": { "canContactUser": true },
+      "permissions": { "canContactUser": true, "maintainsRequirements": true },
       "deliverableFormat": "requirements-doc"
     },
     {
@@ -168,6 +170,7 @@
       "agents": [
         {
           "id": "planning-1",
+          "skill": "planning",
           "name": "規劃師",
           "role": "排架構、給 2～3 個方案並標出建議、拆工作項目"
         }
@@ -183,11 +186,13 @@
       "agents": [
         {
           "id": "requirement-research",
+          "skill": "requirement-research",
           "name": "需求資料蒐集",
           "role": "找別人的產品或做法、比較優缺點，交回需求部門"
         },
         {
           "id": "tech-research",
+          "skill": "tech-research",
           "name": "技術資料蒐集",
           "role": "查技術做法、現成工具、費用與授權，交回規劃部門"
         }
@@ -203,6 +208,7 @@
       "agents": [
         {
           "id": "design-1",
+          "skill": "design",
           "name": "設計師",
           "role": "使用流程、畫面版面、互動與樣式，手機與電腦兩種尺寸"
         }
@@ -216,7 +222,8 @@
       "name": "技能",
       "description": "任何部門缺技能都能直接找；先查技能庫、再到外面找、找不到自己寫；外來技能要使用者點頭",
       "agents": [
-        { "id": "skills-1", "name": "技能管理", "role": "查找或撰寫技能、送審查與驗證、放進技能庫" }
+        { "id": "skills-1",
+          "skill": "skill-library", "name": "技能管理", "role": "查找或撰寫技能、送審查與驗證、放進技能庫" }
       ],
       "tools": ["skill-library:read-write", "web:search", "query:review", "query:verification"],
       "permissions": { "reachableFromAnyDepartment": true },
@@ -227,7 +234,8 @@
       "name": "開發",
       "description": "照規劃與設計稿寫程式，每項工作在自己的分支，自己先跑過測試再交出；在公司自己的容器裡執行",
       "agents": [
-        { "id": "development-1", "name": "工程師", "role": "寫程式與自動測試，交出程式改動與說明" }
+        { "id": "development-1",
+          "skill": "development", "name": "工程師", "role": "寫程式與自動測試，交出程式改動與說明" }
       ],
       "tools": ["code:read-write", "shell:container", "git"],
       "permissions": {},
@@ -238,7 +246,8 @@
       "name": "驗證",
       "description": "在隔離環境實際跑起來，逐項測功能、比對畫面與設計稿；過了交審查，不過退回開發",
       "agents": [
-        { "id": "verification-1", "name": "驗證員", "role": "實際執行與測試、截圖、寫驗證報告" }
+        { "id": "verification-1",
+          "skill": "verification", "name": "驗證員", "role": "實際執行與測試、截圖、寫驗證報告" }
       ],
       "tools": ["shell:container", "browser:automation", "docs:read"],
       "permissions": {},
@@ -251,6 +260,7 @@
       "agents": [
         {
           "id": "review-1",
+          "skill": "review",
           "name": "審查員",
           "role": "寫審查意見並標嚴重程度；通過就合併進正式版本"
         }
@@ -266,6 +276,7 @@
       "agents": [
         {
           "id": "documentation-1",
+          "skill": "documentation",
           "name": "文件管理",
           "role": "維護交接文件與進度紀錄，發現文件與實際不符時回報專案經理"
         }

@@ -31,6 +31,10 @@ const KIND_NAMES: Record<Handoff['kind'], string> = {
   gate: '使用者確認',
   'work-order': '工作單',
   docs: '文件更新',
+  'change-request': '使用者的需求變更',
+  impact: '影響評估',
+  reassign: '專案經理改派',
+  mismatch: '文件與實際對不上',
 }
 
 function party(p: Handoff['from'], deptName: (id: string) => string): string {
@@ -102,7 +106,7 @@ export function buildPrompt(p: PromptInput): string {
       : '- 你不能直接找使用者；有問題就把 decision 設成 question，平台會請專案經理轉給使用者',
     '- 需要別的部門幫忙（查詢單、討論、技能需求單、通知）就寫在 requests；只能找流程圖上有連到你的部門，技能部門任何部門都能找',
     '- 不過就 decision=reject 並寫 rejectReason（缺了什麼、哪裡不對）',
-    '- 最後輸出一個 ```json 區塊，內容是 deliverable：decision、formatId、done、missing、notes、sections、rejectReason、question、requests、needsUi、options、workItems',
+    '- 最後輸出一個 ```json 區塊，內容是 deliverable：decision、formatId、done、missing、notes、sections、rejectReason、question、requests、needsUi、options、workItems、impact（評估需求變更才填）、mismatches（文件部門發現文件與實際對不上才填）、classification（判斷文件對不上才填）',
   ]
   return clip(parts.filter((x) => x !== null).join('\n'), MAX_PROMPT)
 }
