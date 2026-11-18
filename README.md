@@ -6,6 +6,8 @@
 
 第一版開發項目 2「agent 執行層」（分支 `feat/agent-runtime`）：公司容器裡的 agent-runner（每件工作開全新對話、事件以 NDJSON 回報）、全平台 3 名額排隊（優先公司插隊）、額度 20% 暫停、SSE 即時事件與 agent 狀態除錯頁 `/agents`。**目前沒有登入 Claude，只用假 agent（fake 模式）驗證**；Claude Agent SDK 模式未實測。說明見 `docs/04_agent執行層說明.md`。
 
+第一版開發項目 3「流程引擎」（分支 `feat/flow-engine`）：照各公司的 `flows.json`＋`departments.json` 推動案件（圖 1 需求到規劃、使用者確認規劃書、圖 2 開發→驗證→審查、回報、使用者點頭結案）；交接單固定「做了什麼／還缺什麼／要注意什麼」；退件迴圈（改完從驗證重測）、退件 3 次或卡住 30 分鐘找使用者、等使用者每天提醒；只有專案經理與需求部門能找使用者；案件 API、SSE 與案件除錯頁 `/cases`。同樣只用假 agent 驗證。說明見 `docs/05_流程引擎說明.md`。
+
 ## 需要的環境
 
 - Node.js 24（見 `.nvmrc`），npm 11
@@ -31,12 +33,12 @@
 ## 資料夾
 
 ```
-config/defaults/        預設公司範本：company.json、departments.json、flows.json、layout.json
+config/defaults/        預設公司範本：company.json、departments.json、flows.json、layout.json、fake-scenario.json（假 agent 劇本，選用）
 docker/company-base/    公司容器的 Dockerfile
 docs/                   需求、流程圖、時程、研究報告、骨架說明、進度紀錄
 shared/                 前後端共用：設定檔格式（zod schema）、跨檔驗證、API 型別、agent 事件格式
 agent-runner/           在公司容器裡跑一件工作的程式（fake 模式／Claude Agent SDK 模式）
-server/                 後端（Fastify）：設定、設定檔載入、公司狀態存檔、Docker 容器管理、REST API
+server/                 後端（Fastify）：設定、設定檔載入、公司狀態存檔、Docker 容器管理、agent 執行層、流程引擎、REST API
 web/                    前端（Vue 3 + Pinia + Vue Router，create-vue 建立）
 data/                   執行時產生的平台資料（公司狀態、工作區；不進版控，位置可用 PAO_DATA_DIR 改）
 ```
