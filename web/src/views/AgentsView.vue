@@ -63,10 +63,13 @@ async function applyQuota(): Promise<void> {
   await store.setQuota(Number(fiveHour.value), Number(weekly.value))
 }
 
-onMounted(() => {
+onMounted(async () => {
   void companies.load()
-  void store.load()
   store.connect()
+  await store.load()
+  // 設定欄位先填目前的假額度
+  fiveHour.value = store.quota?.snapshot?.fiveHour?.remainingPercent ?? 100
+  weekly.value = store.quota?.snapshot?.weekly?.remainingPercent ?? 100
 })
 
 onUnmounted(() => {
