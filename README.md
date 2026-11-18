@@ -4,6 +4,8 @@
 
 目前完成第一版開發項目 1「骨架」：npm workspaces（Node.js + Vue 3，都用 TypeScript）、公司／部門／流程／格局的 JSON 設定檔與驗證、每家公司一個 Docker 容器的管理、最小的 REST API 與公司清單頁。說明見 `docs/03_骨架說明.md`；需求與所有決定見 `docs/00_需求與流程圖.md`。
 
+第一版開發項目 2「agent 執行層」（分支 `feat/agent-runtime`）：公司容器裡的 agent-runner（每件工作開全新對話、事件以 NDJSON 回報）、全平台 3 名額排隊（優先公司插隊）、額度 20% 暫停、SSE 即時事件與 agent 狀態除錯頁 `/agents`。**目前沒有登入 Claude，只用假 agent（fake 模式）驗證**；Claude Agent SDK 模式未實測。說明見 `docs/04_agent執行層說明.md`。
+
 ## 需要的環境
 
 - Node.js 24（見 `.nvmrc`），npm 11
@@ -14,13 +16,13 @@
 | 指令 | 做什麼 |
 | --- | --- |
 | `npm install` | 安裝所有 workspace 的套件 |
-| `npm run docker:build-image` | 建立公司容器的基礎映像檔 `pixel-ai-office/company-base:dev` |
+| `npm run docker:build-image` | 建 shared 與 agent-runner，再建立公司容器的基礎映像檔 `pixel-ai-office/company-base:dev`（含 Claude Code 與 agent-runner） |
 | `npm run dev:server` | 啟動後端（預設 http://127.0.0.1:3170，改檔自動重啟） |
 | `npm run dev:web` | 啟動前端開發伺服器（預設 http://127.0.0.1:5180，`/api` 轉到後端） |
 | `npm run typecheck` | 所有 workspace 型別檢查 |
 | `npm run lint` | 所有 workspace 程式風格檢查 |
 | `npm test` | 所有 workspace 單元測試（vitest，不需要 Docker） |
-| `npm run build` | 建置 shared → server → web |
+| `npm run build` | 建置 shared → agent-runner → server → web |
 | `npm start` | 執行建置好的後端（`server/dist`） |
 | `npm run format` | prettier 排版 |
 
@@ -32,7 +34,8 @@
 config/defaults/        預設公司範本：company.json、departments.json、flows.json、layout.json
 docker/company-base/    公司容器的 Dockerfile
 docs/                   需求、流程圖、時程、研究報告、骨架說明、進度紀錄
-shared/                 前後端共用：設定檔格式（zod schema）、跨檔驗證、API 型別
+shared/                 前後端共用：設定檔格式（zod schema）、跨檔驗證、API 型別、agent 事件格式
+agent-runner/           在公司容器裡跑一件工作的程式（fake 模式／Claude Agent SDK 模式）
 server/                 後端（Fastify）：設定、設定檔載入、公司狀態存檔、Docker 容器管理、REST API
 web/                    前端（Vue 3 + Pinia + Vue Router，create-vue 建立）
 data/                   執行時產生的平台資料（公司狀態、工作區；不進版控，位置可用 PAO_DATA_DIR 改）

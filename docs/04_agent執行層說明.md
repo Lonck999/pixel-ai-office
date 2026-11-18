@@ -1,0 +1,221 @@
+# agent 執行層說明（第一版開發項目 2，看板 #63）
+
+- 日期：2026-11-18
+- 分支：`feat/agent-runtime`（從 `main` 開，已推上 GitHub；尚未開 PR、尚未合併）
+- 依據：`00_需求與流程圖.md`（「同時執行與額度」「#63 前查證」「容器內登入：先不登入」）、`02_第一版開發時程.md` 第 2 項、`research/pixel-agents_參考.md`
+- **重要前提：使用者決定「先不登入繼續做」**。這一版沒有登入 Claude、沒有對 Anthropic 發過任何請求；所有驗證都用**假 agent（fake 模式）**。Claude Agent SDK 的程式有寫、通過型別檢查與建置，但**未實測（等登入方式決定）**
+
+## 架構
+
+```
+瀏覽器（Vue）──REST／SSE──▶ 平台後端（主機上，Fastify）
+                              │ AgentRunManager：排隊、名額、額度、狀態、存檔、事件匯流排
+                              │ 每件工作一次：docker exec -i <公司容器> node /opt/agent-runner/dist/main.js --run-id <id>
+                              ▼
+                     公司容器（每家公司一個）
+                       agent-runner：stdin 收工作 → 開「全新對話」做事 → stdout 每行一個事件（NDJSON）
+                         ├ fake 模式：照劇本產生事件，不連網
+                         └ claude 模式：Claude Agent SDK query()（未實測）
+```
+
+- **每件工作都是新的對話**：runner 每次都是新程序；不傳 `resume`／`continue`，SDK 設 `persistSession: false`（不寫對話紀錄、無法接續），`settingSources: []`（不讀容器裡的設定檔）。被暫停的工作恢復時也是從頭開新對話（`attempt` 加一），不接續
+- **工作內容走 stdin**，不放在指令參數（避免出現在程序清單）；stdin 之後可送 `{"type":"cancel"}` 取消；**stdin 關閉也當成取消**（平台當掉時 runner 不會留著繼續花額度）
+- stdout 只有事件；給人看的紀錄寫 stderr
+- 取消：先送 cancel 讓 runner 優雅結束；`PAO_CANCEL_GRACE_MS`（預設 10 秒）內沒結束，就在容器裡 `pkill -KILL -f -- "--run-id <id>"` 並砍掉主機端的 docker exec
+- 沒開 Docker 時（`PAO_DOCKER_ENABLED=false` 或 `PAO_AGENT_LAUNCHER=local`）runner 直接在主機跑，**只允許 fake**（主機沒有隔離）
+
+## 新增的程式
+
+```
+shared/src/schemas/agentEvent.ts     統一事件格式（zod）、NDJSON 解析、runner 工作內容格式、假 agent 劇本
+shared/src/schemas/agentRuntime.ts   agent 狀態、工作（run）、額度、平台事件（SSE）、API 格式
+agent-runner/                        新的 workspace，建進公司映像檔
+  src/index.ts, main.ts              stdin／stdout 協定
+  src/fake.ts                        假 agent
+  src/claude.ts                      Claude Agent SDK 模式（未實測）：SDK 訊息與 hooks → 事件
+server/src/agents/
+  agentRunManager.ts                 排隊、名額、啟動、事件→狀態、額度暫停、公司暫停、存檔
+  scheduler.ts                       排隊規則與 agent 狀態計算（純函式）
+  runnerLauncher.ts                  docker exec 參數、環境變數（機密處理）、本機 launcher
+  quota.ts                           QuotaProvider 介面、假額度
+  runtimeStore.ts                    存檔（state.json、每件工作的事件與紀錄）
+  eventBus.ts, routes.ts             事件匯流排、API 與 SSE
+  companyDirectory.ts                從公司狀態檔與各公司 departments.json 讀資料
+web/src/views/AgentsView.vue         agent 狀態除錯頁（/agents）
+docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner（SDK 0.3.327）、procps
+```
+
+## 統一事件（runner → 平台，每行一個 JSON）
+
+共同欄位：`v`（格式版本 1）、`seq`（這次工作的流水號，從 1 起）、`ts`（ISO 時間）、`type`。多出的欄位、錯的型別都會被擋。
+
+| type | 欄位 | 意思（畫面用途） |
+| --- | --- | --- |
+| `session.started` | `mode`（fake／claude）、`sessionId`、`model` | 開了新對話 |
+| `tool.started` | `toolUseId`、`tool`、`kind`、`detail` | 開始用工具。`kind`：`reading`（讀檔、搜尋、上網查）／`typing`（寫檔、改檔）／`running`（跑指令與其他），決定角色動作 |
+| `tool.finished` | `toolUseId`、`tool`、`ok`、`durationMs` | 工具用完 |
+| `assistant.text` | `text`（截斷 2000 字） | agent 說的話 |
+| `waiting.user` | `question` | 需要使用者回答；這次對話接著結束，**名額馬上釋放** |
+| `notice` | `message` | 不改變狀態的通知（SDK 的 Notification hook） |
+| `turn.finished` | `turn` | 一輪結束 |
+| `usage` | `inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheCreationTokens`、`costUsd` | 用量（假 agent 的 costUsd 固定 0） |
+| `rate_limit` | `status`、`window`、`utilization`、`resetsAt` | SDK 回報的訂閱額度狀況（只記錄，未用來判斷） |
+| `error` | `message`、`fatal` | 錯誤；`fatal=true` 表示這次工作因此失敗 |
+| `session.finished` | `outcome`（ok／failed／cancelled）、`summary`、`durationMs` | 這次工作結束 |
+
+平台讀 stdout 時：一行被拆成多段、多行黏在一起都能處理；**格式錯的行（不是 JSON、欄位不對、太長）不會讓平台出錯**，寫進該工作的 `.log`，合法事件照收。
+
+### Claude SDK 模式的對照（未實測）
+
+| SDK | 事件 |
+| --- | --- |
+| `system`／`init` 訊息 | `session.started`（session id、模型） |
+| `assistant` 訊息的文字區塊 | `assistant.text` |
+| PreToolUse hook | `tool.started`（工具種類用工具名稱判斷） |
+| PostToolUse／PostToolUseFailure hook | `tool.finished`（ok=true／false） |
+| Notification hook | `notice` |
+| `result` 訊息 | `usage`＋`turn.finished`；`is_error` 或非 success → `failed` |
+| `rate_limit_event` 訊息 | `rate_limit` |
+| AskUserQuestion 工具（PreToolUse 攔下、拒絕並中止） | `waiting.user` |
+| 最後一段話含 `NEEDS_USER_INPUT: 問題`（系統提示要求這樣寫） | `waiting.user` |
+
+權限用 `bypassPermissions`（公司容器本身就是隔離環境，只在容器裡跑）。
+
+## agent 狀態（平台算的，畫面用）
+
+| 狀態 | 意思 | 佔名額 |
+| --- | --- | --- |
+| `idle` | 閒置（閒晃、玩貓） | 否 |
+| `queued` | 名額滿了在排隊，`queuePosition` = 第幾位 | 否 |
+| `running` | 正在做事，`activity` = 正在用的工具 | **是（唯一佔名額的）** |
+| `waiting_user` | 等使用者回答，`question` = 問題 | 否 |
+| `waiting_handoff` | 等別的部門交付，`waitingFor` = 部門 id。**平台層狀態，不是從 SDK 來的**；流程引擎（#64）會設定，現在先有開發用 API | 否 |
+| `paused` | 被暫停，`pausedReason` = `quota`（額度）或 `company`（公司暫停） | 否 |
+
+每家公司 × 部門 × agent 一個狀態（依各公司自己的 `departments.json`）。同一個 agent 一次只能有一件進行中的工作（排隊／執行／暫停），重複派給它回 `409 AGENT_BUSY`；`waiting_user`／`waiting_handoff` 時可以派新工作（例如使用者回答後重派），派了就清掉。
+
+工作（run）的狀態：`queued` → `running` → `succeeded`／`failed`／`cancelled`／`waiting_user`；執行中被暫停 → `paused`，恢復後回到 `queued`。
+
+## 排隊規則
+
+1. 全平台最多 `PAO_MAX_CONCURRENT_AGENTS`（預設 3，來自 `PLATFORM_RULES`）個 `running`
+2. 先來先跑；**優先公司（`priority: true`）的工作插到最前面**；優先公司之間也是先來先跑
+3. 插隊**不打斷正在跑的**，只搶下一個空出來的名額
+4. 只有 `running` 佔名額；`waiting_user` 一收到就釋放名額（runner 隨後自己結束），`waiting_handoff`、`idle` 不佔
+5. **暫停中的公司的排隊工作不會開始**（畫面顯示 `paused`／`company`，不算排隊位置），後面其他公司的照常開始
+6. 暫停公司時，正在跑的先被優雅取消（`paused`／`company`），恢復公司後重新排隊；封存公司時全部取消
+7. 優先公司一直有工作時，其他公司會一直等（第一版不做防餓死，與需求文件一致）
+
+## 額度
+
+- `QuotaProvider` 介面：`get()` 回傳 5 小時與每週兩個額度的「剩下幾 %」。目前只有 `FakeQuotaProvider`（開發用，`PUT /api/dev/quota` 設定）
+- 每 `PAO_QUOTA_POLL_MS`（預設 10 秒）查一次，**每次要開始新工作前也先查**
+- **任一額度剩 ≤ `PAO_QUOTA_PAUSE_PERCENT`（預設 20%）**：不再開始任何工作；正在跑的優雅取消並標成 `paused`／`quota`；記下原因、哪個額度、當時數字、被中斷的工作；發 `quota.paused` 事件（之後 Telegram 通知 #69 聽這個）
+- **只有使用者按「恢復」（`POST /api/quota/resume`）才繼續**；額度還在暫停線以下時恢復會被拒絕（`409 QUOTA_STILL_LOW`）。額度自己回升也不會自動恢復
+- 恢復後，被中斷的工作回到排隊（原本排得早，所以排在前面），從頭開新對話
+
+### 之後怎麼讀真的額度（只查證，沒有實作）
+
+都是 2026-11-18 查的官方文件與套件：
+
+1. **Claude Code status line 的 JSON**（https://code.claude.com/docs/en/statusline ，2026-11-18 讀）：status line 指令從 stdin 收到 `rate_limits.five_hour.used_percentage`、`rate_limits.seven_day.used_percentage`（0～100，已用）與 `resets_at`（Unix 秒）。文件寫明：只有 claude.ai Pro／Max／Ultra 訂閱（或有花費上限的 Claude apps gateway）才有、要在該 session **第一次 API 回應之後**才出現、每個視窗可能各自缺少、過了 `resets_at` 就拿掉。剩下 % = 100 − used_percentage。限制：status line 是互動介面的功能，SDK 的無頭（headless）對話會不會執行 status line 指令**沒有查到官方說法，要實測**
+2. **Pixel Agents 的做法**（`pixel-agents-hq/pixel-agents`，`server/src/providers/hook/claude/claudeUsageBridge.ts`、`hooks/claude-statusline.ts`，最後修改 2026-11-09，2026-11-18 讀）：在使用者的 `~/.claude/settings.json` 把 status line 包一層，保留使用者原本的 status line，同時只把 `rate_limits`（與 context 比例）POST 給本機伺服器。也是依據上面那份官方文件。我們的容器裡沒有互動的 Claude Code，照搬前要先確認第 1 點
+3. **SDK 串流裡的 `rate_limit_event`**（`@anthropic-ai/claude-agent-sdk` 0.3.327 的 `sdk.d.ts` 型別，與 https://code.claude.com/docs/en/agent-sdk/typescript ，2026-11-18 讀）：`rate_limit_info` 有 `status`（allowed／allowed_warning／rejected）、`rateLimitType`（five_hour、seven_day…）、`utilization`、`resetsAt`。只在對話進行中、碰到限制或警告時才有，適合「跑到一半發現快沒了」；runner 已經把它轉成 `rate_limit` 事件記錄下來，平台還沒拿來判斷
+4. **SDK 的 `/usage` 報告**（同上 TypeScript 文件，`SDKUsageReport`，SDK 0.3.273 起，**標示為實驗性、格式可能改**）：送 `/usage` 指令，回來的 `rate_limits.limits` 每列有 `kind`、`percent`、`resets_at`。可以主動查，但要開一個 session、需要 OAuth token 有 `user:profile` 範圍，否則是 null
+
+建議（等登入後實測再決定）：先試第 4 點做「開工前查一次」，第 3 點做「執行中警告」；第 1、2 點要互動介面才有，容器裡不一定可用。實作時只要新增一個 `QuotaProvider`，平台其他部分不用改。
+
+## 登入方式（`PAO_CLAUDE_AUTH`）
+
+| 值 | 做法 | 狀態 |
+| --- | --- | --- |
+| `none`（**預設**） | 不登入；`claude` 模式一律拒絕（`409 CLAUDE_NOT_LOGGED_IN`）；容器不掛任何憑證 | 已驗證 |
+| `oauth-token-env` | 平台的 `.env` 設 `CLAUDE_CODE_OAUTH_TOKEN`（`claude setup-token` 產生的一年期 token）；**只有 claude 模式**才在 `docker exec` 加 `--env CLAUDE_CODE_OAUTH_TOKEN`（只有名稱，值由 docker CLI 從自己的環境變數讀）。值不會出現在參數、紀錄、stdin | 參數與環境變數處理有單元測試；**未實測登入** |
+| `credentials-file-ro` | 主機單一憑證檔唯讀掛到容器 `~/.claude/.credentials.json`（#62 骨架原本的做法；權杖過期要寫回檔案，唯讀可能失效） | 掛載規則沿用 #62；**未實測登入** |
+
+其他規則：
+
+- 子程序（docker CLI、本機 runner）的環境變數一律拿掉 `CLAUDE_CODE_OAUTH_TOKEN`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`，只有「oauth-token-env＋claude 模式」留 `CLAUDE_CODE_OAUTH_TOKEN`
+- 執行前檢查參數裡沒有機密值、沒有 `--env NAME=VALUE` 形式，有就拒絕執行
+- 平台啟動紀錄只記「登入方式」，不記任何權杖
+- 容器裡的 runner 在 claude 模式下若找不到任何登入方式（只檢查有沒有，不讀內容），直接回報失敗，不連網
+- **改變（相對於 #62）**：預設 `none` 後，開公司時**不再**掛憑證檔；要掛要設 `PAO_CLAUDE_AUTH=credentials-file-ro`
+
+## API（只聽本機）
+
+| 方法與路徑 | 說明 |
+| --- | --- |
+| `GET /api/agents?companyId=` | 所有（或一家公司）agent 狀態＋名額＋額度＋預設模式＋登入方式 |
+| `GET /api/companies/:id/agents` | 一家公司的 agent 狀態 |
+| `POST /api/companies/:id/departments/:departmentId/agents/:agentId/runs` | 派工作，body `{ prompt, mode?, fake?: { outcome: success｜fail｜needs-user-input, steps, stepMs, question, jitter } }`，回 202 |
+| `GET /api/runs?companyId=&status=`、`GET /api/runs/:runId` | 工作清單、單一工作 |
+| `GET /api/runs/:runId/events` | 這件工作的完整事件 |
+| `POST /api/runs/:runId/cancel` | 取消（排隊中、暫停中、等使用者 → 直接取消；執行中 → 優雅取消） |
+| `GET /api/quota`、`POST /api/quota/resume` | 額度狀態、額度暫停後恢復 |
+| `GET /api/agents/stream` | SSE 即時事件：`ready`、`agent.status`、`run.updated`、`run.event`、`slots.updated`、`quota.updated`、`quota.paused`、`quota.resumed`；每 15 秒心跳 |
+| `PUT /api/dev/quota` | 開發用：設假額度 `{ fiveHourRemainingPercent, weeklyRemainingPercent }`，設完馬上檢查 |
+| `POST /api/dev/companies/:id/departments/:d/agents/:a/waiting-handoff`、`.../idle` | 開發用：設定等交付／閒置（#64 之前） |
+
+新的錯誤代碼：`AGENT_BUSY`、`DEPARTMENT_NOT_FOUND`、`AGENT_NOT_FOUND`、`RUN_NOT_FOUND`、`RUN_FINISHED`、`CLAUDE_NOT_LOGGED_IN`、`CLAUDE_NEEDS_DOCKER`、`QUOTA_NOT_PAUSED`、`QUOTA_STILL_LOW`。
+
+畫面：`/agents`（除錯頁，連結在頁首）列出每家公司每個部門的 agent 即時狀態（排第幾位、正在用的工具、問題），可選假 agent 結果並按「開始假工作」、取消、設定假額度、額度暫停時按「恢復」，下方是最近事件。沒有像素畫面（#67）。
+
+## 設定（環境變數，見 `.env.example`）
+
+| 變數 | 預設 | 說明 |
+| --- | --- | --- |
+| `PAO_CLAUDE_AUTH` | `none` | 見「登入方式」 |
+| `PAO_AGENT_MODE` | `fake` | 沒指定模式時用哪個 |
+| `PAO_MAX_CONCURRENT_AGENTS` | `3` | 全平台名額 |
+| `PAO_QUOTA_PAUSE_PERCENT` | `20` | 剩幾 % 以下暫停 |
+| `PAO_QUOTA_POLL_MS` | `10000` | 查額度間隔 |
+| `PAO_QUOTA_PROVIDER` | `fake` | 目前只有 fake |
+| `PAO_FAKE_QUOTA_5H`／`PAO_FAKE_QUOTA_WEEKLY` | `100`／`100` | 假額度初始值 |
+| `PAO_AGENT_LAUNCHER` | `auto` | `docker`／`local`／`auto`（Docker 開著就用 docker） |
+| `PAO_CONTAINER_RUNNER_PATH`／`PAO_LOCAL_RUNNER_PATH` | `/opt/agent-runner/dist/main.js`／`agent-runner/dist/main.js` | runner 位置 |
+| `PAO_CANCEL_GRACE_MS` | `10000` | 取消後多久強制結束 |
+| `PAO_DEV_ROUTES` | `true` | 開發用 API |
+
+## 存檔
+
+- `<資料目錄>/agent-runtime/state.json`：排隊序號、所有進行中的工作、最近 500 件結束的工作、每個 agent 的等使用者／等交付／最後結果、額度暫停（先寫暫存檔再改名；壞檔改名備份後從空的開始）
+- `<資料目錄>/companies/<id>/runs/<runId>.ndjson`：這件工作的每個事件（工作紀錄）；`.log`：runner 的 stderr 與看不懂的輸出
+- 平台重新啟動時，上次還在 `running` 的工作重新排隊（runner 已因 stdin 關閉自行取消，下次是新對話）
+
+## 映像檔
+
+`npm run docker:build-image` 先建 shared 與 agent-runner，再以專案根目錄為建置目錄（`.dockerignore` 只放行 `agent-runner`、`shared` 的 `package.json` 與 `dist/`，不會送 `.env`、`data/`、`node_modules`）。
+
+- Claude Code `@anthropic-ai/claude-code@2.1.327`（全域，`DISABLE_AUTOUPDATER=1`）；npm 11 沒有執行它的 postinstall（`allow-scripts` 警告），但 `claude --version` 在 `--network none` 的容器裡回 `2.1.327 (Claude Code)`
+- `/opt/agent-runner`：`@anthropic-ai/claude-agent-sdk@0.3.327`（含 `claude-agent-sdk-linux-x64` 原生檔）、zod、shared 的 dist、runner 的 dist
+- `procps`（取消時 pkill 用）
+
+## 驗證結果（2026-11-18，在使用者電腦上實際執行）
+
+- `npm install`、`npm run typecheck`、`npm run lint`、`npm test`、`npm run build` 全部通過（exit 0）
+- 單元／整合測試 124 個全過：shared 29、agent-runner 13、server 75、web 7。涵蓋事件格式、NDJSON 解析（亂碼、半行、太長）、假 agent 事件串（成功／失敗／需要回答／取消、stdin 關閉）、runner 程序協定、SDK 訊息與 hooks 對照（用假的 `query()`，不連網）、排隊順序（優先插隊、3 名額、暫停公司跳過）、等使用者釋放名額、等交付不佔名額、額度暫停與恢復、公司暫停與恢復、強制結束、存檔與重啟、docker exec 參數與機密處理、API 與 SSE（用真的 runner 程序跑 fake）、除錯頁
+- **實際 Docker（Docker Desktop 28.0.4，已開著）**：建映像檔成功；`docker run --network none` 確認 runner、SDK linux 原生檔、Claude Code 2.1.327、pkill 都在；容器裡用 fake 模式跑 runner 輸出合法事件
+- **實際平台**（`node server/dist/index.js`，埠 3181，資料目錄與容器前綴 `paotest` 都是測試用）：經 API 開測試公司 → 容器 running、11 個 agent 都 idle、登入方式 none
+  - 同時派 5 件 fake 工作（每步 1.5 秒）：立刻 3 件 running、2 件 queued（第 1、2 位）；全程輪詢最多同時 3 件 running
+  - 「需要使用者回答」那件 4.5 秒時變 `waiting_user`（帶問題），名額馬上給第 4 件；之後依序做完：3 件 succeeded、1 件 failed（劇本）、1 件 waiting_user
+  - `docker top` 看到容器裡同時 3 個 `node /opt/agent-runner/dist/main.js --run-id …`
+  - 再派 4 件長工作（3 跑 1 排）→ `PUT /api/dev/quota` 設 5 小時 15% → 回應即帶暫停原因「額度不足（5 小時額度剩 15%，暫停線 20%），全部暫停，等使用者恢復」；3 件變 `paused`／`quota`、名額 0、容器裡 runner 程序全部結束；暫停中新派的工作停在 queued；額度 15% 時按恢復 → `409 QUOTA_STILL_LOW`；設回 90% 後等 2.5 秒（輪詢間隔設 2 秒）仍維持暫停、沒有自動恢復；按恢復 → 被中斷的 3 件重新開始（第 2 次、新對話），再全部取消 → 容器裡沒有 runner 程序
+  - SSE（curl 錄下）：`ready` 1、`agent.status` 107、`run.event` 117、`run.updated` 38、`slots.updated` 35、`quota.updated` 2、`quota.paused` 1、`quota.resumed` 1
+  - 伺服器紀錄裡沒有 token／credential 字樣；啟動紀錄是 `docker exec -i --workdir /workspace paotest-company-realrun node /opt/agent-runner/dist/main.js --run-id …`
+  - 前端開發伺服器（5182，接 3181）在瀏覽器打開 `/agents`：即時連線、按「開始假工作」後兩個 agent 顯示工作中與工具，結束後一個閒置、一個「等你回答」帶問題
+  - 測完已刪除測試容器、volume、資料目錄，停掉自己開的後端、前端、curl；**保留** `pixel-ai-office/company-base:dev` 映像檔（之後要用；`docker rmi` 可刪）
+
+## 未實測（等登入方式決定）
+
+- Claude Agent SDK 模式（`agent-runner/src/claude.ts`）整條路：真的登入、hooks 實際觸發時機與欄位、AskUserQuestion 攔截、`NEEDS_USER_INPUT` 標記是否被遵守、取消（AbortController）、用量與費用欄位、`rate_limit_event`
+- `oauth-token-env` 與 `credentials-file-ro` 兩種登入方式在容器裡是否真的能登入；唯讀憑證檔下權杖更新
+- 真的額度讀取（見上面查證，沒有實作）
+- Claude Code 的 postinstall 沒有執行（npm 11 預設不跑）；`claude --version` 正常，但真的對話是否需要 postinstall 產生的檔案要實測
+
+## 還沒做（之後的項目）
+
+- #64 流程引擎：工作單、交接、退件、設定 `waiting_handoff`、使用者回答後自動重派
+- #67 像素畫面依 agent 狀態與工具種類畫角色動作；#68 大樓總覽的額度條、待你處理清單
+- #69 Telegram：訂閱 `quota.paused`、`waiting.user`
+- 部門的工作說明（系統提示）與工具權限（#65）；runner 已留 `appendSystemPrompt`
+- 防餓死、更細的費用統計（#70）
