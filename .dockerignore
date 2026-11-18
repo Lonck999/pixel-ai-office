@@ -1,0 +1,9 @@
+# 映像檔建置目錄是專案根目錄（docker/company-base/Dockerfile），只送需要的檔案進去：
+# 不送 node_modules、data（公司資料）、.env（機密）、.git
+*
+!agent-runner/package.json
+!agent-runner/dist/**
+!shared/package.json
+!shared/dist/**
+agent-runner/dist/**/__tests__
+shared/dist/**/__tests__

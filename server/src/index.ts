@@ -1,5 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { AgentRunManager } from './agents/agentRunManager.ts'
+import { StoreCompanyDirectory } from './agents/companyDirectory.ts'
+import { EventBus } from './agents/eventBus.ts'
+import { FakeQuotaProvider } from './agents/quota.ts'
+import { DockerExecLauncher, LocalLauncher } from './agents/runnerLauncher.ts'
+import type { RunnerLauncher } from './agents/runnerLauncher.ts'
+import { RuntimeStore } from './agents/runtimeStore.ts'
 import { buildApp } from './app.ts'
 import { CompanyService } from './companies/companyService.ts'
 import { CompanyStore } from './companies/companyStore.ts'
@@ -19,13 +26,64 @@ async function main(): Promise<void> {
   }
   const docker = new DockerManager(config.docker, execFileRunner)
   const store = new CompanyStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`))
-  const service = new CompanyService({ store, docker, template, templateDir })
+  // agent 執行層（#63）
+  const agentCfg = config.agents
+  const useDocker =
+    agentCfg.launcher === 'docker' || (agentCfg.launcher === 'auto' && config.docker.enabled)
+  const launcher: RunnerLauncher = useDocker
+    ? new DockerExecLauncher({
+        dockerBin: config.docker.bin,
+        runnerPath: agentCfg.containerRunnerPath,
+        workdir: config.docker.containerWorkspace,
+        auth: agentCfg.auth,
+        run: execFileRunner,
+      })
+    : new LocalLauncher({ runnerPath: agentCfg.localRunnerPath })
+  const bus = new EventBus()
+  let logAgent: (level: 'info' | 'warn' | 'error', message: string, data?: object) => void = (
+    level,
+    message,
+  ) => console.log(`[${level}] ${message}`)
+  const manager = new AgentRunManager({
+    directory: new StoreCompanyDirectory(store, (id) => docker.containerName(id)),
+    launcher,
+    quota: new FakeQuotaProvider({
+      fiveHour: agentCfg.fakeQuotaFiveHour,
+      weekly: agentCfg.fakeQuotaWeekly,
+    }),
+    store: new RuntimeStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`)),
+    bus,
+    settings: {
+      maxConcurrent: agentCfg.maxConcurrent,
+      quotaPausePercent: agentCfg.quotaPausePercent,
+      quotaPollMs: agentCfg.quotaPollMs,
+      cancelGraceMs: agentCfg.cancelGraceMs,
+      defaultMode: agentCfg.defaultMode,
+      auth: agentCfg.auth,
+      containerWorkspace: config.docker.containerWorkspace,
+    },
+    log: (level, message, data) => logAgent(level, message, data),
+  })
+  const service = new CompanyService({
+    store,
+    docker,
+    template,
+    templateDir,
+    hooks: {
+      beforePause: (id) => manager.pauseCompany(id),
+      afterResume: (id) => manager.resumeCompany(id),
+      beforeArchive: (id) => manager.archiveCompany(id),
+    },
+  })
   const app = buildApp({
     service,
     version: pkg.version,
     dockerEnabled: docker.enabled,
     logger: { level: config.logLevel },
+    agents: { manager, bus, devRoutes: agentCfg.devRoutes },
   })
+  logAgent = (level, message, data) => app.log[level](data ?? {}, message)
+  await manager.init()
 
   app.log.info(
     {
@@ -33,6 +91,12 @@ async function main(): Promise<void> {
       templateDir,
       docker: config.docker.enabled,
       image: config.docker.image,
+      agentLauncher: launcher.kind,
+      agentMode: agentCfg.defaultMode,
+      // 只記錄登入「方式」，不記錄任何權杖或憑證內容
+      claudeAuth: agentCfg.auth,
+      maxConcurrentAgents: agentCfg.maxConcurrent,
+      quotaPausePercent: agentCfg.quotaPausePercent,
     },
     '設定載入完成',
   )
@@ -44,6 +108,7 @@ async function main(): Promise<void> {
 
   const shutdown = async (signal: string) => {
     app.log.info(`收到 ${signal}，關閉伺服器`)
+    await manager.close()
     await app.close()
     process.exit(0)
   }

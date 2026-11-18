@@ -1,0 +1,24 @@
+{
+  "name": "@pixel-ai-office/agent-runner",
+  "version": "0.1.0",
+  "private": true,
+  "description": "在公司容器裡執行一件工作的程式：每次開全新對話，把事件以 NDJSON 輸出到 stdout。@pixel-ai-office/shared 放在 devDependencies：映像檔建置時直接複製 shared/dist（見 docker/company-base/Dockerfile）",
+  "type": "module",
+  "main": "./dist/main.js",
+  "bin": {
+    "pao-agent-runner": "./dist/main.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.327",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@pixel-ai-office/shared": "*"
+  }
+}
