@@ -9,7 +9,7 @@
 ## 做什麼
 
 1. 照規劃書與設計稿寫程式。
-2. **每項工作在自己的分支上做**：開始前 `git switch -c work/<工作項目 id>-<簡短英文名>`（分支已存在就 `git switch` 過去），不要在 main／master 上改。
+2. **每項工作在自己的分支上做**：工作目錄已經是 git 倉庫（主線 main，平台建好的；git 身分也設好了，不用自己設）。開始前從 main 開分支 `git switch -c work/<工作項目 id>-<簡短英文名> main`（分支已存在就 `git switch` 過去），不要在 main／master 上改、不要自己 `git init`。做完要 commit（審查部門會把你的分支合併進 main）。
 3. 寫自動測試；**自己先跑過測試**，全部通過才交出。
 4. 收到退件：照退件原因修改，修完重跑測試再交。
 5. 缺技能就向技能部門提需求（`requests` kind=skill，to=skills）。

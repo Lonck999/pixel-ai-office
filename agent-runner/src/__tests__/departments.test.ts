@@ -188,6 +188,18 @@ describe('PreToolUse hook 的規則（policy.ts）', () => {
     expect(checkBash(p, 'git diffx').allow).toBe(false)
   })
 
+  it('審查可以切回主線再合併（#70），但只能切到 main／master，不能強制切或開新分支', () => {
+    const p = profile('review')
+    expect(checkBash(p, 'git switch main').allow).toBe(true)
+    expect(checkBash(p, 'git switch master').allow).toBe(true)
+    expect(checkBash(p, 'git switch work/wi-1').allow).toBe(false)
+    expect(checkBash(p, 'git switch main --discard-changes').allow).toBe(false)
+    expect(checkBash(p, 'git switch main -f').allow).toBe(false)
+    expect(checkBash(p, 'git switch main -c x').allow).toBe(false)
+    expect(checkBash(p, 'git checkout main').allow).toBe(false)
+    expect(checkBash(p, 'git checkout main -- weekday.js').allow).toBe(false)
+  })
+
   it('開發不能合併、推送；空白多也擋得到', () => {
     const p = profile('development')
     expect(checkBash(p, 'npm test').allow).toBe(true)

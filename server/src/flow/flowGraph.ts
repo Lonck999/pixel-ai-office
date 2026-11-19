@@ -165,3 +165,45 @@ export function resolveRequest(
     error: `流程「${flow.id}」上節點「${fromNodeId}」沒有 ${req.kind} 的邊連到「${dept.name}」${req.agent ? `（${req.agent}）` : ''}`,
   }
 }
+
+export interface AllowedRequest {
+  kind: 'query' | 'discuss' | 'notify' | 'skill'
+  departmentId: string
+  agentId: string | null
+}
+
+/**
+ * 這一步能發哪些請求（跟 resolveRequest 同一套規則），寫進給 agent 的提示（#70：提示只說「流程圖上有連到你的部門」，
+ * agent 不知道是哪些，發了 7 次不合流程圖的請求，還有寫錯部門 id 的）。
+ */
+export function allowedRequests(
+  departments: DepartmentsFile,
+  flow: FlowConfig | undefined,
+  fromNodeId: string | null,
+): AllowedRequest[] {
+  const out: AllowedRequest[] = []
+  const seen = new Set<string>()
+  const add = (r: AllowedRequest): void => {
+    const key = `${r.kind}:${r.departmentId}:${r.agentId ?? ''}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(r)
+  }
+  if (flow && fromNodeId) {
+    for (const e of flow.edges) {
+      if (e.kind !== 'query' && e.kind !== 'discuss' && e.kind !== 'notify') continue
+      const other =
+        e.from === fromNodeId ? e.to : e.bidirectional && e.to === fromNodeId ? e.from : null
+      if (!other) continue
+      const n = findNode(flow, other)
+      if (n?.type !== 'department') continue
+      add({ kind: e.kind, departmentId: n.department, agentId: n.agent ?? null })
+    }
+  }
+  for (const d of departments.departments) {
+    if (d.permissions.reachableFromAnyDepartment) {
+      add({ kind: 'skill', departmentId: d.id, agentId: null })
+    }
+  }
+  return out
+}

@@ -664,3 +664,59 @@ describe('文件部門回報「文件與實際對不上」', () => {
     expect(c.mismatches[0]).toMatchObject({ status: 'resolved', classification: 'doc-wrong' })
   })
 })
+
+describe('整合試跑（#70）發現的問題', () => {
+  it('同一份文件的對不上還沒處理完，文件部門又回報：不重複開判斷步驟', async () => {
+    // 專案經理判斷不了 → 問使用者（還沒回答 = 還沒處理完）；文件部門之後每次更新都回報同一件事
+    const c = await toGate([
+      { department: 'documentation', stepKind: 'copy', mismatches: [MISMATCH] },
+      { department: 'pm', stepKind: 'mismatch-triage', classify: 'unclear' },
+    ])
+    expect(c.mismatches).toHaveLength(1)
+    expect(c.steps.filter((x) => x.kind === 'mismatch-triage')).toHaveLength(1)
+    expect(c.timeline.filter((t) => t.type === 'mismatch.duplicate').length).toBeGreaterThan(0)
+  })
+
+  it('回答問題後重派新的一次，問問題的那次工作收掉（不再一直掛著「等使用者」）', async () => {
+    let c = await toClose([
+      { department: 'verification', nth: 1, decision: 'question', question: '測哪個瀏覽器？' },
+    ])
+    for (let i = 0; i < 5 && c.questions.some((q) => q.status === 'open'); i++) {
+      await h.engine.answerQuestion(openQ(c).id, { answer: 'Chromium 就好' })
+      c = await settle(h, c.id)
+    }
+    expect(c.status).toBe('waiting_close_approval')
+    // 需求部門（直接問）與驗證部門（經專案經理轉）各問了一題，都回答過了
+    const asked = c.steps.filter((x) => x.runIds.length > 1)
+    expect(asked.length).toBeGreaterThan(0)
+    const runs = c.steps.flatMap((x) => x.runIds).map((id) => h.manager.peekRun(id))
+    expect(runs.filter((r) => r?.status === 'waiting_user')).toEqual([])
+    for (const s of asked) {
+      expect(h.manager.peekRun(s.runIds[0]!)?.status).toBe('cancelled')
+    }
+  })
+
+  it('結案時還沒派出的步驟直接取消，不留下永遠等著的步驟', async () => {
+    const c = await toClose()
+    const live = h.engine.getCase(c.id)
+    // 模擬「結案當下還有一件專案經理的判斷在等派出」（實測：文件對不上的判斷與修正排在後面）
+    const template = live.steps.find((x) => x.kind === 'main' && x.departmentId === 'pm')!
+    live.steps.push({
+      ...template,
+      id: `${c.id}-pending-test`,
+      kind: 'mismatch-triage',
+      flowId: null,
+      nodeId: null,
+      status: 'pending',
+      runIds: [],
+      currentRunId: null,
+    })
+    await h.engine.approveClose(c.id)
+    const after = await settle(h, c.id)
+    expect(after.status).toBe('closed')
+    expect(after.steps.find((x) => x.id === `${c.id}-pending-test`)?.status).toBe('cancelled')
+    expect(after.timeline.map((t) => t.type)).toContain('steps.dropped')
+    expect(after.steps.filter((x) => x.status === 'pending')).toEqual([])
+    expect(after.questions.filter((q) => q.status === 'open')).toEqual([])
+  })
+})

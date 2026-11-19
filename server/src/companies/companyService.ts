@@ -197,6 +197,7 @@ export class CompanyService {
       await this.dockerStep(record, async () => {
         await this.docker.create({ companyId: id, workspaceDir: this.store.workspaceDir(id) })
         await this.docker.start(id)
+        return this.initWorkspaceRepo(record)
       })
       await this.emit(record, 'created')
       return record
@@ -270,7 +271,7 @@ export class CompanyService {
     })
   }
 
-  private async ensureRunning(record: CompanyRecord): Promise<void> {
+  private async ensureRunning(record: CompanyRecord): Promise<string | null> {
     let state = await this.docker.status(record.id)
     if (state === 'missing' || state === 'not-created') {
       await this.docker.create({
@@ -280,15 +281,31 @@ export class CompanyService {
       state = 'created'
     }
     if (state !== 'running') await this.docker.start(record.id)
+    return this.initWorkspaceRepo(record)
   }
 
-  /** 執行 docker 動作；失敗不讓整個請求失敗，而是把錯誤記在 container.lastError */
-  private async dockerStep(record: CompanyRecord, fn: () => Promise<void>): Promise<void> {
+  /**
+   * 工作區初始化成 git 倉庫（main＋初始提交，#70）；已經是倉庫就不動。
+   * 失敗不讓開公司／恢復失敗（容器照常用），回傳原因記在 container.lastError
+   */
+  private async initWorkspaceRepo(record: CompanyRecord): Promise<string | null> {
+    const r = await this.docker.initWorkspaceRepo(record.id)
+    return r.ok ? null : `工作區沒有初始化成 git 倉庫：${r.result}`
+  }
+
+  /**
+   * 執行 docker 動作；失敗不讓整個請求失敗，而是把錯誤記在 container.lastError。
+   * fn 回傳字串 = 容器正常但有警告（例如工作區 git 倉庫沒初始化），也記在 lastError
+   */
+  private async dockerStep(
+    record: CompanyRecord,
+    fn: () => Promise<string | null | void>,
+  ): Promise<void> {
     if (this.docker.enabled) {
       try {
-        await fn()
+        const warning = await fn()
         record.container.state = await this.docker.status(record.id)
-        record.container.lastError = null
+        record.container.lastError = typeof warning === 'string' ? warning : null
       } catch (err) {
         if (!(err instanceof DockerError) && !(err instanceof MountSecurityError)) throw err
         record.container.state = 'error'

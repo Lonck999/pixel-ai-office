@@ -10,6 +10,10 @@ export class FakeDocker {
   volumes = new Set<string>()
   images = new Set<string>(['pixel-ai-office/company-base:dev'])
   daemonDown = false
+  /** docker exec 的呼叫（#70 初始化工作區 git 倉庫） */
+  execs: string[][] = []
+  /** true = docker exec 一律失敗 */
+  execFails = false
 
   private ok(stdout = ''): CommandResult {
     return { code: 0, stdout, stderr: '' }
@@ -74,6 +78,17 @@ export class FakeDocker {
     if (cmd === 'container' && sub === 'inspect') {
       if (!target) return this.fail(`Error: No such object: ${last}`)
       return this.ok(`${target.state}\n`)
+    }
+    if (cmd === 'exec') {
+      // 初始化工作區 git 倉庫（#70）等：容器要存在而且在跑
+      const name = args.find((a) => this.containers.has(a)) ?? ''
+      const c = this.containers.get(name)
+      if (!c) return this.fail(`Error response from daemon: No such container: ${name}`)
+      if (c.state !== 'running')
+        return this.fail(`Error response from daemon: container ${name} is not running`)
+      if (this.execFails) return this.fail('fatal: could not create work tree dir')
+      this.execs.push(args)
+      return this.ok('created\n')
     }
     return this.fail(`fake docker 不認得：${args.join(' ')}`)
   }
