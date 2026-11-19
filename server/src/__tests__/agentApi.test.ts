@@ -71,6 +71,7 @@ beforeEach(async () => {
     template: await loadCompanyConfigDir(templateDir),
     templateDir,
     generateId: () => 'c-api',
+    bus,
     hooks: {
       beforePause: (id) => manager.pauseCompany(id),
       afterResume: (id) => manager.resumeCompany(id),
@@ -303,5 +304,60 @@ describe('agent API（真的 runner 程序，fake 模式）', () => {
       ]),
     )
     expect(text).toMatch(/"type":"tool.started"/)
+  })
+
+  it('SSE：暫停／恢復／改優先／封存公司都推 company.updated／company.archived（帶完整公司資料）', async () => {
+    await app.listen({ host: '127.0.0.1', port: 0 })
+    const addr = app.server.address()
+    if (addr === null || typeof addr === 'string') throw new Error('沒有位址')
+    const controller = new AbortController()
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/agents/stream`, {
+      signal: controller.signal,
+    })
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let text = ''
+    const events: Array<{
+      type: string
+      change?: string
+      company: { id: string; status: string; priority: boolean }
+    }> = []
+    const read = (async () => {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        text += decoder.decode(value, { stream: true })
+        const blocks = text.split('\n\n')
+        text = blocks.pop() ?? ''
+        for (const b of blocks) {
+          const ev = /^event: (.+)$/m.exec(b)?.[1]
+          const data = /^data: (.+)$/m.exec(b)?.[1]
+          if (ev === 'ready')
+            events.push({ type: 'ready', company: { id: '', status: '', priority: false } })
+          if (data && (ev === 'company.updated' || ev === 'company.archived'))
+            events.push(JSON.parse(data))
+        }
+        if (events.some((e) => e.type === 'company.archived')) break
+      }
+    })()
+    await waitFor(() => expect(events.some((e) => e.type === 'ready')).toBe(true))
+    await app.inject({ method: 'POST', url: '/api/companies/c-api/pause' })
+    await app.inject({ method: 'POST', url: '/api/companies/c-api/resume' })
+    await app.inject({
+      method: 'PUT',
+      url: '/api/companies/c-api/priority',
+      payload: { priority: true },
+    })
+    await app.inject({ method: 'DELETE', url: '/api/companies/c-api' })
+    await Promise.race([read, new Promise((resolve) => setTimeout(resolve, 5000))])
+    controller.abort()
+    const got = events.filter((e) => e.type !== 'ready')
+    expect(got.map((e) => `${e.type}:${e.change ?? ''}:${e.company.status}`)).toEqual([
+      'company.updated:paused:paused',
+      'company.updated:resumed:active',
+      'company.updated:priority:active',
+      'company.archived::archived',
+    ])
+    expect(got[2]?.company).toMatchObject({ id: 'c-api', priority: true })
   })
 })

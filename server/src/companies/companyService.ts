@@ -11,11 +11,13 @@ import {
 } from '@pixel-ai-office/shared'
 import type {
   CompanyAction,
+  CompanyChange,
   CompanyConfig,
   CompanyRecord,
   ContainerState,
   CreateCompanyRequest,
   OfficeLayoutResponse,
+  PlatformEvent,
 } from '@pixel-ai-office/shared'
 import { z } from 'zod'
 import { DockerError, MountSecurityError } from '../docker/dockerManager.ts'
@@ -48,6 +50,11 @@ export interface CompanyServiceOptions {
   generateId?: () => string
   /** 公司狀態改變前後要通知誰（agent 執行層：暫停前先讓正在跑的 agent 結束） */
   hooks?: CompanyLifecycleHooks
+  /**
+   * 公司改了就發事件（company.updated／company.archived，經 SSE 推給所有分頁）。
+   * 所有改公司的入口（REST API、之後的 Telegram 指令…）都經過 CompanyService，所以只在這裡發
+   */
+  bus?: { publish: (event: PlatformEvent) => unknown }
 }
 
 export interface CompanyLifecycleHooks {
@@ -75,6 +82,7 @@ export class CompanyService {
   private readonly now: () => Date
   private readonly generateId: () => string
   private readonly hooks: CompanyLifecycleHooks
+  private readonly bus: CompanyServiceOptions['bus']
   private queue: Promise<unknown> = Promise.resolve()
 
   constructor(options: CompanyServiceOptions) {
@@ -85,6 +93,22 @@ export class CompanyService {
     this.now = options.now ?? (() => new Date())
     this.generateId = options.generateId ?? (() => `c-${randomBytes(4).toString('hex')}`)
     this.hooks = options.hooks ?? {}
+    this.bus = options.bus
+  }
+
+  /** 發公司改變的事件；發不出去（訂閱者壞掉）不影響操作本身 */
+  private async emit(record: CompanyRecord, change: CompanyChange | 'archived'): Promise<void> {
+    if (!this.bus) return
+    try {
+      const company = await this.withLiveState(record)
+      this.bus.publish(
+        change === 'archived'
+          ? { type: 'company.archived', company }
+          : { type: 'company.updated', change, company },
+      )
+    } catch {
+      // 事件只是通知，畫面重連時會重抓公司清單
+    }
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -174,6 +198,7 @@ export class CompanyService {
         await this.docker.create({ companyId: id, workspaceDir: this.store.workspaceDir(id) })
         await this.docker.start(id)
       })
+      await this.emit(record, 'created')
       return record
     })
   }
@@ -206,6 +231,10 @@ export class CompanyService {
         record.status = 'archived'
         await this.dockerStep(record, () => this.docker.remove(id))
       }
+      await this.emit(
+        record,
+        action === 'pause' ? 'paused' : action === 'resume' ? 'resumed' : 'archived',
+      )
       return record
     })
   }
@@ -235,6 +264,7 @@ export class CompanyService {
         record.updatedAt = this.now().toISOString()
         await this.store.save(record)
         await this.hooks.afterPriorityChange?.(id)
+        await this.emit(record, 'priority')
       }
       return this.withLiveState(record)
     })

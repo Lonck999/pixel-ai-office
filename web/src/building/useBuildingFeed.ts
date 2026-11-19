@@ -6,6 +6,8 @@ import { getInbox } from '@/api/cases'
 import { CASE_EVENT_TYPES } from '@/api/cases'
 import { applyBuildingSnapshot, emptyBuildingFeed, reduceBuilding } from './buildingFeed'
 import type { BuildingFeedState } from './buildingFeed'
+import { COMPANY_EVENT_TYPES, isCompanyEvent } from './companyEvents'
+import type { CompanyEvent } from './companyEvents'
 
 /** 大樓總覽聽的 SSE 事件（不聽 run.event：工作細節大樓用不到） */
 export const BUILDING_EVENT_TYPES: PlatformEvent['type'][] = [
@@ -14,6 +16,7 @@ export const BUILDING_EVENT_TYPES: PlatformEvent['type'][] = [
   'quota.paused',
   'quota.resumed',
   'slots.updated',
+  ...COMPANY_EVENT_TYPES,
   ...CASE_EVENT_TYPES,
 ]
 
@@ -28,7 +31,11 @@ export function reconnectDelay(attempt: number): number {
  * - EventSource 自己會重連；但後端重開時如果回了錯誤，瀏覽器會放棄（readyState = CLOSED），
  *   這時由這裡關掉重開，間隔越來越長
  */
-export function useBuildingFeed(options: { companyIds: () => string[] }) {
+export function useBuildingFeed(options: {
+  companyIds: () => string[]
+  /** 收到 company.updated／company.archived（公司清單要馬上換掉那一筆） */
+  onCompany?: (e: CompanyEvent) => void
+}) {
   const state = shallowRef<BuildingFeedState>(emptyBuildingFeed())
   const connected = ref(false)
   const error = ref<string | null>(null)
@@ -60,6 +67,7 @@ export function useBuildingFeed(options: { companyIds: () => string[] }) {
 
   function apply(e: PlatformEvent): void {
     state.value = reduceBuilding(state.value, e)
+    if (isCompanyEvent(e)) options.onCompany?.(e)
   }
 
   function scheduleReconnect(): void {

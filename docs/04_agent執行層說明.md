@@ -192,7 +192,7 @@ SDK 0.3.327 的型別（`node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts` �
 | `GET /api/runs/:runId/events` | 這件工作的完整事件 |
 | `POST /api/runs/:runId/cancel` | 取消（排隊中、暫停中、等使用者 → 直接取消；執行中 → 優雅取消） |
 | `GET /api/quota`、`POST /api/quota/resume` | 額度狀態、額度暫停後恢復 |
-| `GET /api/agents/stream` | SSE 即時事件：`ready`、`agent.status`、`run.updated`、`run.event`、`slots.updated`、`quota.updated`、`quota.paused`、`quota.resumed`；每 15 秒心跳 |
+| `GET /api/agents/stream` | SSE 即時事件：`ready`、`agent.status`、`run.updated`、`run.event`、`slots.updated`、`quota.updated`、`quota.paused`、`quota.resumed`、`company.updated`、`company.archived`（公司改變，見 `10_大樓總覽說明.md`「即時更新」）；每 15 秒心跳 |
 | `PUT /api/dev/quota` | 開發用：設假額度 `{ fiveHourRemainingPercent, weeklyRemainingPercent }`，設完馬上檢查（只有 fake） |
 | `POST /api/dev/quota/rate-limit` | 開發用：送合成的 `rate_limit` 事件 `{ status, window?, utilization?, resetsAt? }`，收完馬上檢查（只有 claude-events） |
 | `POST /api/dev/companies/:id/departments/:d/agents/:a/waiting-handoff`、`.../idle` | 開發用：設定等交付／閒置（#64 之前） |

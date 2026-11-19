@@ -11,6 +11,7 @@ import {
 } from './agentEvent.ts'
 import { fakeResultSpecSchema } from './handoff.ts'
 import { flowPlatformEventSchemas } from './flowCase.ts'
+import { companyRecordSchema } from '../api.ts'
 
 /**
  * 平台這一層的 agent 狀態、工作（run）、排隊與額度（#63）。
@@ -251,6 +252,10 @@ export interface QuotaStatus {
 
 /* ───────── 平台事件（SSE 送給畫面） ───────── */
 
+/** company.updated 的 change：created = 開新公司、paused／resumed = 暫停／恢復、priority = 改優先 */
+export const COMPANY_CHANGES = ['created', 'paused', 'resumed', 'priority'] as const
+export type CompanyChange = (typeof COMPANY_CHANGES)[number]
+
 export const platformEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('agent.status'), agent: agentStatusSchema }).strict(),
   z.object({ type: z.literal('run.updated'), run: agentRunSchema }).strict(),
@@ -276,6 +281,19 @@ export const platformEventSchema = z.discriminatedUnion('type', [
       queued: z.number().int().min(0),
     })
     .strict(),
+  /**
+   * 公司改變（開公司、暫停、恢復、改優先）：帶完整的公司資料，畫面直接換掉那一筆。
+   * 不管是哪個分頁、API 或其他入口改的都會發（CompanyService 統一發）
+   */
+  z
+    .object({
+      type: z.literal('company.updated'),
+      change: z.enum(COMPANY_CHANGES),
+      company: companyRecordSchema,
+    })
+    .strict(),
+  /** 公司被結束（封存）：畫面拿掉這一層；company 是封存後的資料（status = archived） */
+  z.object({ type: z.literal('company.archived'), company: companyRecordSchema }).strict(),
   // 流程引擎（#64）：案件、交接單、問題、確認關卡、每日提醒
   ...flowPlatformEventSchemas,
 ])
