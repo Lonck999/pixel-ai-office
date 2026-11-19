@@ -61,6 +61,8 @@ export function worktreeFor(workItemId: string): { path: string; branch: string 
 
 export interface MergeCheck {
   merged: boolean
+  /** merged = 在 main 上；not-merged = 有新提交但還沒合併；no-commits = 工作分支沒有新提交；missing = 分支不見；error = 檢查失敗 */
+  kind: 'merged' | 'not-merged' | 'no-commits' | 'missing' | 'error'
   /** 工作分支最新的 commit */
   commit: string | null
   /** 沒合併的原因（給退件用）；合併了是說明 */
@@ -232,7 +234,7 @@ export class WorkspaceGit implements WorkspaceGitApi {
 
   /** 工作分支有沒有合併進 main（而且工作分支有新的提交） */
   checkMerged(companyId: string, wt: WorkItemWorktree): Promise<MergeCheck> {
-    return this.serial(companyId, async () => {
+    return this.serial<MergeCheck>(companyId, async () => {
       const tip = await this.git(companyId, [
         'rev-parse',
         '--verify',
@@ -240,29 +242,42 @@ export class WorkspaceGit implements WorkspaceGitApi {
         `refs/heads/${wt.branch}`,
       ])
       if (tip.code !== 0) {
-        return { merged: false, commit: null, reason: `找不到工作分支 ${wt.branch}` }
+        return {
+          merged: false,
+          kind: 'missing',
+          commit: null,
+          reason: `找不到工作分支 ${wt.branch}`,
+        }
       }
       const commit = tip.stdout.trim()
       if (wt.base && commit === wt.base) {
         return {
           merged: false,
+          kind: 'no-commits',
           commit,
           reason: `工作分支 ${wt.branch} 沒有任何新的提交（開發的改動沒有 commit？）`,
         }
       }
       const anc = await this.git(companyId, ['merge-base', '--is-ancestor', commit, 'main'])
       if (anc.code === 0) {
-        return { merged: true, commit, reason: `${wt.branch}（${commit.slice(0, 7)}）已在 main 上` }
+        return {
+          merged: true,
+          kind: 'merged',
+          commit,
+          reason: `${wt.branch}（${commit.slice(0, 7)}）已在 main 上`,
+        }
       }
       if (anc.code === 1) {
         return {
           merged: false,
+          kind: 'not-merged',
           commit,
           reason: `工作分支 ${wt.branch}（${commit.slice(0, 7)}）還沒合併進 main（平台用 git merge-base --is-ancestor 檢查）`,
         }
       }
       return {
         merged: false,
+        kind: 'error',
         commit,
         reason: `檢查合併失敗：${(anc.stderr || anc.stdout).trim().slice(0, 300)}`,
       }

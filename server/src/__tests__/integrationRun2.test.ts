@@ -21,6 +21,8 @@ class FakeGit implements WorkspaceGitApi {
   mergeAfter = new Map<string, number>()
   private mergeChecks = new Map<string, number>()
   ensureFails: string | null = null
+  /** 這些分支第一次檢查時「沒有新提交」 */
+  noCommitsOnce = new Set<string>()
 
   async ensureWorktree(companyId: string, workItemId: string) {
     this.calls.push(`ensure ${workItemId}`)
@@ -44,11 +46,25 @@ class FakeGit implements WorkspaceGitApi {
     const n = (this.mergeChecks.get(wt.branch) ?? 0) + 1
     this.mergeChecks.set(wt.branch, n)
     this.calls.push(`check ${wt.branch}`)
+    if (this.noCommitsOnce.delete(wt.branch)) {
+      return {
+        merged: false,
+        kind: 'no-commits',
+        commit: 'base0000',
+        reason: `工作分支 ${wt.branch} 沒有任何新的提交`,
+      }
+    }
     const need = this.mergeAfter.get(wt.branch) ?? 1
     return n >= need
-      ? { merged: true, commit: `tip-${wt.branch}`, reason: `${wt.branch} 已在 main 上` }
+      ? {
+          merged: true,
+          kind: 'merged',
+          commit: `tip-${wt.branch}`,
+          reason: `${wt.branch} 已在 main 上`,
+        }
       : {
           merged: false,
+          kind: 'not-merged',
           commit: `tip-${wt.branch}`,
           reason: `工作分支 ${wt.branch} 還沒合併進 main`,
         }
@@ -213,6 +229,21 @@ describe('審查通過一定要真的合併進 main', () => {
     const redo = c.steps.filter((s) => s.workItemId === 'wi-1' && s.nodeId === 'review').at(-1)!
     const inputs = redo.inputHandoffIds.map((id) => c.handoffs.find((x) => x.id === id)?.kind)
     expect(inputs).toEqual(expect.arrayContaining(['handoff', 'reject']))
+  })
+
+  it('工作分支根本沒有新提交（開發沒 commit）：退回開發，從驗證重走', async () => {
+    const git = new FakeGit()
+    git.noCommitsOnce.add('work/wi-1')
+    h = await setup(git)
+    const c = await toClose(h)
+    expect(c.status).toBe('waiting_close_approval')
+    expect(nodePath(c, 'wi-1')).toEqual(['dev', 'verify', 'review', 'dev', 'verify', 'review'])
+    const back = c.handoffs.find(
+      (x) => x.kind === 'reject' && x.from.kind === 'platform' && x.workItemId === 'wi-1',
+    )
+    expect(back?.to.departmentId).toBe('development')
+    expect(back?.rejectReason).toContain('沒有任何新的提交')
+    expect(back?.rejectReason).toContain('commit 到 work/wi-1')
   })
 
   it('一直沒合併：第 3 次退件就停下來找使用者（照退件上限的規則）', async () => {

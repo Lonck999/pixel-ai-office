@@ -1258,10 +1258,11 @@ export class FlowEngine {
     }
     // 審查通過：平台確認工作分支真的合併進 main，沒有就退回審查重做（算一次退件）
     if (await this.rejectUnmerged(c, cfg, step, run, d)) return
-    // 文件與驗證結果進版控：這次工作目錄裡的 docs/、verification/ 由平台 commit
-    await this.commitOutputs(c, cfg, step, run, d)
     this.handleDeliverable(c, cfg, step, run, d)
     this.afterDeliverable(c, cfg, step, run, d)
+    // 文件與驗證結果進版控：這次工作目錄裡的 docs/、verification/ 由平台 commit
+    // （放在 afterDeliverable 後面：平台替文件部門寫的交接文件也要一起進去；下一關在這之後才派出）
+    await this.commitOutputs(c, cfg, step, run, d)
   }
 
   /* ───────── 公司工作區的 git（#70 第二次試跑） ───────── */
@@ -1309,11 +1310,18 @@ export class FlowEngine {
     }
     if (!flow || node?.type !== 'department') return false
     const branch = item.worktree.branch
-    const reason = `審查交了「通過」，但${check.reason}。請在主線工作樹（${this.o.git.pathOf(null)}，一直在 main 上）執行 git merge --no-ff ${branch}，再交一次；合併有衝突就 decision=reject 退回開發`
+    // 工作分支根本沒有新提交：審查合併不了，退回開發（審查的退件邊）把改動 commit 上去
+    const rejectEdge = outEdges(flow, node.id, 'reject')[0]
+    const devNode = rejectEdge ? findNode(flow, rejectEdge.to) : undefined
+    const toDev = check.kind === 'no-commits' && devNode?.type === 'department'
+    const target = toDev && devNode?.type === 'department' ? devNode : node
+    const reason = toDev
+      ? `審查交了「通過」，但${check.reason}。開發要在 ${this.o.git.pathOf(item.worktree.path)} 把改動 commit 到 ${branch}，再交給驗證、審查`
+      : `審查交了「通過」，但${check.reason}。請在主線工作樹（${this.o.git.pathOf(null)}，一直在 main 上）執行 git merge --no-ff ${branch}，再交一次；合併有衝突就 decision=reject 退回開發`
     const h = this.addHandoff(c, {
       kind: 'reject',
       from: PLATFORM,
-      to: this.nodeParty(node),
+      to: this.nodeParty(target),
       decision: 'reject',
       done: '平台檢查審查通過的工作分支有沒有合併進 main：沒有',
       rejectReason: reason,
@@ -1327,6 +1335,11 @@ export class FlowEngine {
       runId: run.id,
       handoffId: h.id,
     })
+    if (toDev) {
+      this.copyToDocs(c, cfg, h)
+      this.sendBack(c, cfg, flow, target, step.workItemId, h, reason)
+      return true
+    }
     const again = this.sendBack(c, cfg, flow, node, step.workItemId, h, reason)
     // 重做的審查也要看到原本收到的交接單（驗證報告等）
     again.inputHandoffIds = [
