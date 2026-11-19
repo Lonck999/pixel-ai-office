@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "default",
-  "name": "預設素材包（MetroCity 角色＋Kenney 家具＋自製地板、螢幕、貓）",
+  "name": "預設素材包（MetroCity 角色＋Kenney 家具＋自製地板、螢幕、貓、大樓）",
   "tileSize": 16,
   "credits": "見 /assets/CREDITS.md",
   "images": {
@@ -18,7 +18,8 @@
     "tiles": "original/tiles.png",
     "monitor": "original/monitor.png",
     "cat": "original/cat.png",
-    "catBed": "original/cat-bed.png"
+    "catBed": "original/cat-bed.png",
+    "building": "original/building.png"
   },
   "sprites": {
     "floor.wood": { "image": "tiles", "x": 0, "y": 0, "w": 16, "h": 16 },
@@ -48,7 +49,36 @@
     "counter.sink": { "image": "kenney", "x": 136, "y": 204, "w": 16, "h": 16 },
     "stove": { "image": "kenney", "x": 238, "y": 238, "w": 16, "h": 16 },
     "plant.a": { "image": "kenney", "x": 272, "y": 0, "w": 16, "h": 16 },
-    "plant.b": { "image": "kenney", "x": 289, "y": 0, "w": 16, "h": 16 }
+    "plant.b": { "image": "kenney", "x": 289, "y": 0, "w": 16, "h": 16 },
+    "building.facade": { "image": "building", "x": 0, "y": 0, "w": 16, "h": 24 },
+    "building.pillar.left": { "image": "building", "x": 16, "y": 0, "w": 16, "h": 24 },
+    "building.pillar.right": { "image": "building", "x": 32, "y": 0, "w": 16, "h": 24 },
+    "building.window.off": { "image": "building", "x": 48, "y": 0, "w": 16, "h": 24 },
+    "building.window.lit1": { "image": "building", "x": 64, "y": 0, "w": 16, "h": 24 },
+    "building.window.lit2": { "image": "building", "x": 80, "y": 0, "w": 16, "h": 24 },
+    "building.window.soft": { "image": "building", "x": 96, "y": 0, "w": 16, "h": 24 },
+    "building.window.blinds": { "image": "building", "x": 112, "y": 0, "w": 16, "h": 24 },
+    "building.lobby.glass": { "image": "building", "x": 0, "y": 24, "w": 16, "h": 24 },
+    "building.lobby.door": { "image": "building", "x": 16, "y": 24, "w": 16, "h": 24 },
+    "building.lobby.pillar.left": { "image": "building", "x": 32, "y": 24, "w": 16, "h": 24 },
+    "building.lobby.pillar.right": { "image": "building", "x": 48, "y": 24, "w": 16, "h": 24 },
+    "building.sign.left": { "image": "building", "x": 64, "y": 24, "w": 16, "h": 24 },
+    "building.sign.mid": { "image": "building", "x": 80, "y": 24, "w": 16, "h": 24 },
+    "building.sign.right": { "image": "building", "x": 96, "y": 24, "w": 16, "h": 24 },
+    "building.roof.left": { "image": "building", "x": 0, "y": 48, "w": 16, "h": 16 },
+    "building.roof.mid": { "image": "building", "x": 16, "y": 48, "w": 16, "h": 16 },
+    "building.roof.right": { "image": "building", "x": 32, "y": 48, "w": 16, "h": 16 },
+    "building.roof.antenna": { "image": "building", "x": 48, "y": 48, "w": 16, "h": 16 },
+    "building.roof.tank": { "image": "building", "x": 64, "y": 48, "w": 16, "h": 16 },
+    "building.sidewalk": { "image": "building", "x": 80, "y": 48, "w": 16, "h": 16 },
+    "building.street": { "image": "building", "x": 96, "y": 48, "w": 16, "h": 16 },
+    "building.street.line": { "image": "building", "x": 112, "y": 48, "w": 16, "h": 16 },
+    "building.alert1": { "image": "building", "x": 0, "y": 64, "w": 16, "h": 16 },
+    "building.alert2": { "image": "building", "x": 16, "y": 64, "w": 16, "h": 16 },
+    "building.pause": { "image": "building", "x": 32, "y": 64, "w": 16, "h": 16 },
+    "building.star": { "image": "building", "x": 48, "y": 64, "w": 16, "h": 16 },
+    "building.cloud": { "image": "building", "x": 64, "y": 64, "w": 32, "h": 12 },
+    "building.queue": { "image": "building", "x": 96, "y": 64, "w": 16, "h": 16 }
   },
   "roles": {
     "floorDepartment": ["floor.wood"],
@@ -188,6 +218,41 @@
       "walk": { "fps": 6, "row": 0, "col": 0, "count": 2 },
       "sit": { "fps": 2, "row": 0, "col": 2, "count": 2 },
       "sleep": { "fps": 1, "row": 0, "col": 4, "count": 2 }
+    }
+  },
+  "building": {
+    "cellWidth": 16,
+    "floorHeight": 24,
+    "roofHeight": 16,
+    "groundHeight": 16,
+    "roles": {
+      "facade": ["building.facade"],
+      "pillarLeft": ["building.pillar.left"],
+      "pillarRight": ["building.pillar.right"],
+      "windowOff": ["building.window.off"],
+      "windowLit": ["building.window.lit1", "building.window.lit2"],
+      "windowSoft": ["building.window.soft"],
+      "windowBlinds": ["building.window.blinds"],
+      "lobby": ["building.lobby.glass"],
+      "lobbyDoor": ["building.lobby.door"],
+      "lobbyPillarLeft": ["building.lobby.pillar.left"],
+      "lobbyPillarRight": ["building.lobby.pillar.right"],
+      "signLeft": ["building.sign.left"],
+      "signMid": ["building.sign.mid"],
+      "signRight": ["building.sign.right"],
+      "roofLeft": ["building.roof.left"],
+      "roofMid": ["building.roof.mid"],
+      "roofRight": ["building.roof.right"],
+      "roofProps": ["building.roof.antenna", "building.roof.tank"],
+      "sidewalk": ["building.sidewalk"],
+      "street": ["building.street"],
+      "streetLine": ["building.street.line"],
+      "streetProps": ["plant.a", "plant.b"],
+      "alert": ["building.alert1", "building.alert2"],
+      "pauseIcon": ["building.pause"],
+      "priorityIcon": ["building.star"],
+      "queueIcon": ["building.queue"],
+      "cloud": ["building.cloud"]
     }
   }
 }

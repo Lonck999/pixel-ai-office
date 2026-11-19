@@ -1,10 +1,17 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import CompaniesView from '@/views/CompaniesView.vue'
+import BuildingView from '@/views/BuildingView.vue'
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
-    { path: '/', name: 'companies', component: CompaniesView },
+    // 大樓總覽（#67）：首頁。一層一家公司、窗戶亮燈、驚嘆號；?pack=<id> 換素材包
+    { path: '/', name: 'building', component: BuildingView },
+    // 公司清單（#62 的簡單表格，保留）
+    {
+      path: '/companies',
+      name: 'companies',
+      component: () => import('@/views/CompaniesView.vue'),
+    },
     // agent 狀態除錯頁（#63）
     { path: '/agents', name: 'agents', component: () => import('@/views/AgentsView.vue') },
     // 案件除錯頁（#64）：開案、時間軸、回答問題、確認規劃、結案

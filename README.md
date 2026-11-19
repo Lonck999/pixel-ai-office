@@ -12,6 +12,8 @@
 
 第一版開發項目 5「單層辦公室畫面」（分支 `feat/office-view`）：`/companies/<公司 id>/office` 用 Canvas 2D 畫一家公司的像素辦公室，每個 agent 一個角色，依即時狀態動作（工作中回座位、等交付轉椅子、等你回答冒「!」、閒置閒晃逗貓、排隊、暫停）；滑過提示、點擊面板、無障礙清單；素材經過可替換的素材包（預設 MetroCity＋Kenney 的 CC0 素材與自製圖，來源見 `web/public/assets/CREDITS.md`）。網址加 `?demo=30` 是 30 個假 agent 的示範模式、`?stats=1` 顯示 fps。說明見 `docs/07_辦公室畫面說明.md`。
 
+第一版開發項目 6「大樓總覽」（分支 `feat/building-overview`）：首頁 `/` 是像素大樓，一層一家公司，窗戶亮燈 = 有人在忙、冒「!」= 在等你，另有暫停與排隊標示；滑過看各層狀態、點一層進辦公室；旁邊是跨公司的「待你處理」清單（連到回答的地方）、5 小時與每週額度條（20% 暫停線、暫停橫幅與恢復）、名額 x／3；可在首頁開新公司、暫停／恢復、設為優先、結束公司（新增 `PUT /api/companies/:id/priority`）。原本的公司表格在 `/companies`。說明見 `docs/10_大樓總覽說明.md`。
+
 ## 需要的環境
 
 - Node.js 24（見 `.nvmrc`），npm 11
@@ -43,7 +45,7 @@ docs/                   需求、流程圖、時程、研究報告、骨架說�
 shared/                 前後端共用：設定檔格式（zod schema）、跨檔驗證、API 型別、agent 事件格式
 agent-runner/           在公司容器裡跑一件工作的程式（fake 模式／Claude Agent SDK 模式）
 server/                 後端（Fastify）：設定、設定檔載入、公司狀態存檔、Docker 容器管理、agent 執行層、流程引擎、REST API
-web/                    前端（Vue 3 + Pinia + Vue Router，create-vue 建立）；辦公室畫面在 web/src/office/，素材包在 web/public/assets/packs/
+web/                    前端（Vue 3 + Pinia + Vue Router，create-vue 建立）；辦公室畫面在 web/src/office/，大樓總覽在 web/src/building/，素材包在 web/public/assets/packs/
 data/                   執行時產生的平台資料（公司狀態、工作區；不進版控，位置可用 PAO_DATA_DIR 改）
 ```
 
