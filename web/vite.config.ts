@@ -10,7 +10,12 @@ export default defineConfig(({ mode }) => {
   // PAO_WEB_NO_DOTENV=1：完全不讀 .env（測試、建置、驗證時不碰放機密的檔案）
   const rootDir = fileURLToPath(new URL('..', import.meta.url))
   const skipDotenv = process.env.PAO_WEB_NO_DOTENV === '1'
-  const env = { ...(skipDotenv ? {} : loadEnv(mode, rootDir, 'PAO_')), ...process.env }
+  // 只取前端開發伺服器真的用到的兩個設定，.env 裡的 token 等機密不會進到這裡
+  const fromFile = skipDotenv ? {} : loadEnv(mode, rootDir, 'PAO_')
+  const picked = Object.fromEntries(
+    ['PAO_API_TARGET', 'PAO_WEB_PORT'].flatMap((k) => (fromFile[k] ? [[k, fromFile[k]]] : [])),
+  )
+  const env = { ...picked, ...process.env }
   const apiTarget = env.PAO_API_TARGET || 'http://127.0.0.1:3170'
   // 預設 5180：避開使用者其他專案常用的 5173／5174／5179
   const port = Number(env.PAO_WEB_PORT || 5180)
