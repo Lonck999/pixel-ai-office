@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import type { AgentListResponse, AgentStatus } from '@pixel-ai-office/shared'
+import type { AgentListResponse, AgentStatus, QuotaStatus } from '@pixel-ai-office/shared'
 import AgentsView from '../views/AgentsView.vue'
 import { useAgentsStore } from '../stores/agents'
 
@@ -30,11 +30,11 @@ function agent(over: Partial<AgentStatus> = {}): AgentStatus {
   }
 }
 
-function listResponse(agents: AgentStatus[]): AgentListResponse {
+function listResponse(agents: AgentStatus[], quota?: QuotaStatus): AgentListResponse {
   return {
     agents,
     slots: { used: 1, max: 3, queued: 1 },
-    quota: {
+    quota: quota ?? {
       snapshot: {
         source: 'fake',
         fiveHour: { remainingPercent: 80, resetsAt: null },
@@ -56,6 +56,34 @@ function json(body: unknown, status = 200): Response {
   })
 }
 
+/** 2026-11-19 實測收到的 rate_limit（每週用了 88%，1795082400 = 11/19 18:00 台灣時間）＋合成的 Opus 已達上限 */
+const REAL_QUOTA: QuotaStatus = {
+  provider: 'claude-events',
+  snapshot: {
+    source: 'claude-events',
+    fiveHour: null,
+    weekly: {
+      remainingPercent: 12,
+      resetsAt: new Date(1795082400 * 1000).toISOString(),
+      status: 'allowed_warning',
+      updatedAt: '2026-11-19T04:00:00.000Z',
+    },
+    others: [
+      {
+        id: 'seven_day_opus',
+        remainingPercent: 60,
+        resetsAt: null,
+        status: 'rejected',
+        updatedAt: '2026-11-19T04:00:00.000Z',
+      },
+    ],
+    lastEventAt: '2026-11-19T04:00:00.000Z',
+    updatedAt: '2026-11-19T04:00:00.000Z',
+  },
+  pauseAtPercent: 20,
+  paused: null,
+}
+
 let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>
 
 beforeEach(() => {
@@ -69,11 +97,14 @@ afterEach(() => {
 })
 
 /** 依網址回應：公司清單與 agent 清單 */
-function route(agents: AgentStatus[]) {
+function route(agents: AgentStatus[], quota?: QuotaStatus) {
   fetchMock.mockImplementation(async (input, init) => {
     const url = String(input)
     if (url === '/api/companies') return json({ companies: [] })
-    if (url === '/api/agents') return json(listResponse(agents))
+    if (url === '/api/agents') return json(listResponse(agents, quota))
+    if (url === '/api/dev/quota/rate-limit' && init?.method === 'POST') {
+      return json({ quota: REAL_QUOTA })
+    }
     if (url.endsWith('/runs') && init?.method === 'POST') return json({ run: { id: 'r-1' } }, 202)
     return json({ error: { code: 'NOT_FOUND', message: '沒有' } }, 404)
   })
@@ -112,7 +143,62 @@ describe('AgentsView', () => {
     expect(rows[2]?.text()).toContain('要手機版嗎？')
     expect(rows[3]?.text()).toContain('Edit（typing）')
     expect(wrapper.find('[data-test="slots"]').text()).toBe('1 / 3')
-    expect(wrapper.find('[data-test="quota"]').text()).toContain('5 小時剩 80%')
+    const q = wrapper.find('[data-test="quota"]').text()
+    expect(q).toContain('額度來源：假')
+    expect(q).toContain('5 小時額度：剩 80%')
+    expect(q).toContain('每週額度：剩 90%')
+    // 假額度才有「設定假額度」，沒有合成 rate_limit 的表單
+    expect(wrapper.find('[data-test="rate-limit-form"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('設定假額度')
+  })
+
+  it('真的額度（claude-events）還沒有資料：來源未知＋「還沒有額度資料（跑過一次才會知道）」', async () => {
+    route([agent()], {
+      provider: 'claude-events',
+      snapshot: {
+        source: 'claude-events',
+        fiveHour: null,
+        weekly: null,
+        others: [],
+        lastEventAt: null,
+        updatedAt: T,
+      },
+      pauseAtPercent: 20,
+      paused: null,
+    })
+    const wrapper = mount(AgentsView)
+    await flushPromises()
+    const q = wrapper.find('[data-test="quota"]').text()
+    expect(q).toContain('額度來源：未知')
+    expect(q).toContain('還沒有額度資料（跑過一次才會知道）')
+    expect(q).toContain('5 小時額度：不知道')
+    expect(wrapper.text()).not.toContain('設定假額度')
+  })
+
+  it('真的額度：列出各額度、重置時間（台灣時間）、最後更新；可送合成 rate_limit 事件', async () => {
+    route([agent()], REAL_QUOTA)
+    const wrapper = mount(AgentsView)
+    await flushPromises()
+    const q = wrapper.find('[data-test="quota"]').text()
+    expect(q).toContain('額度來源：實際')
+    expect(q).toContain('最後更新 11/19 12:00')
+    expect(wrapper.find('[data-quota="weekly"]').text()).toContain('每週額度：剩 12%')
+    expect(wrapper.find('[data-quota="weekly"]').text()).toContain('快到上限')
+    expect(wrapper.find('[data-quota="weekly"]').text()).toContain('11/19 18:00 重置（台灣時間）')
+    expect(wrapper.find('[data-quota="seven_day_opus"]').text()).toContain(
+      '每週 Opus 額度：已達上限',
+    )
+    const form = wrapper.find('[data-test="rate-limit-form"]')
+    expect(form.exists()).toBe(true)
+    await form.find('select[name="rlStatus"]').setValue('rejected')
+    await form.trigger('submit')
+    await flushPromises()
+    const call = fetchMock.mock.calls.find(([u]) => String(u) === '/api/dev/quota/rate-limit')
+    expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({
+      status: 'rejected',
+      window: 'seven_day',
+      utilization: 0.88,
+    })
   })
 
   it('按「開始假工作」送 fake 模式與選的結果', async () => {

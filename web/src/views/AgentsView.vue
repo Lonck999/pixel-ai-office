@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import type { AgentStatus, FakeOutcome } from '@pixel-ai-office/shared'
+import { quotaBars, quotaExtraRows, quotaSourceInfo } from '@/building/quota'
 import { useAgentsStore } from '@/stores/agents'
 import { useCompaniesStore } from '@/stores/companies'
 
@@ -11,6 +12,23 @@ const prompt = ref('寫一份交付說明（假工作）')
 const outcome = ref<FakeOutcome>('success')
 const fiveHour = ref(100)
 const weekly = ref(100)
+// 開發用：送合成的 rate_limit 事件（額度來源是 claude-events 時）
+const rlWindow = ref<'five_hour' | 'seven_day'>('seven_day')
+const rlUsed = ref(88)
+const rlStatus = ref<'allowed' | 'allowed_warning' | 'rejected'>('allowed_warning')
+
+const quotaSource = computed(() => quotaSourceInfo(store.quota))
+const quotaRows = computed(() => [
+  ...quotaBars(store.quota).map((b) => ({
+    id: b.key,
+    label: b.label,
+    text: b.text,
+    statusText: b.statusText,
+    resetsText: b.resetsText,
+  })),
+  ...quotaExtraRows(store.quota),
+])
+const provider = computed(() => store.quota?.provider ?? store.quota?.snapshot?.source ?? null)
 
 const stateText: Record<AgentStatus['state'], string> = {
   idle: '閒置',
@@ -63,6 +81,17 @@ async function applyQuota(): Promise<void> {
   await store.setQuota(Number(fiveHour.value), Number(weekly.value))
 }
 
+async function sendRateLimit(): Promise<void> {
+  // 重置時間先放 7 天（5 小時額度放 5 小時）後，只是開發測試用
+  const hours = rlWindow.value === 'five_hour' ? 5 : 24 * 7
+  await store.injectRateLimit({
+    status: rlStatus.value,
+    window: rlWindow.value,
+    utilization: Math.min(100, Math.max(0, Number(rlUsed.value))) / 100,
+    resetsAt: Math.floor(Date.now() / 1000) + hours * 3600,
+  })
+}
+
 onMounted(async () => {
   void companies.load()
   store.connect()
@@ -92,17 +121,48 @@ onUnmounted(() => {
         名額：<strong data-test="slots">{{ store.slots.used }} / {{ store.slots.max }}</strong>
         在跑・排隊 {{ store.slots.queued }} 件
       </div>
-      <div v-if="store.quota?.snapshot" data-test="quota">
-        額度（{{ store.quota.snapshot.source }}）：5 小時剩
-        {{ store.quota.snapshot.fiveHour?.remainingPercent ?? '?' }}%、每週剩
-        {{ store.quota.snapshot.weekly?.remainingPercent ?? '?' }}%（{{
-          store.quota.pauseAtPercent
-        }}% 以下全部暫停）
+      <div data-test="quota">
+        額度來源：<strong data-test="quota-source">{{ quotaSource.label }}</strong>
+        <span v-if="provider">（{{ provider }}）</span>
+        <span v-if="quotaSource.updatedText">・最後更新 {{ quotaSource.updatedText }}</span>
+        ・{{ store.quota?.pauseAtPercent ?? 20 }}% 以下全部暫停
+        <ul class="quota-rows">
+          <li v-for="r in quotaRows" :key="r.id" :data-quota="r.id">
+            {{ r.label }}：{{ r.text }}
+            <span v-if="r.statusText && r.statusText !== r.text">（{{ r.statusText }}）</span>
+            <span v-if="r.resetsText">・{{ r.resetsText }} 重置（台灣時間）</span>
+          </li>
+        </ul>
+        <p v-if="quotaSource.note" class="sub" data-test="quota-note">{{ quotaSource.note }}</p>
       </div>
-      <form class="row" @submit.prevent="applyQuota">
+      <form v-if="provider === 'fake'" class="row" @submit.prevent="applyQuota">
         <label>5 小時 % <input v-model.number="fiveHour" type="number" min="0" max="100" /></label>
         <label>每週 % <input v-model.number="weekly" type="number" min="0" max="100" /></label>
         <button type="submit">設定假額度</button>
+      </form>
+      <form
+        v-else-if="provider === 'claude-events'"
+        class="row"
+        data-test="rate-limit-form"
+        @submit.prevent="sendRateLimit"
+      >
+        <label>
+          額度
+          <select v-model="rlWindow" name="rlWindow">
+            <option value="five_hour">5 小時</option>
+            <option value="seven_day">每週</option>
+          </select>
+        </label>
+        <label>已用 % <input v-model.number="rlUsed" type="number" min="0" max="100" /></label>
+        <label>
+          狀態
+          <select v-model="rlStatus" name="rlStatus">
+            <option value="allowed">allowed</option>
+            <option value="allowed_warning">allowed_warning</option>
+            <option value="rejected">rejected（已達上限）</option>
+          </select>
+        </label>
+        <button type="submit">送合成 rate_limit 事件（開發用）</button>
       </form>
       <p v-if="store.quota?.paused" class="error" role="status" data-test="quota-paused">
         {{ store.quota.paused.reason }}

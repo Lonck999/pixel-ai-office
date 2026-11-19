@@ -4,6 +4,7 @@ import type {
   AgentEvent,
   AgentStatus,
   FakeOutcome,
+  InjectRateLimitRequest,
   PlatformEvent,
   QuotaStatus,
   SlotsInfo,
@@ -188,6 +189,15 @@ export const useAgentsStore = defineStore('agents', () => {
     }
   }
 
+  async function injectRateLimit(body: InjectRateLimitRequest): Promise<void> {
+    error.value = null
+    try {
+      quota.value = await api.injectRateLimit(body)
+    } catch (err) {
+      fail(err)
+    }
+  }
+
   async function resumeQuota(): Promise<void> {
     error.value = null
     try {
@@ -214,6 +224,7 @@ export const useAgentsStore = defineStore('agents', () => {
     startFake,
     cancel,
     setQuota,
+    injectRateLimit,
     resumeQuota,
   }
 })
