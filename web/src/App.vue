@@ -6,7 +6,8 @@ import { RouterLink, RouterView } from 'vue-router'
   <header class="app-header">
     <strong>像素辦公室 AI 工作平台</strong>
     <nav>
-      <RouterLink to="/">公司清單</RouterLink>
+      <RouterLink to="/">大樓總覽</RouterLink>
+      <RouterLink to="/companies">公司清單</RouterLink>
       <RouterLink to="/agents">agent 狀態（除錯）</RouterLink>
       <RouterLink to="/cases">案件（除錯）</RouterLink>
     </nav>

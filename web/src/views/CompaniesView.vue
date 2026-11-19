@@ -3,7 +3,7 @@ import { onMounted, ref } from 'vue'
 import type { CompanyStatus, ContainerState } from '@pixel-ai-office/shared'
 import { useCompaniesStore } from '@/stores/companies'
 
-// 第一版的簡單公司清單；像素大樓總覽是 #68
+// 第一版的簡單公司清單（/companies）；像素大樓總覽在首頁（#67）
 const store = useCompaniesStore()
 const newName = ref('')
 const newPriority = ref(false)
