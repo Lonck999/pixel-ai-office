@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import type { AgentStatus, FakeOutcome } from '@pixel-ai-office/shared'
 import { agentQuotaPauseLabel, quotaBars, quotaExtraRows, quotaSourceInfo } from '@/building/quota'
+import NightModePanel from '@/components/NightModePanel.vue'
 import { useAgentsStore } from '@/stores/agents'
 import { useCompaniesStore } from '@/stores/companies'
 
@@ -127,7 +128,10 @@ onUnmounted(() => {
         額度來源：<strong data-test="quota-source">{{ quotaSource.label }}</strong>
         <span v-if="provider">（{{ provider }}）</span>
         <span v-if="quotaSource.updatedText">・最後更新 {{ quotaSource.updatedText }}</span>
-        ・{{ store.quota?.pauseAtPercent ?? 20 }}% 以下全部暫停
+        <template v-if="store.quota?.nightRules">
+          ・夜間規則：5 小時額度用完才停、每週額度 {{ store.quota?.pauseAtPercent ?? 20 }}% 以下暫停
+        </template>
+        <template v-else>・{{ store.quota?.pauseAtPercent ?? 20 }}% 以下全部暫停</template>
         <ul class="quota-rows">
           <li v-for="r in quotaRows" :key="r.id" :data-quota="r.id">
             {{ r.label }}：{{ r.text }}
@@ -171,6 +175,8 @@ onUnmounted(() => {
         <button type="button" @click="store.resumeQuota()">恢復</button>
       </p>
     </section>
+
+    <NightModePanel :pause-at-percent="store.quota?.pauseAtPercent ?? 20" />
 
     <section class="panel row">
       <label>工作內容 <input v-model="prompt" name="prompt" size="40" /></label>
