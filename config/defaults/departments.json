@@ -506,7 +506,9 @@
       "tools": ["shell:container", "browser:automation", "docs:read"],
       "toolProfile": "verification",
       "prompt": "prompts/verification.md",
-      "permissions": {},
+      "permissions": {
+        "verifiesSkills": true
+      },
       "deliverableFormat": "verification-report"
     },
     {
@@ -525,7 +527,8 @@
       "toolProfile": "review",
       "prompt": "prompts/review.md",
       "permissions": {
-        "canMerge": true
+        "canMerge": true,
+        "reviewsSkills": true
       },
       "deliverableFormat": "review-notes"
     },

@@ -17,6 +17,7 @@ import { DockerManager } from './docker/dockerManager.ts'
 import { CaseStore } from './flow/caseStore.ts'
 import { StoreFlowDirectory } from './flow/flowDirectory.ts'
 import { FlowEngine } from './flow/flowEngine.ts'
+import { attachLibrary, createLibrary } from './library/index.ts'
 
 async function main(): Promise<void> {
   const config = loadServerConfig()
@@ -43,6 +44,20 @@ async function main(): Promise<void> {
       })
     : new LocalLauncher({ runnerPath: agentCfg.localRunnerPath })
   const bus = new EventBus()
+  const runtime = new RuntimeStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`))
+  // 技能庫、研究索引、文件、平台設定（#69）：要在流程引擎之前建立
+  const library = createLibrary({
+    dataDir: config.dataDir,
+    bus,
+    workspaceDirOf: (id) => store.workspaceDir(id),
+    mountTarget: config.docker.skills?.target ?? '/opt/skills',
+    initialSettings: {
+      logRetentionDays: config.library.logRetentionDays,
+      billingMode: config.library.billingMode,
+    },
+    onWarn: (msg) => console.warn(`[警告] ${msg}`),
+  })
+  await library.init()
   let logAgent: (level: 'info' | 'warn' | 'error', message: string, data?: object) => void = (
     level,
     message,
@@ -54,7 +69,7 @@ async function main(): Promise<void> {
       fiveHour: agentCfg.fakeQuotaFiveHour,
       weekly: agentCfg.fakeQuotaWeekly,
     }),
-    store: new RuntimeStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`)),
+    store: runtime,
     bus,
     settings: {
       maxConcurrent: agentCfg.maxConcurrent,
@@ -86,7 +101,28 @@ async function main(): Promise<void> {
     store: new CaseStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`)),
     settings: { ...config.flow, mode: agentCfg.defaultMode },
     log: (level, message, data) => logAgent(level, message, data),
+    skills: library.skills,
+    research: library.research,
+    documents: library.documents,
   })
+  // 用量（聽事件）與工作紀錄：要在 agent 執行層 init 之前接上，重新排隊的工作用量才不會漏
+  const companyNames = new Map<string, string>()
+  const refreshNames = async () => {
+    for (const c of await store.list()) companyNames.set(c.id, c.name)
+  }
+  await refreshNames()
+  setInterval(() => void refreshNames().catch(() => undefined), 10_000).unref()
+  const attached = attachLibrary(library, {
+    dataDir: config.dataDir,
+    bus,
+    engine,
+    manager,
+    runtime,
+    companyName: (id) => companyNames.get(id) ?? null,
+    timeZone: config.library.timeZone,
+    onWarn: (msg) => console.warn(`[警告] ${msg}`),
+  })
+  await attached.usage.init()
   const app = buildApp({
     service,
     version: pkg.version,
@@ -94,11 +130,22 @@ async function main(): Promise<void> {
     logger: { level: config.logLevel },
     agents: { manager, bus, devRoutes: agentCfg.devRoutes },
     flow: { engine, devRoutes: agentCfg.devRoutes },
+    library: {
+      engine,
+      skills: library.skills,
+      skillsMounted: config.docker.skills !== null && config.docker.skills !== undefined,
+      research: library.research,
+      documents: library.documents,
+      records: attached.records,
+      usage: attached.usage,
+      settings: library.settings,
+    },
   })
   logAgent = (level, message, data) => app.log[level](data ?? {}, message)
   await manager.init()
   // 流程引擎要在 agent 執行層之後啟動：重新啟動時接續上次的案件
   await engine.init()
+  attached.records.startRetention()
 
   app.log.info(
     {
@@ -113,6 +160,10 @@ async function main(): Promise<void> {
       maxConcurrentAgents: agentCfg.maxConcurrent,
       quotaPausePercent: agentCfg.quotaPausePercent,
       flow: config.flow,
+      skillsMount: config.docker.skills
+        ? { source: config.docker.skills.dir, target: config.docker.skills.target, readonly: true }
+        : null,
+      library: config.library,
     },
     '設定載入完成',
   )
@@ -126,6 +177,9 @@ async function main(): Promise<void> {
     app.log.info(`收到 ${signal}，關閉伺服器`)
     await engine.close()
     await manager.close()
+    attached.records.stop()
+    await library.flush()
+    await attached.usage.flush()
     await app.close()
     process.exit(0)
   }

@@ -2,6 +2,8 @@ import { z } from 'zod'
 import { idSchema } from './common.ts'
 import {
   HANDOFF_DECISIONS,
+  fakeReusedReportSchema,
+  fakeSkillSpecSchema,
   MISMATCH_CLASSIFICATIONS,
   REQUEST_KINDS,
   deliverableSectionSchema,
@@ -141,6 +143,9 @@ export type WorkItem = z.infer<typeof workItemSchema>
  * - change-impact：需求變更，案件負責部門（專案經理）評估影響
  * - mismatch-triage：文件與實際對不上，案件負責部門判斷是文件錯還是實作錯
  * - doc-fix：文件部門照專案經理的判斷修正文件
+ * - skill-review：技能草稿送審查部門（檢查危險或可疑的指令，#69）
+ * - skill-verify：技能送驗證部門實際用一次（#69）
+ * - skill-revise：審查或驗證不過，技能部門修改後重送（#69）
  */
 export const STEP_KINDS = [
   'main',
@@ -150,6 +155,9 @@ export const STEP_KINDS = [
   'change-impact',
   'mismatch-triage',
   'doc-fix',
+  'skill-review',
+  'skill-verify',
+  'skill-revise',
 ] as const
 export type StepKind = (typeof STEP_KINDS)[number]
 
@@ -199,6 +207,9 @@ export const flowStepSchema = z
     mismatchId: z.string().nullable().default(null),
     /** 改派後的第一次：提示裡帶這個工作項目完整的交接歷史（不只最近幾份） */
     fullHistory: z.boolean().default(false),
+    /** 技能流程（#69）：這一步處理的是哪個技能、哪一版（技能需求單、審查、驗證、修改） */
+    skillId: idSchema.nullable().default(null),
+    skillVersion: z.string().max(60).nullable().default(null),
     createdAt: iso,
     updatedAt: iso,
   })
@@ -278,8 +289,11 @@ export const caseQuestionSchema = z
   .strict()
 export type CaseQuestion = z.infer<typeof caseQuestionSchema>
 
-/** 確認關卡：plan = 規劃書確認（userGate）；close = 結案確認；change = 需求變更（看過影響評估才改） */
-export const GATE_KINDS = ['plan', 'close', 'change'] as const
+/**
+ * 確認關卡：plan = 規劃書確認（userGate）；close = 結案確認；change = 需求變更（看過影響評估才改）；
+ * skill = 外來技能過了審查與驗證，等使用者點頭才放進共用技能庫（#69）
+ */
+export const GATE_KINDS = ['plan', 'close', 'change', 'skill'] as const
 export const GATE_STATUSES = ['open', 'approved', 'returned', 'cancelled'] as const
 export const caseGateSchema = z
   .object({
@@ -299,6 +313,9 @@ export const caseGateSchema = z
     auto: z.boolean(),
     /** change 關卡：對應的變更單 */
     changeRequestId: z.string().nullable().default(null),
+    /** skill 關卡：哪個技能、哪一版（POST /api/skills/:skillId/approve｜reject） */
+    skillId: idSchema.nullable().default(null),
+    skillVersion: z.string().max(60).nullable().default(null),
     /** 給使用者看的說明（例如影響評估摘要） */
     detail: text(8000).nullable().default(null),
     createdAt: iso,
@@ -503,6 +520,12 @@ export const fakeRuleSchema = z
     mismatches: z.array(mismatchReportSchema).max(20).optional(),
     /** 案件負責部門判斷文件對不上（stepKind: mismatch-triage）；不填 = doc-wrong */
     classify: z.enum(MISMATCH_CLASSIFICATIONS).optional(),
+    /** 技能部門這次交出的技能（#69；配 department 是技能部門）；不填 = 自己寫的示範技能 */
+    skill: fakeSkillSpecSchema.optional(),
+    /** 資料蒐集部：引用共用研究索引裡其他公司的報告（平台幫假 agent 填 reusedReports） */
+    reuseReports: z.boolean().optional(),
+    /** 資料蒐集部：直接指定 reusedReports（測試引用不存在或過期的報告用） */
+    reusedReports: z.array(fakeReusedReportSchema).max(20).optional(),
   })
   .strict()
 export type FakeRule = z.infer<typeof fakeRuleSchema>
@@ -661,6 +684,26 @@ export const flowPlatformEventSchemas = [
       text: z.string(),
       /** 第幾次提醒 */
       count: z.number().int().min(1),
+      at: iso,
+    })
+    .strict(),
+  /** 共用技能庫的技能狀態改變（#69：草稿、審查中、驗證中、等你點頭、已放進技能庫、沒通過） */
+  z
+    .object({
+      type: z.literal('skill.updated'),
+      skillId: idSchema,
+      version: z.string(),
+      status: z.string(),
+      at: iso,
+    })
+    .strict(),
+  /** 文件部門交出新的交接文件與白話摘要（#69） */
+  z
+    .object({
+      type: z.literal('documents.updated'),
+      companyId: idSchema,
+      caseId: z.string(),
+      version: z.number().int().min(1),
       at: iso,
     })
     .strict(),

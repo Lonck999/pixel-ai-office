@@ -124,6 +124,10 @@ export const departmentPermissionsSchema = z
      * 使用者中途改需求時由它更新需求文件
      */
     maintainsRequirements: z.boolean().default(false),
+    /** 審查技能部門交來的技能（#69：檢查危險或可疑的指令；預設是審查部門） */
+    reviewsSkills: z.boolean().default(false),
+    /** 驗證技能部門交來的技能（#69：照著實際做一次；預設是驗證部門） */
+    verifiesSkills: z.boolean().default(false),
   })
   .strict()
 export type DepartmentPermissions = z.infer<typeof departmentPermissionsSchema>
@@ -149,6 +153,8 @@ export const departmentSchema = z
       receivesAllDeliverables: false,
       canMerge: false,
       maintainsRequirements: false,
+      reviewsSkills: false,
+      verifiesSkills: false,
     }),
     /** 交出的格式，對應 deliverableFormats 的 id */
     deliverableFormat: idSchema,

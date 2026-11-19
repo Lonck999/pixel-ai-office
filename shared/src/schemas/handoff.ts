@@ -182,6 +182,33 @@ export function checkPlanForGate(d: Pick<Deliverable, 'options' | 'workItems'>):
 
 /* ───────── 假 agent 的交付劇本（fake 模式） ───────── */
 
+/** 假劇本：技能部門交出的技能（#69） */
+export const fakeSkillSpecSchema = z
+  .object({
+    id: idSchema,
+    name: z.string().trim().min(1).max(200).optional(),
+    origin: z.enum(['internal', 'external']).default('internal'),
+    sourceUrl: z.url({ protocol: /^https?$/ }).optional(),
+    license: z.string().trim().min(1).max(200).optional(),
+    version: z.string().trim().min(1).max(50).optional(),
+    whenToUse: z.string().trim().min(1).max(4000).optional(),
+    steps: z.array(z.string().trim().min(1).max(4000)).min(1).max(50).optional(),
+  })
+  .strict()
+export type FakeSkillSpec = z.infer<typeof fakeSkillSpecSchema>
+
+/** 假劇本：資料蒐集部直接指定的 reusedReports（格式同 research-report 的 reusedReports） */
+export const fakeReusedReportSchema = z
+  .object({
+    companyId: idSchema,
+    ref: z.string().trim().min(1).max(500),
+    kind: z.enum(['tech', 'product']),
+    reportDate: z.iso.date(),
+    usedAt: z.iso.date(),
+    rechecked: z.boolean(),
+  })
+  .strict()
+
 /**
  * 平台送給假 agent 的「這次要交出什麼」：流程引擎依案件的假劇本決定 decision 等，
  * 假 agent 照部門的交付格式產生一份像樣的交付（composeFakeDeliverable）。
@@ -214,6 +241,10 @@ export const fakeResultSpecSchema = z
     classification: z.enum(MISMATCH_CLASSIFICATIONS).optional(),
     /** agent 的職能標籤（資料蒐集部用來分需求／技術比較） */
     agentSkill: idSchema.optional(),
+    /** 技能部門交出的技能（#69） */
+    skill: fakeSkillSpecSchema.optional(),
+    /** 資料蒐集部引用的其他公司報告（#69；平台從共用研究索引填） */
+    reusedReports: z.array(fakeReusedReportSchema).max(20).optional(),
   })
   .strict()
 export type FakeResultSpec = z.infer<typeof fakeResultSpecSchema>
@@ -342,6 +373,7 @@ export function composeFakeDetails(
         it.publishedAt = today
       }
       if (!tech) d.costAndLicense = []
+      if (spec.reusedReports) d.reusedReports = spec.reusedReports
       return d
     }
     case 'plan': {
@@ -354,8 +386,24 @@ export function composeFakeDetails(
     case 'design-spec':
       return ex('design-spec')
     case 'skill': {
+      // 技能部門交出的是草稿：審查、驗證、使用者點頭由平台照流程跑完才放進技能庫（#69）
       const d = ex('skill')
+      const sk = spec.skill
       d.updatedAt = today
+      if (sk) {
+        d.skillId = sk.id
+        d.name = sk.name ?? sk.id
+        d.origin = sk.origin
+        d.sourceUrl = sk.sourceUrl ?? (sk.origin === 'external' ? 'https://example.com/skills' : null)
+        d.license = sk.license ?? null
+        d.version = sk.version ?? '1.0.0'
+        if (sk.whenToUse) d.whenToUse = sk.whenToUse
+        if (sk.steps) d.steps = sk.steps
+      }
+      d.review = 'pending'
+      d.verification = 'pending'
+      d.userApproval = d.origin === 'external' ? 'pending' : 'not-needed'
+      d.inLibrary = false
       return d
     }
     case 'change-note': {

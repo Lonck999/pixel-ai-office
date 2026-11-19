@@ -37,6 +37,7 @@ const KIND_NAMES: Record<Handoff['kind'], string> = {
   mismatch: '文件與實際對不上',
 }
 
+
 function party(p: Handoff['from'], deptName: (id: string) => string): string {
   if (p.kind === 'user') return '使用者'
   if (p.kind === 'platform') return '平台'
@@ -76,6 +77,8 @@ export interface PromptInput {
   task: string
   deptName: (id: string) => string
   canContactUser: boolean
+  /** 平台另外附的段落（#69：共用技能庫清單、其他公司的研究報告），放在「規則」前面 */
+  extraSections?: string[]
 }
 
 export function buildPrompt(p: PromptInput): string {
@@ -101,6 +104,7 @@ export function buildPrompt(p: PromptInput): string {
     `## 你要交出的格式：${format?.name ?? dept.deliverableFormat}`,
     (format?.sections ?? ['做了什麼', '還缺什麼', '要注意什麼']).map((s) => `- ${s}`).join('\n'),
     '',
+    ...(p.extraSections ?? []).flatMap((x) => [x, '']),
     '## 規則',
     p.canContactUser
       ? '- 你可以直接問使用者，但一次只問一題；等回答時先做不用等答案的部分'

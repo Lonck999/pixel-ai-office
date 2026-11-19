@@ -25,6 +25,11 @@ export interface DockerSettings {
   containerHome: string
   /** 容器裡的工作區位置 */
   containerWorkspace: string
+  /**
+   * 共用技能庫（#69）：skills/published 以唯讀方式掛到容器的 target（預設 /opt/skills）；
+   * null = 不掛（PAO_SKILLS_MOUNT=false）
+   */
+  skills?: { dir: string; root: string; target: string } | null
 }
 
 /**
@@ -75,6 +80,16 @@ export interface FlowSettings {
   tickMs: number
 }
 
+/** 技能庫、文件、紀錄、用量（#69）的設定 */
+export interface LibrarySettings {
+  /** 工作紀錄保留天數的初始值（null = 全部保留）；之後以平台設定檔為準 */
+  logRetentionDays: number | null
+  /** 計費方式初始值：subscription（只看用量）或 api（看估算金額） */
+  billingMode: 'subscription' | 'api'
+  /** 用量「每天」以哪個時區算 */
+  timeZone: string
+}
+
 export interface ServerConfig {
   host: string
   port: number
@@ -88,6 +103,7 @@ export interface ServerConfig {
   docker: DockerSettings
   agents: AgentSettings
   flow: FlowSettings
+  library: LibrarySettings
 }
 
 /** 專案根目錄：server/src 或 server/dist 的上兩層 */
@@ -181,6 +197,7 @@ export const DEFAULTS = {
   flowStuckMinutes: PLATFORM_RULES.stuckMinutesBeforeEscalate,
   flowReminderHours: 24,
   flowTickMs: 60_000,
+  skillsMountTarget: '/opt/skills',
 } as const
 
 export function loadServerConfig(
@@ -212,6 +229,19 @@ export function loadServerConfig(
       'PAO_CLAUDE_AUTH=credentials-file-ro 時，PAO_CLAUDE_CREDENTIALS_FILE 不能是 none',
     )
   }
+  const dataDir = expandPath(env.PAO_DATA_DIR?.trim() || DEFAULTS.dataDir, home)
+  const skillsTarget = env.PAO_SKILLS_MOUNT_TARGET?.trim() || DEFAULTS.skillsMountTarget
+  if (!/^\/[a-z0-9/_-]+$/.test(skillsTarget) || skillsTarget.includes('..')) {
+    throw new ConfigError(`PAO_SKILLS_MOUNT_TARGET 要是容器裡的絕對路徑，目前是「${skillsTarget}」`)
+  }
+  const skills = parseBool(env.PAO_SKILLS_MOUNT, true, 'PAO_SKILLS_MOUNT')
+    ? {
+        root: resolve(dataDir, 'skills'),
+        dir: resolve(dataDir, 'skills', 'published'),
+        target: skillsTarget,
+      }
+    : null
+  const retention = env.PAO_LOG_RETENTION_DAYS?.trim()
   const namePrefix = env.PAO_DOCKER_NAME_PREFIX?.trim() || DEFAULTS.dockerNamePrefix
   if (!/^[a-z][a-z0-9-]{0,20}$/.test(namePrefix)) {
     throw new ConfigError(
@@ -221,7 +251,7 @@ export function loadServerConfig(
   return {
     host,
     port: parsePort(env.PAO_PORT, DEFAULTS.port),
-    dataDir: expandPath(env.PAO_DATA_DIR?.trim() || DEFAULTS.dataDir, home),
+    dataDir,
     configDir: expandPath(env.PAO_CONFIG_DIR?.trim() || DEFAULTS.configDir, home),
     templateName: env.PAO_TEMPLATE?.trim() || DEFAULTS.templateName,
     logLevel: env.PAO_LOG_LEVEL?.trim() || DEFAULTS.logLevel,
@@ -233,6 +263,7 @@ export function loadServerConfig(
       credentialsFile,
       containerHome: env.PAO_CONTAINER_HOME?.trim() || DEFAULTS.containerHome,
       containerWorkspace: env.PAO_CONTAINER_WORKSPACE?.trim() || DEFAULTS.containerWorkspace,
+      skills,
     },
     agents: {
       defaultMode: parseEnum(
@@ -320,6 +351,19 @@ export function loadServerConfig(
         200,
         3_600_000,
       ),
+    },
+    library: {
+      logRetentionDays:
+        retention === undefined || retention === '' || retention === '0'
+          ? null
+          : parseIntIn(retention, 0, 'PAO_LOG_RETENTION_DAYS', 1, 3650),
+      billingMode: parseEnum(
+        env.PAO_BILLING_MODE,
+        ['subscription', 'api'] as const,
+        'subscription',
+        'PAO_BILLING_MODE',
+      ),
+      timeZone: env.PAO_TIMEZONE?.trim() || 'Asia/Taipei',
     },
   }
 }
