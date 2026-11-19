@@ -51,7 +51,9 @@ const roster = computed<RosterAgent[]>(() =>
   })),
 )
 
-const items = computed(() => listItems(feed.state.value, departmentOrder.value, deptName))
+const items = computed(() =>
+  listItems(feed.state.value, departmentOrder.value, deptName, feed.quotaPause.value),
+)
 
 const counts = computed(() => {
   const c: Partial<Record<AgentState, number>> = {}
@@ -62,7 +64,9 @@ const counts = computed(() => {
 })
 
 const tooltip = computed(() =>
-  hover.value.agentId ? tooltipInfo(feed.state.value, hover.value.agentId, deptName) : null,
+  hover.value.agentId
+    ? tooltipInfo(feed.state.value, hover.value.agentId, deptName, feed.quotaPause.value)
+    : null,
 )
 
 const selected = computed(() =>
@@ -213,7 +217,7 @@ onUnmounted(() => {
         v-if="selected"
         class="panel"
         :agent="selected"
-        :state-text="stateTextOf(selected, deptName)"
+        :state-text="stateTextOf(selected, deptName, feed.quotaPause.value)"
         :color="departmentColor(selected.departmentId)"
         :work="currentWork(feed.state.value, selected.agentId)"
         :events="feed.state.value.events[selected.agentId] ?? []"

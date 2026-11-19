@@ -239,4 +239,59 @@ describe('AgentsView', () => {
     expect(paused.text()).toContain('額度不足')
     expect(paused.find('button').text()).toBe('恢復')
   })
+
+  it('agent 的額度暫停標籤：目前的暫停是已達上限寫「額度已達上限（重置 …）」，否則「額度不足」', async () => {
+    const snapshot = {
+      source: 'claude-events' as const,
+      fiveHour: null,
+      // 1795082400 = 11/19 18:00 台灣時間
+      weekly: { remainingPercent: 0, resetsAt: new Date(1795082400 * 1000).toISOString() },
+      updatedAt: '2026-11-19T04:00:00.000Z',
+    }
+    const pausedAgent = agent({ state: 'paused', pausedReason: 'quota', runId: 'r-1' })
+    route([pausedAgent], {
+      provider: 'claude-events',
+      snapshot,
+      pauseAtPercent: 20,
+      paused: {
+        reason: '每週額度剩 12%',
+        windows: ['weekly'],
+        hardLimit: [],
+        at: T,
+        snapshot,
+        interruptedRunIds: [],
+      },
+    })
+    const wrapper = mount(AgentsView)
+    await flushPromises()
+    const row = () => wrapper.find('tbody tr').text()
+    expect(row()).toContain('額度不足')
+    expect(row()).not.toContain('已達上限')
+    // 暫停中又收到已達上限（後端更新暫停紀錄並再推 quota.paused）→ 標籤馬上改
+    useAgentsStore().apply({
+      type: 'quota.paused',
+      pause: {
+        reason: '每週額度已達上限',
+        windows: ['weekly'],
+        hardLimit: ['weekly'],
+        at: T,
+        snapshot,
+        interruptedRunIds: [],
+      },
+    })
+    await flushPromises()
+    expect(row()).toContain('額度已達上限（重置 每週額度 11/19 18:00（台灣時間））')
+    expect(row()).not.toContain('額度不足')
+    // 公司暫停的 agent 不受影響
+    useAgentsStore().apply({
+      type: 'agent.status',
+      agent: agent({
+        state: 'paused',
+        pausedReason: 'company',
+        updatedAt: '2026-11-18T01:00:00.000Z',
+      }),
+    })
+    await flushPromises()
+    expect(row()).toContain('公司暫停')
+  })
 })

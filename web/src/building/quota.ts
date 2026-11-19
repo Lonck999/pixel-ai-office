@@ -4,7 +4,7 @@ import {
   quotaResetsText,
   quotaWindowLabel,
 } from '@pixel-ai-office/shared'
-import type { QuotaLimitStatus, QuotaStatus } from '@pixel-ai-office/shared'
+import type { QuotaLimitStatus, QuotaPause, QuotaStatus } from '@pixel-ai-office/shared'
 
 /**
  * 額度條的數字（純函式）。額度來源由後端決定（fake 假額度，或 claude-events 真的額度，見 docs/04），
@@ -183,4 +183,17 @@ export function quotaPauseText(quota: QuotaStatus | null): string | null {
   }
   const names = p.windows.map((w) => (w === 'fiveHour' ? '5 小時' : '每週')).join('、')
   return `${names || ''}額度剩 ${quota?.pauseAtPercent ?? 20}% 以下，所有 agent 已暫停。額度回升後按「恢復」才會繼續。`
+}
+
+/**
+ * 一個 agent 因額度暫停時的標籤（/agents 除錯頁、辦公室角色提示與側邊面板共用）。
+ * 目前的暫停有已達上限（SDK rejected，暫停紀錄的 hardLimit 不是空的）→「額度已達上限（重置 …）」；
+ * 其他（剩 % 以下暫停、或還不知道暫停紀錄）→「額度不足」。
+ */
+export function agentQuotaPauseLabel(
+  pause: Pick<QuotaPause, 'hardLimit' | 'snapshot'> | null | undefined,
+): string {
+  if (!pause || (pause.hardLimit ?? []).length === 0) return '額度不足'
+  const resets = quotaResetsText(pause)
+  return resets ? `額度已達上限（重置 ${resets}）` : '額度已達上限'
 }

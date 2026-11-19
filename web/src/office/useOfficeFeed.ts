@@ -1,5 +1,5 @@
 import { onUnmounted, ref, shallowRef } from 'vue'
-import type { CompanyRecord, PlatformEvent } from '@pixel-ai-office/shared'
+import type { CompanyRecord, PlatformEvent, QuotaPause } from '@pixel-ai-office/shared'
 import { COMPANY_EVENT_TYPES, officeCompanyAfter } from '@/building/companyEvents'
 import * as api from '@/api/office'
 import { AGENT_STREAM_URL } from '@/api/agents'
@@ -11,6 +11,9 @@ import type { OfficeFeedState } from './officeFeed'
 export const OFFICE_EVENT_TYPES: PlatformEvent['type'][] = [
   'agent.status',
   'run.event',
+  // 額度暫停：角色提示／側邊面板要分「額度已達上限」與「額度不足」
+  'quota.paused',
+  'quota.resumed',
   ...COMPANY_EVENT_TYPES,
   ...CASE_EVENT_TYPES,
 ]
@@ -25,6 +28,8 @@ export function useOfficeFeed(companyId: string) {
   const error = ref<string | null>(null)
   /** 這家公司的資料（狀態：營運中／暫停／封存）；company.updated／company.archived 馬上更新 */
   const company = shallowRef<CompanyRecord | null>(null)
+  /** 目前的額度暫停紀錄（沒有暫停是 null）；quota.paused／quota.resumed 馬上更新 */
+  const quotaPause = shallowRef<QuotaPause | null>(null)
   let source: EventSource | null = null
   let caseTimer: ReturnType<typeof setTimeout> | null = null
   /** 查過案件仍對不上的 run（直接派的工作不屬於任何案件），不再為它重抓 */
@@ -43,6 +48,7 @@ export function useOfficeFeed(companyId: string) {
         (!company.value || Date.parse(info.updatedAt) >= Date.parse(company.value.updatedAt))
       )
         company.value = info
+      quotaPause.value = agents.quota?.paused ?? null
       state.value = applySnapshot(state.value, {
         agents: agents.agents,
         questions: questions.questions,
@@ -74,6 +80,8 @@ export function useOfficeFeed(companyId: string) {
   function apply(e: PlatformEvent): void {
     const nextCompany = officeCompanyAfter(company.value, e, companyId)
     if (nextCompany !== company.value) company.value = nextCompany
+    if (e.type === 'quota.paused') quotaPause.value = e.pause
+    else if (e.type === 'quota.resumed') quotaPause.value = null
     state.value = reduceFeed(state.value, e)
     if (
       (e.type === 'agent.status' || e.type === 'case.updated') &&
@@ -115,5 +123,5 @@ export function useOfficeFeed(companyId: string) {
 
   onUnmounted(disconnect)
 
-  return { state, company, connected, error, snapshot, connect, disconnect, apply }
+  return { state, company, quotaPause, connected, error, snapshot, connect, disconnect, apply }
 }
