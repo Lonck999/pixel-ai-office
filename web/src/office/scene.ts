@@ -96,8 +96,8 @@ const FLOOR_ROLE: Record<ZoneKind, Role> = {
 export function buildScene(layout: LayoutFile): Scene {
   const { width, height } = layout.grid
   const n = width * height
-  const floor: Array<Role | null> = new Array<Role | null>(n).fill('floorCorridor')
-  const wall: boolean[] = new Array<boolean>(n).fill(false)
+  const floor: Array<Role | null> = Array.from({ length: n }, (): Role | null => 'floorCorridor')
+  const wall: boolean[] = Array.from({ length: n }, () => false)
   const zoneOf = new Int16Array(n).fill(-1)
   const furniture: FurnitureItem[] = []
   const seats: SeatSpot[] = []

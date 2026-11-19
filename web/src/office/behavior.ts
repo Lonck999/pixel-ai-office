@@ -90,7 +90,12 @@ export function behaviorFor(status: StatusLike): Behavior {
         ...base,
         kind: 'sleep',
         bubble: 'sleep',
-        bubbleText: status.pausedReason === 'quota' ? '額度' : status.pausedReason === 'company' ? '公司暫停' : null,
+        bubbleText:
+          status.pausedReason === 'quota'
+            ? '額度'
+            : status.pausedReason === 'company'
+              ? '公司暫停'
+              : null,
         dim: true,
       }
     case 'idle':
@@ -100,7 +105,10 @@ export function behaviorFor(status: StatusLike): Behavior {
 }
 
 /** 給人看的狀態說明（tooltip、清單） */
-export function describeStatus(status: StatusLike & Pick<AgentStatus, 'question' | 'waitingFor'>, departmentName?: (id: string) => string): string {
+export function describeStatus(
+  status: StatusLike & Pick<AgentStatus, 'question' | 'waitingFor'>,
+  departmentName?: (id: string) => string,
+): string {
   const label = STATE_LABEL[status.state]
   switch (status.state) {
     case 'running':

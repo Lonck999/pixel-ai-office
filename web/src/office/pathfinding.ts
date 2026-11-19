@@ -84,7 +84,8 @@ export function findPath(grid: Grid, start: Point, goal: Point): Point[] | null 
   const came = new Int32Array(n).fill(-1)
   const closed = new Uint8Array(n)
   const heap = new MinHeap(n)
-  const h = (i: number): number => Math.abs((i % width) - goal.x) + Math.abs(Math.floor(i / width) - goal.y)
+  const h = (i: number): number =>
+    Math.abs((i % width) - goal.x) + Math.abs(Math.floor(i / width) - goal.y)
   gScore[s] = 0
   heap.push(s, h(s))
   while (heap.size > 0) {

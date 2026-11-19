@@ -165,7 +165,13 @@ export function validateAssetPack(
   const images = isObj(p.images) ? p.images : {}
   if (!isObj(p.images) || Object.keys(images).length === 0) bad('images', '至少要有一張圖')
   for (const [k, v] of Object.entries(images)) {
-    if (typeof v !== 'string' || !v || v.includes('..') || /^[a-z]+:/i.test(v) || v.startsWith('/')) {
+    if (
+      typeof v !== 'string' ||
+      !v ||
+      v.includes('..') ||
+      /^[a-z]+:/i.test(v) ||
+      v.startsWith('/')
+    ) {
       bad(`images.${k}`, '路徑要是素材包資料夾裡的相對路徑（不能有 ..、不能是網址）')
     }
   }
@@ -220,7 +226,12 @@ export function validateAssetPack(
     if (layers.length === 0) bad('characters.layers', '至少要有一層')
     let maxRow = 0
     layers.forEach((l: unknown, i) => {
-      if (!isObj(l) || typeof l.id !== 'string' || !Array.isArray(l.variants) || !l.variants.length) {
+      if (
+        !isObj(l) ||
+        typeof l.id !== 'string' ||
+        !Array.isArray(l.variants) ||
+        !l.variants.length
+      ) {
         return bad(`characters.layers[${i}]`, '要是 { id, variants: [...] }，至少一個變化款')
       }
       l.variants.forEach((v: unknown, j) => {

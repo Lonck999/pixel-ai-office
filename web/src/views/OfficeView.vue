@@ -76,7 +76,11 @@ const canvasLabel = computed(
 /** 狀態改變時念給螢幕報讀器聽（只念等你回答，避免太吵） */
 const announce = ref('')
 watch(
-  () => Object.values(feed.state.value.agents).filter((a) => a.state === 'waiting_user').map((a) => a.agentId).join(','),
+  () =>
+    Object.values(feed.state.value.agents)
+      .filter((a) => a.state === 'waiting_user')
+      .map((a) => a.agentId)
+      .join(','),
   (now, before) => {
     const prev = new Set((before ?? '').split(',').filter(Boolean))
     const added = now.split(',').filter((id) => id && !prev.has(id))

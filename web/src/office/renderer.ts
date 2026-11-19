@@ -241,7 +241,8 @@ export class OfficeRenderer {
 
     // 選取／滑過：腳下的圈
     if (opts.selectedId === c.agentId || opts.hoverId === c.agentId) {
-      ctx.fillStyle = opts.selectedId === c.agentId ? 'rgba(255,215,64,0.85)' : 'rgba(255,255,255,0.7)'
+      ctx.fillStyle =
+        opts.selectedId === c.agentId ? 'rgba(255,215,64,0.85)' : 'rgba(255,255,255,0.7)'
       ctx.fillRect(fx - 7, fy - 1, 14, 3)
       ctx.fillRect(fx - 5, fy - 2, 10, 5)
     }
@@ -262,7 +263,8 @@ export class OfficeRenderer {
       spec.frameHeight,
     )
     // 逗完貓的愛心
-    if (time < c.heartUntil) heart(ctx, fx + 4, y + 2 - Math.floor((1.5 - (c.heartUntil - time)) * 6))
+    if (time < c.heartUntil)
+      heart(ctx, fx + 4, y + 2 - Math.floor((1.5 - (c.heartUntil - time)) * 6))
   }
 
   private drawCat(ctx: CanvasRenderingContext2D, cat: Cat, ts: number): void {
@@ -340,7 +342,12 @@ export class OfficeRenderer {
     }
   }
 
-  private drawBubbleText(ctx: CanvasRenderingContext2D, c: Character, ts: number, vp: Viewport): void {
+  private drawBubbleText(
+    ctx: CanvasRenderingContext2D,
+    c: Character,
+    ts: number,
+    vp: Viewport,
+  ): void {
     const text = c.behavior.bubbleText
     if (!text || !c.behavior.bubble) return
     const { bx, by, w } = this.bubbleBox(c, ts)
@@ -394,7 +401,8 @@ export class OfficeRenderer {
       const x = z.x * ts * vp.zoom + pad
       const y = z.y * ts * vp.zoom + pad
       const tw = ctx.measureText(z.name).width
-      ctx.fillStyle = z.kind === 'department' ? departmentColor(z.departmentId) : 'rgba(43,45,58,0.85)'
+      ctx.fillStyle =
+        z.kind === 'department' ? departmentColor(z.departmentId) : 'rgba(43,45,58,0.85)'
       ctx.globalAlpha = 0.92
       ctx.fillRect(x, y, tw + pad * 2, px + pad * 1.5)
       ctx.globalAlpha = 1

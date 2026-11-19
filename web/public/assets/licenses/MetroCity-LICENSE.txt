@@ -1,0 +1,16 @@
+MetroCity - Free Top Down Character Pack（JIK-A-4）授權紀錄
+==========================================================
+
+原始壓縮檔（MetroCity.rar）裡沒有附授權檔，以下是作者在下載頁上標示的授權，
+於 2026-11-19 從 https://jik-a-4.itch.io/metrocity-free-topdown-character-pack 抄錄：
+
+- 頁面「More information」的 Asset license 欄位：Creative Commons Zero v1.0 Universal
+- 頁面說明原文："This is a completely free asset pack for top down games."
+  "Credits are not necessary but would be appreciated."
+- 作者在留言區回答可否商用："Yes you can also use it in a commercial project. ;-)"
+
+CC0 1.0 全文見同資料夾 CC0-1.0-legalcode.txt
+（2026-11-19 下載自 https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt）。
+
+下載檔案的 SHA-256：
+- MetroCity.rar：fdfb5061564b2b4ad7e962cf481d2c583ea6f543f15a69161d54df700141467d

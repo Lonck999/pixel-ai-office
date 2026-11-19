@@ -48,7 +48,13 @@ onMounted(() => {
         <h2>{{ agent.agentName }}</h2>
         <p class="dept">{{ agent.departmentName }}</p>
       </div>
-      <button ref="closeBtn" type="button" class="close" aria-label="關閉面板" @click="emit('close')">
+      <button
+        ref="closeBtn"
+        type="button"
+        class="close"
+        aria-label="關閉面板"
+        @click="emit('close')"
+      >
         ✕
       </button>
     </header>
@@ -69,7 +75,10 @@ onMounted(() => {
       <p v-else-if="agent.question">{{ agent.question }}</p>
       <RouterLink
         class="answer"
-        :to="{ path: '/cases', query: answerCaseId ? { company: companyId, case: answerCaseId } : { company: companyId } }"
+        :to="{
+          path: '/cases',
+          query: answerCaseId ? { company: companyId, case: answerCaseId } : { company: companyId },
+        }"
         data-test="answer-link"
       >
         到案件頁回答 →

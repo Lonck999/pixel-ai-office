@@ -24,10 +24,7 @@ export interface AgentListItem {
   color: string
 }
 
-export function stateTextOf(
-  agent: AgentStatus,
-  departmentName: (id: string) => string,
-): string {
+export function stateTextOf(agent: AgentStatus, departmentName: (id: string) => string): string {
   return describeStatus(agent, departmentName)
 }
 

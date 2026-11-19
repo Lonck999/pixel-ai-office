@@ -126,7 +126,11 @@ export function reduceFeed(state: OfficeFeedState, e: PlatformEvent): OfficeFeed
         return state
       }
       const to =
-        h.to.kind === 'user' ? '使用者' : h.to.kind === 'platform' ? '平台' : (h.to.departmentId ?? '')
+        h.to.kind === 'user'
+          ? '使用者'
+          : h.to.kind === 'platform'
+            ? '平台'
+            : (h.to.departmentId ?? '')
       let next = addLine(state, h.from.agentId, {
         key: `handoff:${h.id}`,
         at: h.createdAt,
@@ -175,7 +179,8 @@ export function applySnapshot(state: OfficeFeedState, snap: FeedSnapshot): Offic
     }
     next = { ...next, agents }
   }
-  for (const q of snap.questions ?? []) if (q.companyId === next.companyId) next = putQuestion(next, q)
+  for (const q of snap.questions ?? [])
+    if (q.companyId === next.companyId) next = putQuestion(next, q)
   if (snap.cases) {
     const cases = { ...next.cases }
     const runs = { ...next.runs }
@@ -216,8 +221,7 @@ export function currentWork(
 export function openQuestionsFor(state: OfficeFeedState, agentId: string): CaseQuestion[] {
   return Object.values(state.questions)
     .filter(
-      (q) =>
-        q.status === 'open' && (q.askedBy.agentId === agentId || q.via?.agentId === agentId),
+      (q) => q.status === 'open' && (q.askedBy.agentId === agentId || q.via?.agentId === agentId),
     )
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
 }

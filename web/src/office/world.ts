@@ -132,7 +132,8 @@ export class OfficeWorld {
       roster.map((r) => ({ agentId: r.status.agentId, departmentId: r.status.departmentId })),
     )
     const keep = new Set(roster.map((r) => r.status.agentId))
-    for (const id of [...this.characters.keys()]) {
+    // 邊走訪邊刪除 Map 的項目是安全的
+    for (const id of this.characters.keys()) {
       if (!keep.has(id)) {
         const c = this.characters.get(id)!
         if (c.poi) this.claimed.delete(c.poi)
@@ -160,9 +161,7 @@ export class OfficeWorld {
     const s = r.status
     const h = hashString(s.agentId)
     const deptIdx = Math.max(0, this.departmentOrder.indexOf(s.departmentId))
-    const look = this.layerVariants.map((n, i) =>
-      i === 1 ? deptIdx % n : (h >>> (i * 5)) % n,
-    )
+    const look = this.layerVariants.map((n, i) => (i === 1 ? deptIdx % n : (h >>> (i * 5)) % n))
     const home = seat
       ? { x: seat.x, y: seat.y }
       : (() => {
