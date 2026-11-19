@@ -75,7 +75,7 @@ import type { DocumentStore } from '../library/documentStore.ts'
 import type { ResearchIndex } from '../library/researchIndex.ts'
 import { SkillLibraryError } from '../library/skillLibrary.ts'
 import type { SkillLibrary } from '../library/skillLibrary.ts'
-import type { WorkspaceGitApi } from './workspaceGit.ts'
+import type { CommitResult, WorkspaceGitApi } from './workspaceGit.ts'
 
 /**
  * 流程引擎（#64）：照各公司的 flows.json＋departments.json 推動案件。
@@ -174,6 +174,15 @@ export class FlowEngine {
   private readonly runIndex = new Map<string, { caseId: string; stepId: string }>()
   /** run id → 收到的交付（deliverable 事件） */
   private readonly deliverables = new Map<string, Deliverable>()
+  /**
+   * 審查正在主線工作樹合併時延後的 docs／verification commit（公司 id → 延後的交付）。
+   * 平台的 git add／commit 跟審查的 git merge 同時跑會互相擋（index.lock、index 裡有 staged 改動時 merge 不做），
+   * 也會讓審查回報的合併 commit 變成平台的文件 commit（#70 第三次試跑）。審查那一步結束後才補 commit。
+   */
+  private readonly deferredMainCommits = new Map<
+    string,
+    Array<{ caseId: string; stepId: string; runId: string; dept: string; message: string }>
+  >()
   /** run id → 最後一次有進度的時間（毫秒） */
   private readonly lastProgress = new Map<string, number>()
   /** 流程引擎設過等待狀態的 agent */
@@ -1044,7 +1053,10 @@ export class FlowEngine {
       if (ev.run.status === 'running') this.lastProgress.set(ev.run.id, this.now().getTime())
       if (TERMINAL_RUN.has(ev.run.status)) {
         const id = ev.run.id
-        void this.serial(() => this.processRun(id)).catch(() => undefined)
+        void this.serial(async () => {
+          await this.processRun(id)
+          await this.flushDeferredCommits()
+        }).catch(() => undefined)
       }
     }
   }
@@ -1367,6 +1379,25 @@ export class FlowEngine {
     const where = run.workdir ? (item?.worktree?.branch ?? run.workdir) : 'main'
     const decision = d.decision === 'reject' ? '退件' : '通過'
     const message = `文件：「${this.deptName(cfg, step.departmentId)}」交出的文件與驗證結果（${decision}）進版控（案件 ${c.id}「${c.title.slice(0, 60)}」，步驟 ${step.id}${item ? `，工作項目 ${item.id}` : ''}）`
+    // 主線工作樹：審查正在合併就先不 commit，等審查那一步結束（flushDeferredCommits）
+    if (!run.workdir && this.mergingInMain(c.companyId, cfg)) {
+      const list = this.deferredMainCommits.get(c.companyId) ?? []
+      list.push({
+        caseId: c.id,
+        stepId: step.id,
+        runId: run.id,
+        dept: this.deptName(cfg, step.departmentId),
+        message,
+      })
+      this.deferredMainCommits.set(c.companyId, list)
+      this.note(
+        c,
+        'outputs.commit-deferred',
+        `「${this.deptName(cfg, step.departmentId)}」寫的 docs／verification 先不 commit：審查正在主線工作樹合併工作分支，等審查那一步結束平台再 commit 進 main`,
+        { stepId: step.id, runId: run.id },
+      )
+      return
+    }
     let r
     try {
       r = await git.commitOutputs(c.companyId, run.workdir, message)
@@ -1390,6 +1421,71 @@ export class FlowEngine {
           runId: run.id,
         },
       )
+    }
+  }
+
+  /** 這家公司有沒有「審查（負責合併的部門）正在主線工作樹做要合併的那一步」 */
+  private mergingInMain(companyId: string, cfg: FlowCompanyConfig): boolean {
+    for (const c of this.cases.values()) {
+      if (c.companyId !== companyId) continue
+      for (const s of c.steps) {
+        if (s.status !== 'dispatched') continue
+        const dept = findDepartment(cfg.departments, s.departmentId)
+        if (this.mergeTarget(c, dept, s)) return true
+      }
+    }
+    return false
+  }
+
+  /** 審查合併期間延後的主線 commit：那家公司已經沒有審查在合併就補 commit（一個 commit） */
+  private async flushDeferredCommits(): Promise<void> {
+    const git = this.o.git
+    if (!git) return
+    for (const [companyId, list] of [...this.deferredMainCommits]) {
+      if (list.length === 0) {
+        this.deferredMainCommits.delete(companyId)
+        continue
+      }
+      const cfg = await this.cfgSafe(companyId)
+      if (!cfg || this.mergingInMain(companyId, cfg)) continue
+      this.deferredMainCommits.delete(companyId)
+      const first = list[0]!
+      const message =
+        list.length === 1
+          ? first.message
+          : `${first.message}；同一個 commit 也含審查合併期間延後的另外 ${list.length - 1} 次交付（${list
+              .slice(1)
+              .map((x) => `「${x.dept}」步驟 ${x.stepId}`)
+              .join('、')}）`
+      let r: CommitResult
+      try {
+        r = await git.commitOutputs(companyId, null, message)
+      } catch (err) {
+        r = { committed: false, commit: null, error: String(err) }
+      }
+      for (const id of new Set(list.map((x) => x.caseId))) {
+        const c = this.cases.get(id)
+        if (!c) continue
+        const mine = list.filter((x) => x.caseId === id)
+        const refs = { stepId: mine[0]!.stepId, runId: mine[0]!.runId }
+        const who = [...new Set(mine.map((x) => `「${x.dept}」`))].join('')
+        if (r.committed) {
+          this.note(
+            c,
+            'outputs.committed',
+            `審查那一步結束，平台把延後的${who}寫的 docs／verification commit 進 main（${(r.commit ?? '').slice(0, 7)}）`,
+            refs,
+          )
+        } else if (r.error) {
+          this.note(
+            c,
+            'outputs.commit-failed',
+            `延後的 docs／verification 沒有 commit 進 main：${r.error}`,
+            refs,
+          )
+        }
+        this.touch(c)
+      }
     }
   }
 
