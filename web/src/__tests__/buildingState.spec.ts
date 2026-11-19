@@ -233,6 +233,23 @@ describe('窗戶與標示的對應', () => {
     expect(floorStatusText(paused)).toContain('公司暫停中')
   })
 
+  it('額度暫停的一句話：已達上限寫「已達上限」，% 暫停才寫「額度不足」', () => {
+    const base = {
+      level: 1,
+      agents: [],
+      cases: [],
+      questions: [],
+      gates: [],
+      company: company('a'),
+    }
+    expect(floorStatusText(floorSummary({ ...base, quotaPaused: true }))).toContain(
+      '額度不足暫停中',
+    )
+    const hard = floorStatusText(floorSummary({ ...base, quotaPaused: true, quotaHardLimit: true }))
+    expect(hard).toContain('額度已達上限暫停中')
+    expect(hard).not.toContain('額度不足')
+  })
+
   it('案件階段的說法', () => {
     expect(casePhase(caseSummary('a', { status: 'waiting_close_approval' }))).toBe('等你確認結案')
     expect(casePhase(caseSummary('a', { openQuestions: 1 }))).toBe('等你回答問題')

@@ -49,6 +49,8 @@ export interface FloorSummary {
   /** 等你處理的件數（問題＋確認關卡；沒有對應問題但 agent 在等你的也算一件） */
   alertCount: number
   pause: FloorPause
+  /** 額度暫停是因為已達上限（SDK rejected）：文字寫「已達上限」而不是「額度不足」 */
+  quotaHardLimit?: boolean
   queued: number
   openCases: number
   /** 最近在動的那個案件做到哪一關；沒有進行中的案件是 null */
@@ -94,6 +96,8 @@ export interface FloorInput {
   questions: CaseQuestion[]
   gates: CaseGate[]
   quotaPaused: boolean
+  /** 額度暫停是因為已達上限（暫停紀錄的 hardLimit 不是空的） */
+  quotaHardLimit?: boolean
 }
 
 export function floorSummary(input: FloorInput): FloorSummary {
@@ -126,6 +130,7 @@ export function floorSummary(input: FloorInput): FloorSummary {
     alert: alertCount > 0,
     alertCount,
     pause: companyPaused ? 'company' : input.quotaPaused ? 'quota' : null,
+    quotaHardLimit: !companyPaused && input.quotaPaused && !!input.quotaHardLimit,
     queued: counts.queued,
     openCases: live.length,
     phase: latest ? casePhase(latest) : null,
@@ -150,7 +155,8 @@ export function orderFloors(companies: CompanyRecord[], order: FloorOrder): Comp
 export function floorStatusText(f: FloorSummary): string {
   const parts: string[] = []
   if (f.status === 'paused') parts.push('公司暫停中')
-  else if (f.pause === 'quota') parts.push('額度不足暫停中')
+  else if (f.pause === 'quota')
+    parts.push(f.quotaHardLimit ? '額度已達上限暫停中' : '額度不足暫停中')
   if (f.alert) parts.push(`有 ${f.alertCount} 件等你處理`)
   if (f.counts.running) parts.push(`${f.counts.running} 位工作中`)
   if (f.counts.queued) parts.push(`${f.counts.queued} 位排隊`)

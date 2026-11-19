@@ -51,6 +51,7 @@ const now = ref(Date.now())
 let clock: ReturnType<typeof setInterval> | null = null
 
 const quotaPaused = computed(() => !!feed.state.value.quota?.paused)
+const quotaHardLimit = computed(() => (feed.state.value.quota?.paused?.hardLimit?.length ?? 0) > 0)
 
 /** 由下往上 */
 const floorsBottomUp = computed<FloorSummary[]>(() => {
@@ -67,6 +68,7 @@ const floorsBottomUp = computed<FloorSummary[]>(() => {
       questions,
       gates,
       quotaPaused: quotaPaused.value,
+      quotaHardLimit: quotaHardLimit.value,
     }),
   )
 })
