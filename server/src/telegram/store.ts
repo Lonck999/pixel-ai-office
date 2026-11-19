@@ -23,7 +23,7 @@ export interface TelegramItem {
   changeRequestId: string | null
   /** 這一項送出的所有訊息（含提醒、補充提示） */
   messageIds: number[]
-  /** 帶按鈕的訊息與它們的文字（處理完要改成結果、拿掉按鈕；提醒也會帶按鈕） */
+  /** 處理完要改成結果的訊息與它們的文字（帶按鈕的、問題本身；提醒也會帶按鈕） */
   keyboards: Array<{ messageId: number; text: string }>
   /** 已經處理完（回答、確認、取消）並改過訊息 */
   done: boolean

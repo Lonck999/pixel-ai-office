@@ -164,7 +164,10 @@ describe('送出（平台事件 → Telegram）', () => {
     const q = c.questions[0]!
     expect(q).toMatchObject({ status: 'answered', answer: '給家裡的人用' })
     expect(sentWith('收到，#1 已送出回答')).toBeTruthy()
-    // 沒有按鈕的問題不用改訊息；之後規劃確認照常送出
+    // 原本的問題訊息改成結果
+    await waitFor(() => mock.sent.get(m.message_id)!.edits.length > 0, '改問題訊息')
+    expect(mock.sent.get(m.message_id)!.text).toContain('—— 已回答：給家裡的人用')
+    // 之後規劃確認照常送出
     await waitFor(() => !!sentWith('規劃書等你確認'), '規劃書')
   })
 

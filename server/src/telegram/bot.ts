@@ -318,7 +318,8 @@ export class TelegramBot {
     const ids = await this.sendText(out.text, out.keyboard)
     for (const mid of ids) this.store.linkMessage(mid, item.ref)
     const last = ids[ids.length - 1]
-    if (out.keyboard && last !== undefined) {
+    // 帶按鈕的訊息、或問題本身：處理完都改成結果（拿掉按鈕）
+    if ((out.keyboard || (item.kind === 'question' && !reminderCount)) && last !== undefined) {
       const chunks = splitText(out.text)
       item.keyboards.push({ messageId: last, text: chunks[chunks.length - 1] ?? '' })
     }
