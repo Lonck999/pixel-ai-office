@@ -31,6 +31,7 @@ import { FlowEngine } from '../flow/flowEngine.ts'
 import type { FlowEngineSettings } from '../flow/flowEngine.ts'
 import { attachLibrary, createLibrary } from '../library/index.ts'
 import type { LibraryAttached, LibraryCore } from '../library/index.ts'
+import type { WorkspaceGitApi } from '../flow/workspaceGit.ts'
 import { FakeLauncher } from './fakeAgents.ts'
 import type { FakeHandle } from './fakeAgents.ts'
 
@@ -188,7 +189,7 @@ export interface Harness {
 export async function createHarness(
   settings: Partial<FlowEngineSettings> = {},
   tmpDir?: string,
-  opts: { library?: boolean } = {},
+  opts: { library?: boolean; git?: WorkspaceGitApi } = {},
 ): Promise<Harness> {
   const tmp = tmpDir ?? (await mkdtemp(join(tmpdir(), 'pao-flow-')))
   const clock = new Clock()
@@ -241,6 +242,7 @@ export async function createHarness(
       ...(library
         ? { skills: library.skills, research: library.research, documents: library.documents }
         : {}),
+      ...(opts.git ? { git: opts.git } : {}),
     })
     const runtime = new RuntimeStore(tmp, (m) => console.warn(`[runtime] ${m}`))
     const attached = library

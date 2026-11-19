@@ -18,6 +18,7 @@ import { DockerManager } from './docker/dockerManager.ts'
 import { CaseStore } from './flow/caseStore.ts'
 import { StoreFlowDirectory } from './flow/flowDirectory.ts'
 import { FlowEngine } from './flow/flowEngine.ts'
+import { WorkspaceGit, dockerGitRunner } from './flow/workspaceGit.ts'
 import { attachLibrary, createLibrary } from './library/index.ts'
 import { TelegramBot } from './telegram/bot.ts'
 
@@ -125,6 +126,24 @@ async function main(): Promise<void> {
     skills: library.skills,
     research: library.research,
     documents: library.documents,
+    // 公司工作區的 git（#70 第二次試跑）：工作項目的 worktree、docs／verification 進版控、確認審查真的合併。
+    // 只在公司容器裡跑（worktree 的路徑記錄是容器裡的 /workspace/...）
+    ...(useDocker
+      ? {
+          git: new WorkspaceGit({
+            run: dockerGitRunner({
+              dockerBin: config.docker.bin,
+              run: execFileRunner,
+              containerName: (id) => docker.containerName(id),
+              containerWorkspace: config.docker.containerWorkspace,
+            }),
+            hostWorkspaceDir: (id) => store.workspaceDir(id),
+            workspacePath: config.docker.containerWorkspace,
+            posixPaths: true,
+            registerSafeDirectory: true,
+          }),
+        }
+      : {}),
   })
   // 用量（聽事件）與工作紀錄：要在 agent 執行層 init 之前接上，重新排隊的工作用量才不會漏
   const companyNames = new Map<string, string>()

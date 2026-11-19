@@ -22,7 +22,8 @@
 
 ## 需要的工具
 
-- 讀所有部門的交付內容與工作紀錄（Read、Glob、Grep）；讀寫公司文件區（Write、Edit，只能寫 `docs/` 下）。
+- 讀所有部門的交付內容與工作紀錄（Read、Glob、Grep）；讀寫公司文件區（Write、Edit，只能寫 `docs/` 下）。你的工作目錄是主線工作樹（main）；開發中的程式在 `/workspace/.worktrees/<工作項目 id>`（可以讀，不要寫）。
+- 交出後平台會把 `docs/` commit 進 main（你不用、也不能自己 commit）。
 
 ## 不做
 

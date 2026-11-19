@@ -95,7 +95,7 @@
     {
       "id": "development",
       "name": "開發（讀寫程式＋指令＋git）",
-      "description": "在公司容器的工作目錄裡讀寫程式、跑指令與測試、用 git；不能合併、推送、部署",
+      "description": "在工作項目自己的 git worktree（平台建好，分支 work/<工作項目 id>）裡讀寫程式、跑指令與測試、commit；不能切分支、合併、推送、部署",
       "tools": ["Read", "Glob", "Grep", "Write", "Edit", "Bash", "TodoWrite"],
       "allowedTools": ["Read", "Glob", "Grep", "Write", "Edit", "Bash", "TodoWrite"],
       "disallowedTools": [
@@ -118,8 +118,10 @@
           "git reset --hard",
           "git checkout main",
           "git checkout master",
-          "git switch main",
-          "git switch master",
+          "git checkout -b",
+          "git switch",
+          "git worktree",
+          "git init",
           "docker",
           "npm publish"
         ]
@@ -155,6 +157,7 @@
           "git switch",
           "git stash",
           "git apply",
+          "git worktree",
           "docker",
           "npm publish"
         ]
@@ -163,7 +166,7 @@
     {
       "id": "review",
       "name": "審查（只讀＋git 檢視與合併）",
-      "description": "讀程式與改動差異、讀規劃書與驗證報告；Bash 只能跑唯讀 git 指令、切回主線（git switch main）與 git merge",
+      "description": "讀程式與改動差異、讀規劃書與驗證報告；在主線工作樹（一直在 main）裡 git merge --no-ff 工作分支；Bash 只能跑唯讀 git 指令與 git merge",
       "tools": ["Read", "Glob", "Grep", "Bash"],
       "allowedTools": [
         "Read",
@@ -213,7 +216,8 @@
           "git switch main --force",
           "git switch main --discard-changes",
           "git switch main -c",
-          "git switch main -C"
+          "git switch main -C",
+          "git worktree"
         ]
       }
     },

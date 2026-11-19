@@ -16,6 +16,7 @@ function run(id: string, companyId: string, seq: number, over: Partial<AgentRun>
     mode: 'fake',
     fake: null,
     claude: null,
+    workdir: null,
     status: 'queued',
     seq,
     attempt: 0,

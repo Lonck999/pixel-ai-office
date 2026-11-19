@@ -114,6 +114,20 @@ export type Handoff = z.infer<typeof handoffSchema>
 
 /** 工作項目：open = 進行中；done = 走完圖 2 各關（審查合併）；cancelled = 取消 */
 export const WORK_ITEM_STATUSES = ['open', 'done', 'cancelled'] as const
+export const WORKTREE_STATUSES = ['active', 'removed', 'failed'] as const
+export const workItemWorktreeSchema = z
+  .object({
+    /** 相對公司工作區，例如 `.worktrees/wi-1` */
+    path: z.string().min(1).max(200),
+    /** 例如 `work/wi-1` */
+    branch: z.string().min(1).max(200),
+    /** 建立時 main 的 commit（用來確認工作分支真的有新的提交） */
+    base: z.string().max(100).nullable(),
+    status: z.enum(WORKTREE_STATUSES),
+    error: z.string().max(2000).nullable().default(null),
+  })
+  .strict()
+export type WorkItemWorktree = z.infer<typeof workItemWorktreeSchema>
 export const workItemSchema = z
   .object({
     id: idSchema,
@@ -128,6 +142,13 @@ export const workItemSchema = z
     source: z.enum(['plan', 'user-return', 'mismatch']).default('plan'),
     /** 因為需求變更重做過幾次 */
     redoCount: z.number().int().min(0).default(0),
+    /**
+     * 這個工作項目自己的 git worktree（#70 第二次試跑：以前所有 agent 共用一個工作樹）。
+     * 平台在第一次派開發前建立：`.worktrees/<id>`、分支 `work/<id>`（從 main 開）；合併或取消後移除
+     */
+    worktree: workItemWorktreeSchema.nullable().default(null),
+    /** 審查合併後平台確認過、在 main 上的工作分支 commit */
+    mergedCommit: z.string().max(100).nullable().default(null),
     createdAt: iso,
     updatedAt: iso,
   })
@@ -210,6 +231,8 @@ export const flowStepSchema = z
     /** 技能流程（#69）：這一步處理的是哪個技能、哪一版（技能需求單、審查、驗證、修改） */
     skillId: idSchema.nullable().default(null),
     skillVersion: z.string().max(60).nullable().default(null),
+    /** 交付格式不對時平台自動帶著錯誤原因重做的次數（#70 第二次試跑：只自動重做一次，再不對才問使用者） */
+    formatRetries: z.number().int().min(0).default(0),
     createdAt: iso,
     updatedAt: iso,
   })

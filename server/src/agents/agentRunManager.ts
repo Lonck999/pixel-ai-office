@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { join, posix } from 'node:path'
 import {
   LineSplitter,
   fakeScriptSchema,
@@ -328,6 +329,7 @@ export class AgentRunManager {
       mode,
       fake: mode === 'fake' ? fakeScriptSchema.parse(stripUndefined(req.fake ?? {})) : null,
       claude,
+      workdir: req.workdir ?? null,
       status: 'queued',
       seq: this.state.nextSeq++,
       attempt: 0,
@@ -711,10 +713,13 @@ export class AgentRunManager {
       runId: run.id,
       mode: run.mode,
       prompt: run.prompt,
-      cwd:
+      cwd: runCwd(
         this.o.launcher.kind === 'docker'
           ? this.o.settings.containerWorkspace
           : this.o.directory.workspaceDir(run.companyId),
+        run.workdir,
+        this.o.launcher.kind === 'docker',
+      ),
     }
     if (run.fake) job.fake = run.fake
     if (run.mode === 'claude' && run.claude) job.claude = run.claude
@@ -1028,6 +1033,12 @@ export class AgentRunManager {
     ])
     if (timer) clearTimeout(timer)
   }
+}
+
+/** 這次工作的工作目錄：工作區（容器裡 /workspace 或主機上的資料夾）＋選用的子目錄（例如 .worktrees/wi-1） */
+export function runCwd(base: string, workdir: string | null, posixPaths: boolean): string {
+  if (!workdir) return base
+  return posixPaths ? posix.join(base, workdir) : join(base, workdir)
 }
 
 function windowName(w: 'fiveHour' | 'weekly'): string {

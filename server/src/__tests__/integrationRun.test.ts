@@ -36,6 +36,8 @@ describe('交付說明列出只能填固定值的欄位', () => {
       '[{ "document": 哪份文件, "says": 文件寫什麼, "reality": 實際是什麼, "evidence": 證據 }]（欄位名稱只能是這四個）',
     )
     expect(handover).toContain('"affectedWorkItemIds"')
+    // 第二次試跑：規劃的方案 id 寫成不合格式（id 只能小寫英文、數字、連字號），被擋下重做
+    expect(handover).toContain('options[].id、workItems[].id：只能用小寫英文、數字與連字號')
     const review = describeDeliverableContract(undefined, 'review-notes')
     expect(review).toContain('- comments[].severity："must-fix"｜"suggest"')
   })

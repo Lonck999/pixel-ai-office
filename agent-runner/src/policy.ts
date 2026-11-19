@@ -39,6 +39,12 @@ const SECRET_COMMAND_PATTERNS: RegExp[] = [
   /\/proc\/[^\s/]+\/environ/,
 ]
 
+/**
+ * 只有平台能做的 git 指令（#70 第二次試跑）：每個開發工作項目的 worktree 由平台建立與移除，
+ * 任何部門（不管 toolProfile 怎麼設）都不能自己 `git worktree add／remove／prune／move`
+ */
+export const PLATFORM_ONLY_COMMANDS = ['git worktree'] as const
+
 /** allowlist 模式不能串接或導向（避免 `git diff; rm -rf /` 這種） */
 const CHAINING = /[;&|`<>\n\r]|\$\(/
 
@@ -127,6 +133,15 @@ export function checkBash(profile: ToolProfile, command: string): PolicyDecision
   }
   for (const re of SECRET_COMMAND_PATTERNS) {
     if (re.test(cmd)) return { allow: false, reason: '不能讀取或印出登入憑證、環境變數或 token' }
+  }
+  for (const p of PLATFORM_ONLY_COMMANDS) {
+    // `git -C x worktree`、`git -c k=v worktree` 也要擋
+    if (containsCommand(cmd, p) || /(^|[\s;&|(])git\s(.*\s)?worktree(\s|$)/.test(cmd)) {
+      return {
+        allow: false,
+        reason: `「${p}」只有平台能用（每個工作項目的 worktree 由平台建立與移除）`,
+      }
+    }
   }
   for (const d of profile.bash.deny) {
     if (containsCommand(cmd, d)) {

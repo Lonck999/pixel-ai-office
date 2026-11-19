@@ -96,6 +96,11 @@ export const agentRunSchema = z
     fake: fakeScriptSchema.nullable(),
     /** claude 模式：部門工作說明、工具權限、交付格式（#65，派工時從公司設定組好；fake 是 null） */
     claude: claudeJobOptionsSchema.nullable().default(null),
+    /**
+     * 工作目錄（相對公司工作區，例如 `.worktrees/wi-1`）：開發工作項目各自一個 git worktree（#70 第二次試跑）。
+     * null = 公司工作區本身（主線 main 的工作樹）
+     */
+    workdir: z.string().nullable().default(null),
     status: z.enum(RUN_STATUSES),
     /** 排隊序號（先來先跑；越小越早） */
     seq: z.number().int().min(1),
@@ -363,11 +368,22 @@ export type PlatformEventType = PlatformEvent['type']
 
 /* ───────── API ───────── */
 
+/** 相對公司工作區的子目錄（例如 `.worktrees/wi-1`） */
+export const workdirSchema = z
+  .string()
+  .max(200)
+  .regex(/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/, { error: '工作目錄要是工作區裡的相對路徑' })
+  .refine((p) => !p.split('/').some((seg) => seg === '..' || seg === '.'), {
+    error: '工作目錄不能有 . 或 ..',
+  })
+
 export const startRunRequestSchema = z
   .object({
     prompt: z.string().trim().min(1, { error: '工作內容不能是空的' }).max(100_000),
     /** 不填就用伺服器設定的預設模式（目前預設 fake） */
     mode: z.enum(AGENT_MODES).optional(),
+    /** 工作目錄（相對公司工作區）；不填 = 工作區本身。不能有 `..`、不能是絕對路徑 */
+    workdir: workdirSchema.optional(),
     fake: z
       .object({
         outcome: z.enum(FAKE_OUTCOMES).optional(),

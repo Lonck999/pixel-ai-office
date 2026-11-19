@@ -2,12 +2,15 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import type { spawn } from 'node:child_process'
 import { describe, expect, it } from 'vitest'
+import { startRunRequestSchema } from '@pixel-ai-office/shared'
 import type { RunnerJob } from '@pixel-ai-office/shared'
+import { runCwd } from '../agents/agentRunManager.ts'
 import {
   DockerExecLauncher,
   assertNoSecretsInArgs,
   buildChildEnv,
   buildExecArgs,
+  containerWorkdir,
   shouldPassOauthToken,
 } from '../agents/runnerLauncher.ts'
 import type { CommandRunner } from '../docker/commandRunner.ts'
@@ -223,5 +226,52 @@ describe('DockerExecLauncher', () => {
       '--',
       '--run-id r-abc-1',
     ])
+  })
+})
+
+describe('工作目錄（#70 第二次試跑：開發工作項目各自一個 git worktree）', () => {
+  it('docker exec --workdir 用這件工作的 cwd；工作區外面、有 .. 的一律退回工作區', () => {
+    expect(containerWorkdir('/workspace', '/workspace/.worktrees/wi-1')).toBe(
+      '/workspace/.worktrees/wi-1',
+    )
+    expect(containerWorkdir('/workspace', '/workspace')).toBe('/workspace')
+    expect(containerWorkdir('/workspace/', undefined)).toBe('/workspace')
+    expect(containerWorkdir('/workspace', '/etc')).toBe('/workspace')
+    expect(containerWorkdir('/workspace', '/workspace2/x')).toBe('/workspace')
+    expect(containerWorkdir('/workspace', '/workspace/../etc')).toBe('/workspace')
+  })
+
+  it('launch 時把 job.cwd 帶進 docker exec', () => {
+    const sp = fakeSpawn()
+    const launcher = new DockerExecLauncher({
+      dockerBin: 'docker',
+      runnerPath: '/r.js',
+      workdir: '/workspace',
+      auth: 'none',
+      run: noopRunner,
+      baseEnv: { PATH: '/bin' },
+      spawnFn: sp.fn,
+    })
+    launcher.launch({
+      job: { ...fakeJob('fake'), cwd: '/workspace/.worktrees/wi-2' },
+      companyId: 'acme',
+      containerName: 'pao-company-acme',
+    })
+    const args = sp.calls[0]!.args
+    expect(args.slice(0, 4)).toEqual(['exec', '-i', '--workdir', '/workspace/.worktrees/wi-2'])
+  })
+
+  it('runCwd：子目錄接在工作區後面（容器用 POSIX 路徑）', () => {
+    expect(runCwd('/workspace', null, true)).toBe('/workspace')
+    expect(runCwd('/workspace', '.worktrees/wi-1', true)).toBe('/workspace/.worktrees/wi-1')
+  })
+
+  it('開始工作的資料：workdir 只能是工作區裡的相對路徑', () => {
+    expect(
+      startRunRequestSchema.safeParse({ prompt: 'x', workdir: '.worktrees/wi-1' }).success,
+    ).toBe(true)
+    for (const bad of ['../x', '/etc', '.worktrees/../..', 'a//b', './a']) {
+      expect(startRunRequestSchema.safeParse({ prompt: 'x', workdir: bad }).success).toBe(false)
+    }
   })
 })
