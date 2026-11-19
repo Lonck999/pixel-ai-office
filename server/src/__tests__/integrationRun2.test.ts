@@ -3,7 +3,15 @@ import type { FlowCase, WorkItemWorktree } from '@pixel-ai-office/shared'
 import type { LaunchSpec, RunnerHandle } from '../agents/runnerLauncher.ts'
 import type { CommitResult, MergeCheck, WorkspaceGitApi } from '../flow/workspaceGit.ts'
 import type { FakeHandle } from './fakeAgents.ts'
-import { ScriptedLauncher, createHarness, nodePath, script, settle } from './flowHarness.ts'
+import {
+  ScriptedLauncher,
+  createHarness,
+  nodePath,
+  play,
+  script,
+  settle,
+  until,
+} from './flowHarness.ts'
 import type { Harness, RuleInput } from './flowHarness.ts'
 
 /**
@@ -317,5 +325,92 @@ describe('交付格式不對：平台自動帶著錯誤原因重做一次', () =
     const q = c.questions.filter((x) => x.status === 'open' && x.kind === 'failure')
     expect(q).toHaveLength(1)
     expect(q[0]!.text).toContain('沒有有效的交付')
+  })
+})
+
+/** 審查的工作先卡住（像審查正在主線工作樹 git merge），release() 才讓它們跑完 */
+class HeldReviewLauncher extends ScriptedLauncher {
+  readonly held: Array<{ handle: FakeHandle; spec: LaunchSpec }> = []
+  constructor() {
+    super()
+    this.hold = (spec) => spec.job.prompt.includes('的「審查」部門')
+  }
+  override launch(spec: LaunchSpec): RunnerHandle {
+    const handle = super.launch(spec) as FakeHandle
+    if (this.hold(spec)) this.held.push({ handle, spec })
+    return handle
+  }
+  release(): void {
+    this.hold = () => false
+    for (const x of this.held.splice(0)) play(x.handle, x.spec)
+  }
+}
+
+describe('審查在主線工作樹合併時，平台不在主線 commit（#70 第三次試跑）', () => {
+  it('審查跑的時候文件部門交出：先不 commit（時間軸記延後）；審查結束後才補一個 commit 進 main', async () => {
+    const launcher = new HeldReviewLauncher()
+    const git = new FakeGit()
+    const during: Array<string | null> = []
+    const orig = git.commitOutputs.bind(git)
+    git.commitOutputs = (companyId, workdir, message) => {
+      if (launcher.held.length > 0) during.push(workdir)
+      return orig(companyId, workdir, message)
+    }
+    h = await setup(git, launcher)
+    const x = h
+    const c0 = await x.engine.createCase('acme', {
+      title: '公里轉英里',
+      idea: '做一個命令列小工具：輸入公里數，輸出英里',
+      fake: script([]),
+    })
+    await settle(x, c0.id)
+    await x.engine.approvePlan(c0.id, {})
+    // 等到：審查卡住（審查部門只有一位，另一個工作項目的審查在排隊）、其他步驟都跑完（文件副本在審查卡住時交出）
+    await until(
+      x,
+      () => {
+        const c = x.engine.getCase(c0.id)
+        const busy = c.steps.filter((s) => s.status === 'pending' || s.status === 'dispatched')
+        return launcher.held.length === 1 && busy.every((s) => s.departmentId === 'review')
+      },
+      '審查卡住、其他步驟安定',
+      3000,
+    )
+    let c = x.engine.getCase(c0.id)
+    const deferred = c.timeline.filter((t) => t.type === 'outputs.commit-deferred')
+    expect(deferred.length).toBeGreaterThan(0)
+    expect(deferred[0]!.message).toContain('審查正在主線工作樹合併')
+    // 審查卡住的期間：主線工作樹（workdir null）一次都沒有 commit；worktree 裡的驗證照常
+    expect(during.filter((w) => w === null)).toEqual([])
+    const before = git.commits.length
+    launcher.release()
+    c = await settle(x, c0.id)
+    expect(c.status).toBe('waiting_close_approval')
+    const after = git.commits.slice(before).filter((m) => m.workdir === null)
+    expect(after.length).toBeGreaterThan(0)
+    expect(
+      c.timeline.some(
+        (t) => t.type === 'outputs.committed' && t.message.includes('平台把延後的「文件」'),
+      ),
+    ).toBe(true)
+  })
+
+  it('一般流程裡被延後的主線 commit，最後都會補上（延後幾次就有補 commit 的紀錄）', async () => {
+    const git = new FakeGit()
+    h = await setup(git)
+    const c = await toClose(h)
+    const deferred = c.timeline.filter((t) => t.type === 'outputs.commit-deferred').length
+    const flushed = c.timeline.filter(
+      (t) => t.type === 'outputs.committed' && t.message.includes('平台把延後的'),
+    ).length
+    expect(deferred === 0 ? flushed === 0 : flushed >= 1).toBe(true)
+    // 最後一次延後之後一定有補 commit（沒有留著沒 commit 的延後）
+    const types = c.timeline.map((t) =>
+      t.type === 'outputs.committed' && t.message.includes('平台把延後的') ? 'flushed' : t.type,
+    )
+    const lastDeferred = types.lastIndexOf('outputs.commit-deferred')
+    if (lastDeferred >= 0)
+      expect(types.indexOf('flushed', lastDeferred)).toBeGreaterThan(lastDeferred)
+    expect(git.commits.some((m) => m.workdir === null)).toBe(true)
   })
 })
