@@ -14,11 +14,13 @@ import type {
   CompanyRecord,
   ContainerState,
   CreateCompanyRequest,
+  OfficeLayoutResponse,
 } from '@pixel-ai-office/shared'
 import { z } from 'zod'
 import { DockerError, MountSecurityError } from '../docker/dockerManager.ts'
 import type { DockerManager } from '../docker/dockerManager.ts'
 import type { CompanyStore } from './companyStore.ts'
+import { ConfigLoadError, loadCompanyConfigDir } from '../configLoader.ts'
 
 /** 給 API 回應用的錯誤：HTTP 狀態碼＋代碼＋中文訊息 */
 export class ServiceError extends Error {
@@ -249,6 +251,30 @@ export class CompanyService {
       }
     }
     return { ...record, container: { ...record.container, state } }
+  }
+
+  /** 辦公室畫面（#66）：讀這家公司自己的 layout.json 與部門（每次重讀，改了格局重新整理畫面就生效） */
+  async office(id: string): Promise<OfficeLayoutResponse> {
+    const record = await this.require(id)
+    let config: CompanyConfig
+    try {
+      config = await loadCompanyConfigDir(this.store.configDir(id))
+    } catch (err) {
+      if (err instanceof ConfigLoadError) {
+        throw new ServiceError(500, 'CONFIG_INVALID', err.message, err.errors)
+      }
+      throw err
+    }
+    return {
+      companyId: record.id,
+      companyName: record.name,
+      layout: config.layout,
+      departments: config.departments.departments.map((d) => ({
+        id: d.id,
+        name: d.name,
+        agents: d.agents.map((a) => ({ id: a.id, name: a.name })),
+      })),
+    }
   }
 
   private async require(id: string): Promise<CompanyRecord> {

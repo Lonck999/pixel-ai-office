@@ -7,6 +7,7 @@ import type {
   CompanyListResponse,
   CompanyResponse,
   HealthResponse,
+  OfficeLayoutResponse,
 } from '@pixel-ai-office/shared'
 import { ServiceError } from './companies/companyService.ts'
 import type { CompanyService } from './companies/companyService.ts'
@@ -78,6 +79,12 @@ export function buildApp(options: AppOptions): FastifyInstance {
     async (request): Promise<CompanyResponse> => ({
       company: await service.get(request.params.id),
     }),
+  )
+
+  // 辦公室畫面（#66）：格局與部門
+  app.get<{ Params: { id: string } }>(
+    '/api/companies/:id/office',
+    async (request): Promise<OfficeLayoutResponse> => service.office(request.params.id),
   )
 
   app.post('/api/companies', async (request, reply): Promise<CompanyResponse> => {
