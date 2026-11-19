@@ -211,6 +211,35 @@ describe('PreToolUse hook 的規則（policy.ts）', () => {
     expect(checkBash(p, 'git merge-base main HEAD').allow).toBe(true)
   })
 
+  it('git worktree 只有平台能用（#70 第二次試跑）：任何部門、任何寫法都擋；路徑裡的 .worktrees 不算', () => {
+    for (const id of ['development', 'verification', 'review']) {
+      const p = profile(id)
+      expect(checkBash(p, 'git worktree add .worktrees/x main').allow).toBe(false)
+      expect(checkBash(p, 'git worktree remove --force .worktrees/wi-1').allow).toBe(false)
+      expect(checkBash(p, 'git -C /workspace worktree prune').allow).toBe(false)
+      expect(checkBash(p, 'git -c safe.directory=* worktree list').allow).toBe(false)
+    }
+    const dev = profile('development')
+    expect(checkBash(dev, 'git -C /workspace/.worktrees/wi-1 status').allow).toBe(true)
+    expect(checkBash(dev, 'git switch main').allow).toBe(false)
+    expect(checkBash(dev, 'git switch -c work/other').allow).toBe(false)
+    const review = profile('review')
+    expect(checkBash(review, 'git diff main...work/wi-1 -- .worktrees').allow).toBe(true)
+    expect(checkBash(review, 'git merge --no-ff work/wi-1 -m "合併：公里轉英里"').allow).toBe(true)
+  })
+
+  it('開發在自己的 worktree 裡寫檔：工作目錄是 worktree 時，寫到主線工作樹會被擋', () => {
+    const p = profile('development')
+    const cwd = '/workspace/.worktrees/wi-1'
+    expect(checkToolUse(p, cwd, 'Write', { file_path: 'src/km.js', content: '' }).allow).toBe(true)
+    expect(
+      checkToolUse(p, cwd, 'Write', { file_path: '/workspace/src/km.js', content: '' }).allow,
+    ).toBe(false)
+    expect(
+      checkToolUse(p, cwd, 'Write', { file_path: '../wi-2/src/km.js', content: '' }).allow,
+    ).toBe(false)
+  })
+
   it('所有部門都不能碰登入憑證與環境變數', () => {
     const p = profile('development')
     expect(checkBash(p, 'printenv').allow).toBe(false)

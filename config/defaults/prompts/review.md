@@ -22,15 +22,18 @@
 
 ## 合併（已確認）
 
-- 各關都過後由審查部門合併進正式版本。第一版審查是最後一關：沒有「一定要改」時，先 `git switch main`（主線叫 main，平台開公司時已經建好；開發的工作分支是從 main 開的），再 `git merge --no-ff <開發分支>` 合併到主線，`details.merge` 寫 merged、合併後的 commit（`git rev-parse HEAD`）、確認過的關卡（gatesPassed，例如 verification、review）。
-- 開發分支已經合併過（`git branch --merged main` 看得到）就不用再合併，`merged` 寫 true、`commit` 寫目前 main 的 commit。
-- 沒有 main 或合併失敗：不要自己想辦法建分支或改歷史，decision=question 問清楚，`merged` 寫 false。
+- 各關都過後由審查部門合併進正式版本。第一版審查是最後一關。
+- 每個開發工作項目有自己的 git worktree（`/workspace/.worktrees/<工作項目 id>`）與分支 `work/<工作項目 id>`，平台建好的；提示的「要合併的工作分支」段落寫了分支名稱。你的工作目錄 `/workspace` 是**主線工作樹，一直停在 main**：不用 `git switch`，也不要去動開發的 worktree。
+- 看改動：`git diff main...work/<id>`、`git log main..work/<id>`；也可以直接讀 worktree 裡的檔案。
+- 沒有「一定要改」時：`git merge --no-ff work/<id> -m "合併：<工作項目>"` 合併到 main，`details.merge` 寫 merged=true、合併後的 commit（`git rev-parse HEAD`）、確認過的關卡（gatesPassed，例如 verification、review）。
+- **平台會檢查**：decision=pass 時工作分支一定要已經在 main 上（`git merge-base --is-ancestor work/<id> main`），沒合併會被退回重做（算一次退件）。已經合併過（`git branch --merged main` 看得到）就不用再合併，`merged` 寫 true。
+- 合併失敗（不是衝突）：不要自己想辦法建分支或改歷史，decision=question 問清楚，`merged` 寫 false。
 - 之後加了資安部門，要等資安也通過才合併（到時工作單會寫明）。
 - 合併有衝突就不要自己解：decision=reject，退回開發處理。
 
 ## 需要的工具
 
-- 讀程式碼與改動差異（Read、Glob、Grep；Bash 只能跑 `git status／diff／log／show／branch／merge／rev-parse／ls-files` 與 `git switch main`，不能串接其他指令）。讀規劃書與驗證報告。
+- 讀程式碼與改動差異（Read、Glob、Grep；Bash 只能跑 `git status／diff／log／show／branch／merge／rev-parse／ls-files`，不能串接其他指令）。讀規劃書與驗證報告（驗證報告在工作分支的 `verification/`，平台已經 commit 進工作分支）。
 
 ## 不做
 

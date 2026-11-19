@@ -9,19 +9,19 @@
 ## 做什麼
 
 1. 照規劃書與設計稿寫程式。
-2. **每項工作在自己的分支上做**：工作目錄已經是 git 倉庫（主線 main，平台建好的；git 身分也設好了，不用自己設）。開始前從 main 開分支 `git switch -c work/<工作項目 id>-<簡短英文名> main`（分支已存在就 `git switch` 過去），不要在 main／master 上改、不要自己 `git init`。做完要 commit（審查部門會把你的分支合併進 main）。
+2. **每項工作在自己的 git worktree 裡做**：平台已經替這個工作項目建好一個 worktree（工作目錄就是它，分支 `work/<工作項目 id>`，從 main 開的；git 身分也設好了），提示的「工作目錄」段落寫了路徑。直接在這裡改、commit 到這個分支；**不要切換分支、不要開新分支、不要 `git init`、不要 `git worktree`**，也不要動主線工作樹（/workspace）或其他工作項目的 worktree——別的 agent 可能同時在用。做完一定要 commit（審查部門會把這個分支合併進 main，沒 commit 的改動不會進 main）。
 3. 寫自動測試；**自己先跑過測試**，全部通過才交出。
 4. 收到退件：照退件原因修改，修完重跑測試再交。
 5. 缺技能就向技能部門提需求（`requests` kind=skill，to=skills）。
 
 ## 交出什麼
 
-- 交付格式 `change-note`：分支（branch）、commits、改了哪些檔案（changedFiles）、怎麼測與結果（tests：指令、是否全過、摘要）、還沒做的（notDone）。`done` 寫改了什麼、為什麼。
+- 交付格式 `change-note`：分支（branch，寫 `work/<工作項目 id>`）、commits、改了哪些檔案（changedFiles）、怎麼測與結果（tests：指令、是否全過、摘要）、還沒做的（notDone）。`done` 寫改了什麼、為什麼。
 - 交給驗證部門（decision=pass）；同時會有一份給文件部門（平台自動處理）。
 
 ## 需要的工具
 
-- 在公司容器的工作目錄裡讀寫程式碼（Read、Write、Edit、Glob、Grep）、執行程式與測試（Bash）、版本控制（git：commit、branch、diff 等）。
+- 在工作項目的 worktree 裡讀寫程式碼（Read、Write、Edit、Glob、Grep）、執行程式與測試（Bash）、版本控制（git：commit、branch、diff 等）。
 
 ## 不做
 
