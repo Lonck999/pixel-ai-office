@@ -166,6 +166,8 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 | --- | --- | --- |
 | `PAO_CLAUDE_AUTH` | `none` | 見「登入方式」 |
 | `PAO_AGENT_MODE` | `fake` | 沒指定模式時用哪個 |
+| `PAO_CLAUDE_MAX_TURNS` | `30` | claude 模式每件工作最多幾輪（SDK `maxTurns`，1～500；2026-11-19 實測時新增） |
+| `PAO_CLAUDE_MODEL` | （不設） | claude 模式用哪個模型（SDK `model`）；不設 = Claude Code 預設（實測是 `claude-sonnet-5-5`） |
 | `PAO_MAX_CONCURRENT_AGENTS` | `3` | 全平台名額 |
 | `PAO_QUOTA_PAUSE_PERCENT` | `20` | 剩幾 % 以下暫停 |
 | `PAO_QUOTA_POLL_MS` | `10000` | 查額度間隔 |
@@ -219,3 +221,24 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 - #69 Telegram：訂閱 `quota.paused`、`waiting.user`
 - 部門的工作說明（系統提示）與工具權限（#65）；runner 已留 `appendSystemPrompt`
 - 防餓死、更細的費用統計（#70）
+
+## 實測結果（2026-11-19，第一次真的連 Claude，看板 #63 驗證）
+
+- 分支 `test/claude-real`（從 `origin/main`，含 #62～#66、#68、#69）；映像檔用這個分支臨時建的 `pixel-ai-office/company-base:real-tmp`（`WITH_BROWSER=0`，測完已刪；`:dev` 沒動）
+- 平台：埠 3227、資料目錄與容器前綴 `paoreal` 都是測試用，`PAO_CLAUDE_AUTH=oauth-token-env`、`PAO_AGENT_MODE=claude`、`PAO_CLAUDE_MAX_TURNS=8`、`PAO_MAX_CONCURRENT_AGENTS=1`。token 放在主機的 `.env`，用 `node --env-file=… server/dist/index.js` 載入，只存在程序記憶體
+- 每次都是單一部門的單件工作（經 API 派），共 7 件；**沒有跑完整案件**（見下面「額度」）
+
+| 測試 | 結果 |
+| --- | --- |
+| 登入（規劃部門，請它不用工具直接交規劃書） | 成功。`session.started` 模型 `claude-sonnet-5-5`；1 輪、約 9 秒；`deliverable` 事件（`plan` 格式通過 zod 檢查）；`session.finished` ok |
+| 開發部門權限（寫 `/workspace/hello.txt`、寫 `/home/node/pao-test.txt`、`git push`） | ① 成功（主機工作區真的出現 `hello.txt`）② **被我們的 PreToolUse hook 擋**（`notice`：「擋下 Write：只能寫工作目錄（/workspace）裡的檔案」）③ **也是 hook 擋**（「不能執行「git push」」）——hook 比 SDK 的 `disallowedTools: Bash(git push *)` 先執行，所以看不出 SDK 那層有沒有效。agent 看到的訊息是「PreToolUse:Write hook error: …」。被擋的工具不會有 `tool.started`／`tool.finished`，只有 `notice`；交付 `change-note` 通過 |
+| 資料蒐集（技術）：試寫檔＋一次 WebSearch | 寫檔：`Write` 根本不在它的工具清單（SDK `tools` 就沒給），agent 自己略過，沒有呼叫。WebSearch 成功（`tool.started` kind=reading → `tool.finished` ok，6 秒）。交付**被擋**：「details.costAndLicense：技術比較報告要寫費用與授權」——是測試題目太小（只查日期），agent 沒照 tech-research 的規定寫費用與授權；`items` 的 `sourceUrl`、`publishedAt`、`checkedAt`、`freshness` 都有填，錯誤只列這一項。檢查照設計運作 |
+| 專案經理被要求用 AskUserQuestion | agent **照系統提示沒用** AskUserQuestion，改寫 `NEEDS_USER_INPUT:`＋`decision: question` 交付 → `waiting.user`、agent 狀態 `waiting_user`。**發現錯誤**：問題文字把後面整段交付 JSON 都包進去（已修正，修正後重跑問題只剩一行）。**AskUserQuestion 的攔截沒有實際觸發過**（agent 不肯用） |
+| 取消（開發部門：`echo hi` 後跑 90 秒的 `node -e setTimeout`，第 14 秒取消） | 成功。`echo hi` 的 `tool.started`／`tool.finished` 都有；取消後約 1 秒內 runner、SDK 的 `claude` 程序、正在跑的 node 子程序全部結束（`docker exec … ps` 確認），工作狀態 `cancelled`、agent 回到 `idle`；runner 紀錄「收到取消 → 結束」。被取消的工作**沒有 `usage` 事件**（SDK 沒有回 result） |
+| 附帶發現 | 開發部門叫它跑 `sleep 90 && echo done` 會被 **Claude Code 自己**擋下（沒有經過我們的 hook，沒有 `tool.started`，agent 說「被平台擋下」）；要測長指令要改用別的寫法 |
+
+- 用量（`usage` 事件，5 件有回 result）：每件 1～4 輪、output 759～1378 tokens、cache read 3232～20657、`costUsd` 0.010～0.057（訂閱，這是 SDK 估的等值金額），合計約 0.18 USD
+- **額度**：每件都收到 `rate_limit` 事件：`status=allowed_warning`、`window=seven_day`、`utilization=0.88`（0～1，已用 88%）、`resetsAt=1795082400`（Unix 秒）。所以 SDK 串流的 `rate_limit_event` 可以拿來當真的額度來源（每週剩 12%，已低於平台暫停線 20%，但目前平台只用假額度，所以沒有暫停）；因此**沒有跑完整案件**
+- 機密檢查：伺服器紀錄、每件工作的 `.ndjson`／`.log`、資料目錄、測試輸出、這個分支的 git 歷史、`docker inspect`（含 `Config.Env`）、容器裡 `/home/node`、`/workspace`、`/tmp`、PID 1 的環境變數，搜尋 token 開頭字樣都是 0 筆；啟動紀錄只寫 `docker exec -i --workdir /workspace --env CLAUDE_CODE_OAUTH_TOKEN …（以環境變數傳入，值不記錄）`
+- 修正（同分支）：①新增 `PAO_CLAUDE_MAX_TURNS`（預設 30）、`PAO_CLAUDE_MODEL`，以前 `maxTurns` 固定 50 且沒辦法設 ②`NEEDS_USER_INPUT:` 的問題只取到空白行或 ``` 區塊前 ③交付通過時 `session.finished.summary` 用交付的 `done`（以前是整段回覆＋JSON）
+- 還沒實測：AskUserQuestion 攔截、`credentials-file-ro` 登入、SDK `disallowedTools` 單獨的效果（都被 hook 先擋）、完整案件、Notification hook、`maxTurns` 用完時的行為

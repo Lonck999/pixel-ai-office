@@ -1,9 +1,9 @@
 /**
- * Claude Agent SDK 模式（未實測（等登入方式決定））。
+ * Claude Agent SDK 模式。
  *
- * 這個檔案的程式會通過型別檢查與建置（對照真的 @anthropic-ai/claude-agent-sdk 型別），
- * 但使用者決定「先不登入」，所以從來沒有真的跑過、沒有對 Anthropic 發過任何請求。
- * 等登入方式決定後要實測：hooks 觸發時機、AskUserQuestion 攔截、取消、用量欄位。
+ * 2026-11-19 第一次真的實測（oauth-token-env，結果見 docs/04_agent執行層說明.md「實測結果」）：
+ * 登入、hooks（PreToolUse／PostToolUse）、交付解析、取消、usage 與 rate_limit 事件都確認過；
+ * AskUserQuestion 攔截還沒實際觸發過（agent 照系統提示改寫 NEEDS_USER_INPUT）。
  *
  * 規則：
  * - 每件工作都是全新對話：不傳 resume／continue，persistSession=false（不寫對話紀錄、無法接續）
