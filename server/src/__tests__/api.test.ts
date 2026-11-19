@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { FastifyInstance } from 'fastify'
-import type { CompanyRecord } from '@pixel-ai-office/shared'
+import type { CompanyRecord, OfficeLayoutResponse } from '@pixel-ai-office/shared'
 import { buildApp } from '../app.ts'
 import { CompanyService } from '../companies/companyService.ts'
 import { CompanyStore } from '../companies/companyStore.ts'
@@ -227,5 +227,27 @@ describe('REST API', () => {
     res = await app.inject({ method: 'GET', url: '/api/nothing' })
     expect(res.statusCode).toBe(404)
     expect(res.json()).toMatchObject({ error: { code: 'NOT_FOUND' } })
+  })
+
+  it('GET /api/companies/:id/office：回傳這家公司的格局與部門（#66）', async () => {
+    await setup()
+    const c = await create({ name: '辦公室測試' })
+    const res = await app.inject({ method: 'GET', url: `/api/companies/${c.id}/office` })
+    expect(res.statusCode).toBe(200)
+    const body = res.json<OfficeLayoutResponse>()
+    expect(body.companyId).toBe(c.id)
+    expect(body.companyName).toBe('辦公室測試')
+    expect(body.layout.grid).toEqual({ width: 41, height: 23 })
+    expect(body.layout.zones.map((z) => z.kind)).toEqual(
+      expect.arrayContaining(['department', 'pantry', 'meeting', 'catBed']),
+    )
+    expect(body.departments.find((d) => d.id === 'research')?.agents.map((a) => a.id)).toEqual([
+      'requirement-research',
+      'tech-research',
+    ])
+
+    const missing = await app.inject({ method: 'GET', url: '/api/companies/nope/office' })
+    expect(missing.statusCode).toBe(404)
+    expect(missing.json()).toMatchObject({ error: { code: 'COMPANY_NOT_FOUND' } })
   })
 })
