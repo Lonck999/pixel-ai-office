@@ -7,6 +7,7 @@ import type {
   CompanyListResponse,
   CompanyResponse,
   HealthResponse,
+  OfficeLayoutResponse,
 } from '@pixel-ai-office/shared'
 import { ServiceError } from './companies/companyService.ts'
 import type { CompanyService } from './companies/companyService.ts'
@@ -28,6 +29,8 @@ export interface AppOptions {
   flow?: FlowRoutesOptions
   /** 技能庫、研究報告、文件、工作紀錄、用量（#69）；不給就不註冊 */
   library?: LibraryRoutesOptions
+  /** Telegram 機器人（#68）狀態；不給就不註冊 */
+  telegram?: { status: () => object }
 }
 
 function errorBody(code: string, message: string, details?: unknown): ApiErrorResponse {
@@ -82,6 +85,12 @@ export function buildApp(options: AppOptions): FastifyInstance {
     }),
   )
 
+  // 辦公室畫面（#66）：格局與部門
+  app.get<{ Params: { id: string } }>(
+    '/api/companies/:id/office',
+    async (request): Promise<OfficeLayoutResponse> => service.office(request.params.id),
+  )
+
   app.post('/api/companies', async (request, reply): Promise<CompanyResponse> => {
     const company = await service.create(request.body ?? {})
     reply.status(201)
@@ -114,6 +123,11 @@ export function buildApp(options: AppOptions): FastifyInstance {
   if (options.agents) registerAgentRoutes(app, options.agents)
   if (options.flow) registerFlowRoutes(app, options.flow)
   if (options.library) registerLibraryRoutes(app, options.library)
+  if (options.telegram) {
+    const tg = options.telegram
+    // 機器人狀態（有沒有開、最後一次收訊息、最後的錯誤；不含 token）
+    app.get('/api/telegram/status', async () => tg.status())
+  }
 
   return app
 }

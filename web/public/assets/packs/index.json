@@ -1,0 +1,10 @@
+{
+  "default": "default",
+  "packs": [
+    {
+      "id": "default",
+      "name": "預設素材包（MetroCity 角色＋Kenney 家具＋自製）",
+      "path": "default/pack.json"
+    }
+  ]
+}

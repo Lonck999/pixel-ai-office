@@ -13,11 +13,13 @@ import type {
 } from '@pixel-ai-office/shared'
 import * as api from '@/api/cases'
 import * as libApi from '@/api/library'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 import { useCompaniesStore } from '@/stores/companies'
 
 // 案件除錯頁（#64）：開案、即時看時間軸、回答問題、確認規劃、點頭結案。沒有像素畫面
 const companies = useCompaniesStore()
+// 測試裡沒有掛 router 時 useRoute() 是 undefined
+const route = useRoute() as ReturnType<typeof useRoute> | undefined
 const companyId = ref('')
 const title = ref('')
 const idea = ref('做一個記帳的小工具')
@@ -131,8 +133,15 @@ watch(companyId, () => void refresh())
 
 onMounted(async () => {
   await companies.load()
-  companyId.value = activeCompanies.value[0]?.id ?? ''
+  // 辦公室畫面（#66）點「去回答」會帶 ?company=<公司 id>&case=<案件 id>
+  const query = route?.query ?? {}
+  const qCompany = typeof query.company === 'string' ? query.company : ''
+  const qCase = typeof query.case === 'string' ? query.case : ''
+  companyId.value = activeCompanies.value.some((c) => c.id === qCompany)
+    ? qCompany
+    : (activeCompanies.value[0]?.id ?? '')
   await refresh()
+  if (qCase) await select(qCase)
   if (typeof EventSource === 'undefined') return
   source = new EventSource(api.CASE_STREAM_URL)
   source.addEventListener('ready', () => {

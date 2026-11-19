@@ -1,0 +1,107 @@
+import { onUnmounted, ref, shallowRef } from 'vue'
+import type { PlatformEvent } from '@pixel-ai-office/shared'
+import * as api from '@/api/office'
+import { AGENT_STREAM_URL } from '@/api/agents'
+import { CASE_EVENT_TYPES } from '@/api/cases'
+import { applySnapshot, emptyFeed, hasUnknownRuns, reduceFeed, unknownRuns } from './officeFeed'
+import type { OfficeFeedState } from './officeFeed'
+
+/** 辦公室畫面聽的 SSE 事件 */
+export const OFFICE_EVENT_TYPES: PlatformEvent['type'][] = [
+  'agent.status',
+  'run.event',
+  ...CASE_EVENT_TYPES,
+]
+
+/**
+ * 連上 /api/agents/stream，用 reduceFeed 維護這家公司的即時狀態。
+ * 連上（ready）就重抓一次快照（第一次載入與斷線重連都一樣），避免漏掉斷線期間的變化。
+ */
+export function useOfficeFeed(companyId: string) {
+  const state = shallowRef<OfficeFeedState>(emptyFeed(companyId))
+  const connected = ref(false)
+  const error = ref<string | null>(null)
+  let source: EventSource | null = null
+  let caseTimer: ReturnType<typeof setTimeout> | null = null
+  /** 查過案件仍對不上的 run（直接派的工作不屬於任何案件），不再為它重抓 */
+  const checkedRuns = new Set<string>()
+
+  async function snapshot(): Promise<void> {
+    try {
+      const [agents, questions, cases] = await Promise.all([
+        api.listCompanyAgents(companyId),
+        api.listOpenQuestions(companyId).catch(() => ({ questions: [] })),
+        api.listLiveCases(companyId).catch(() => []),
+      ])
+      state.value = applySnapshot(state.value, {
+        agents: agents.agents,
+        questions: questions.questions,
+        cases,
+      })
+      error.value = null
+    } catch (err) {
+      error.value = err instanceof Error ? err.message : String(err)
+    }
+  }
+
+  /** 有 run 還不知道屬於哪個案件：合併成 500 毫秒抓一次案件 */
+  function scheduleCases(): void {
+    if (caseTimer) return
+    caseTimer = setTimeout(async () => {
+      caseTimer = null
+      try {
+        // 先等資料回來再讀 state.value（否則等待期間收到的事件會被舊狀態蓋掉）
+        const pending = unknownRuns(state.value, checkedRuns)
+        const cases = await api.listLiveCases(companyId)
+        state.value = applySnapshot(state.value, { cases })
+        for (const r of pending) if (!state.value.runs[r]) checkedRuns.add(r)
+      } catch {
+        // 下次再試
+      }
+    }, 500)
+  }
+
+  function apply(e: PlatformEvent): void {
+    state.value = reduceFeed(state.value, e)
+    if (
+      (e.type === 'agent.status' || e.type === 'case.updated') &&
+      hasUnknownRuns(state.value, checkedRuns)
+    ) {
+      scheduleCases()
+    }
+  }
+
+  function connect(): void {
+    if (source || typeof EventSource === 'undefined') return
+    source = new EventSource(AGENT_STREAM_URL)
+    source.addEventListener('ready', () => {
+      connected.value = true
+      void snapshot()
+    })
+    source.onerror = () => {
+      // EventSource 會自己重連；重連成功會再收到 ready
+      connected.value = false
+    }
+    for (const t of OFFICE_EVENT_TYPES) {
+      source.addEventListener(t, (ev) => {
+        try {
+          apply(JSON.parse((ev as MessageEvent<string>).data) as PlatformEvent)
+        } catch {
+          // 看不懂的事件略過
+        }
+      })
+    }
+  }
+
+  function disconnect(): void {
+    source?.close()
+    source = null
+    connected.value = false
+    if (caseTimer) clearTimeout(caseTimer)
+    caseTimer = null
+  }
+
+  onUnmounted(disconnect)
+
+  return { state, connected, error, snapshot, connect, disconnect, apply }
+}

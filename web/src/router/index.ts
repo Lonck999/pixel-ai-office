@@ -19,6 +19,12 @@ const router = createRouter({
     },
     { path: '/records', name: 'records', component: () => import('@/views/RecordsView.vue') },
     { path: '/usage', name: 'usage', component: () => import('@/views/UsageView.vue') },
+    // 單層辦公室畫面（#66）：?demo=30 示範模式、?stats=1 顯示幀時間、?pack=<id> 換素材包
+    {
+      path: '/companies/:id/office',
+      name: 'office',
+      component: () => import('@/views/OfficeView.vue'),
+    },
   ],
 })
 
