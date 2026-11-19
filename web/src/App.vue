@@ -22,14 +22,20 @@ import { RouterLink, RouterView } from 'vue-router'
 <style scoped>
 .app-header {
   display: flex;
-  gap: 24px;
+  flex-wrap: wrap;
+  gap: 8px 24px;
   align-items: center;
   padding: 12px 16px;
   border-bottom: 1px solid #ddd;
 }
 nav {
   display: flex;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+/* 手機上連結換行時不要把一個詞拆成直排 */
+nav a {
+  white-space: nowrap;
 }
 nav a.router-link-exact-active {
   font-weight: bold;

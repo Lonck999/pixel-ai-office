@@ -173,10 +173,10 @@ export class BuildingRenderer {
       ctx.lineWidth = 1
       ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1)
     }
-    // 優先：招牌左上角星星
+    // 優先：招牌最左邊一顆星星（公司名往右讓位）
     if (f.priority) {
       const { img, r } = this.sprite('priorityIcon')
-      blit(ctx, img, r, rect.plateX - 6, rect.y - 1)
+      blit(ctx, img, r, rect.plateX - 1, rect.y + 4)
     }
     // 右邊標示區：驚嘆號（跳動）、暫停、排隊沙漏
     let ix = rect.indicatorX + 1
@@ -230,8 +230,9 @@ export class BuildingRenderer {
       ctx.font = font(5.5 * zoom, true)
       ctx.textAlign = 'left'
       ctx.fillStyle = f.priority ? '#ffe08a' : '#f4f1e8'
-      const maxW = (rect.plateW - 6) * zoom
-      ctx.fillText(fitText(ctx, f.name, maxW), (rect.plateX + 3) * zoom, cy)
+      const left = f.priority ? 12 : 3
+      const maxW = (rect.plateW - left - 3) * zoom
+      ctx.fillText(fitText(ctx, f.name, maxW), (rect.plateX + left) * zoom, cy)
       // 排隊人數（沙漏旁）
       if (f.queued > 0 && !f.pause) {
         const offset = (f.alert ? 13 : 0) + 12
