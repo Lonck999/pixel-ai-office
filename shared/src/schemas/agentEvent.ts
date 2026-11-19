@@ -123,7 +123,7 @@ export const usageEventSchema = z
   })
   .strict()
 
-/** SDK 回報的訂閱額度狀況（SDKRateLimitEvent）；平台目前只記錄，不拿來判斷暫停 */
+/** SDK 回報的訂閱額度狀況（SDKRateLimitEvent）；claude 模式的這個事件會餵給額度來源 claude-events（見 docs/04） */
 export const rateLimitEventSchema = z
   .object({
     ...base,

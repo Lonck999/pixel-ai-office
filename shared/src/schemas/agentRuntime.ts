@@ -148,21 +148,54 @@ export type AgentStatus = z.infer<typeof agentStatusSchema>
 
 /* ───────── 額度 ───────── */
 
+/**
+ * Claude SDK rate_limit_event 的 status（SDK 0.3.327 `SDKRateLimitInfo.status`）：
+ * allowed = 正常；allowed_warning = 快到上限的警告；rejected = 已達上限（硬上限，馬上暫停）
+ */
+export const QUOTA_LIMIT_STATUSES = ['allowed', 'allowed_warning', 'rejected'] as const
+export type QuotaLimitStatus = (typeof QUOTA_LIMIT_STATUSES)[number]
+
+/** 額度來源：fake = 假的（開發用）；claude-events = 從 claude 模式工作的 rate_limit 事件來 */
+export const QUOTA_SOURCES = ['fake', 'claude-events'] as const
+
 export const quotaWindowSchema = z
   .object({
     /** 剩下幾 %（0～100） */
     remainingPercent: z.number().min(0).max(100),
     /** 何時重置（ISO）；不知道就是 null */
     resetsAt: z.iso.datetime().nullable(),
+    /** SDK 回報的狀態（真的額度才有；假額度沒有） */
+    status: z.enum(QUOTA_LIMIT_STATUSES).nullable().optional(),
+    /** 這個額度最後一次更新的時間（真的額度才有） */
+    updatedAt: z.iso.datetime().nullable().optional(),
   })
   .strict()
+export type QuotaWindow = z.infer<typeof quotaWindowSchema>
+
+/** 5 小時、每週以外 SDK 回報的額度（例如 seven_day_opus、seven_day_sonnet、overage） */
+export const quotaExtraWindowSchema = z
+  .object({
+    /** SDK 的 rateLimitType；SDK 沒說是哪個額度時是 unspecified */
+    id: z.string().max(60),
+    /** 剩下幾 %；SDK 沒給使用比例就是 null */
+    remainingPercent: z.number().min(0).max(100).nullable(),
+    resetsAt: z.iso.datetime().nullable(),
+    status: z.enum(QUOTA_LIMIT_STATUSES).nullable(),
+    updatedAt: z.iso.datetime(),
+  })
+  .strict()
+export type QuotaExtraWindow = z.infer<typeof quotaExtraWindowSchema>
 
 export const quotaSnapshotSchema = z
   .object({
-    /** 額度從哪裡來：fake = 假的（開發用）；之後接真的再加 */
+    /** 額度從哪裡來：fake／claude-events（見 QUOTA_SOURCES） */
     source: z.string(),
     fiveHour: quotaWindowSchema.nullable(),
     weekly: quotaWindowSchema.nullable(),
+    /** 其他額度（真的額度才有）；只顯示，% 不拿來暫停，但 status=rejected 會暫停 */
+    others: z.array(quotaExtraWindowSchema).optional(),
+    /** 最後一次收到額度資料的時間；claude-events 還沒有任何資料時是 null */
+    lastEventAt: z.iso.datetime().nullable().optional(),
     updatedAt: z.iso.datetime(),
   })
   .strict()
@@ -171,8 +204,10 @@ export type QuotaSnapshot = z.infer<typeof quotaSnapshotSchema>
 export const quotaPauseSchema = z
   .object({
     reason: z.string(),
-    /** 哪個額度觸發：fiveHour／weekly */
+    /** 哪個額度觸發：fiveHour／weekly（剩 ≤ 暫停線或已達上限） */
     windows: z.array(z.enum(['fiveHour', 'weekly'])),
+    /** 已達上限（status=rejected）的額度 id（fiveHour、weekly 或 SDK 的 rateLimitType）；沒有就是空的 */
+    hardLimit: z.array(z.string().max(60)).optional(),
     at: z.iso.datetime(),
     snapshot: quotaSnapshotSchema,
     /** 暫停時被中斷的工作 */
@@ -181,7 +216,32 @@ export const quotaPauseSchema = z
   .strict()
 export type QuotaPause = z.infer<typeof quotaPauseSchema>
 
+/** SDK rateLimitType → 平台的額度 id（five_hour → fiveHour、seven_day → weekly，其他照舊） */
+export function quotaWindowIdOf(rateLimitType: string | null | undefined): string {
+  if (rateLimitType === 'five_hour') return 'fiveHour'
+  if (rateLimitType === 'seven_day') return 'weekly'
+  if (!rateLimitType) return 'unspecified'
+  return rateLimitType
+}
+
+const QUOTA_WINDOW_LABELS: Record<string, string> = {
+  fiveHour: '5 小時額度',
+  weekly: '每週額度',
+  seven_day_opus: '每週 Opus 額度',
+  seven_day_sonnet: '每週 Sonnet 額度',
+  seven_day_overage_included: '每週額度（含額外用量）',
+  overage: '額外用量',
+  unspecified: '未標明的額度',
+}
+
+/** 額度 id 的中文名稱（不認得的照原樣） */
+export function quotaWindowLabel(id: string): string {
+  return QUOTA_WINDOW_LABELS[id] ?? `額度 ${id}`
+}
+
 export interface QuotaStatus {
+  /** 平台用哪個額度來源（fake／claude-events） */
+  provider?: string
   snapshot: QuotaSnapshot | null
   /** 剩下幾 % 以下就暫停（例如 20） */
   pauseAtPercent: number
@@ -251,6 +311,23 @@ export const setFakeQuotaRequestSchema = z
   })
   .strict()
 export type SetFakeQuotaRequest = z.infer<typeof setFakeQuotaRequestSchema>
+
+/**
+ * 開發用：假裝收到一個 claude 模式的 rate_limit 事件（欄位與 runner 的 rate_limit 事件相同），
+ * 只有額度來源是 claude-events 時能用。用來在不呼叫 Claude 的情況下驗證暫停
+ */
+export const injectRateLimitRequestSchema = z
+  .object({
+    status: z.enum(QUOTA_LIMIT_STATUSES),
+    /** SDK 的 rateLimitType（five_hour、seven_day…）；不給 = SDK 沒說 */
+    window: z.string().max(50).nullable().optional(),
+    /** 0～1 的使用比例 */
+    utilization: z.number().min(0).max(1).nullable().optional(),
+    /** 重置時間（Unix 秒） */
+    resetsAt: z.number().nullable().optional(),
+  })
+  .strict()
+export type InjectRateLimitRequest = z.infer<typeof injectRateLimitRequestSchema>
 
 export interface SlotsInfo {
   used: number

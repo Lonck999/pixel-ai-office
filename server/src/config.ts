@@ -41,6 +41,18 @@ export interface DockerSettings {
 export const CLAUDE_AUTH_MODES = ['none', 'oauth-token-env', 'credentials-file-ro'] as const
 export type ClaudeAuthMode = (typeof CLAUDE_AUTH_MODES)[number]
 
+export const QUOTA_PROVIDER_KINDS = ['fake', 'claude-events'] as const
+export type QuotaProviderKind = (typeof QUOTA_PROVIDER_KINDS)[number]
+
+/** auto → 依預設模式決定：claude 用真的額度（claude-events），fake 用假額度 */
+export function resolveQuotaProvider(
+  setting: 'auto' | QuotaProviderKind,
+  defaultMode: 'fake' | 'claude',
+): QuotaProviderKind {
+  if (setting !== 'auto') return setting
+  return defaultMode === 'claude' ? 'claude-events' : 'fake'
+}
+
 export interface AgentSettings {
   /** 沒指定時用哪個模式：fake（預設）或 claude */
   defaultMode: 'fake' | 'claude'
@@ -51,8 +63,13 @@ export interface AgentSettings {
   quotaPausePercent: number
   /** 多久查一次額度（毫秒） */
   quotaPollMs: number
-  /** 額度來源：目前只有 fake（假的，開發用；真的讀法見文件） */
-  quotaProvider: 'fake'
+  /**
+   * 額度來源（已決定好的）：fake（假的，開發用）或 claude-events（claude 模式工作的 rate_limit 事件）。
+   * PAO_QUOTA_PROVIDER=auto（預設）時：PAO_AGENT_MODE=claude 用 claude-events，其他用 fake
+   */
+  quotaProvider: QuotaProviderKind
+  /** 使用者設定的值（auto／fake／claude-events），給啟動紀錄看 */
+  quotaProviderSetting: 'auto' | QuotaProviderKind
   /** fake 額度的初始值（%） */
   fakeQuotaFiveHour: number
   fakeQuotaWeekly: number
@@ -349,6 +366,18 @@ export function loadServerConfig(
       `PAO_DOCKER_NAME_PREFIX 只能用小寫英文、數字與連字號，目前是「${namePrefix}」`,
     )
   }
+  const defaultMode = parseEnum(
+    env.PAO_AGENT_MODE,
+    ['fake', 'claude'] as const,
+    DEFAULTS.agentMode,
+    'PAO_AGENT_MODE',
+  )
+  const quotaProviderSetting = parseEnum(
+    env.PAO_QUOTA_PROVIDER,
+    ['auto', ...QUOTA_PROVIDER_KINDS] as const,
+    'auto',
+    'PAO_QUOTA_PROVIDER',
+  )
   return {
     host,
     port: parsePort(env.PAO_PORT, DEFAULTS.port),
@@ -367,12 +396,7 @@ export function loadServerConfig(
       skills,
     },
     agents: {
-      defaultMode: parseEnum(
-        env.PAO_AGENT_MODE,
-        ['fake', 'claude'] as const,
-        DEFAULTS.agentMode,
-        'PAO_AGENT_MODE',
-      ),
+      defaultMode,
       auth,
       maxConcurrent: parseIntIn(
         env.PAO_MAX_CONCURRENT_AGENTS,
@@ -395,12 +419,8 @@ export function loadServerConfig(
         200,
         3_600_000,
       ),
-      quotaProvider: parseEnum(
-        env.PAO_QUOTA_PROVIDER,
-        ['fake'] as const,
-        'fake',
-        'PAO_QUOTA_PROVIDER',
-      ),
+      quotaProvider: resolveQuotaProvider(quotaProviderSetting, defaultMode),
+      quotaProviderSetting,
       fakeQuotaFiveHour: parseIntIn(env.PAO_FAKE_QUOTA_5H, 100, 'PAO_FAKE_QUOTA_5H', 0, 100),
       fakeQuotaWeekly: parseIntIn(env.PAO_FAKE_QUOTA_WEEKLY, 100, 'PAO_FAKE_QUOTA_WEEKLY', 0, 100),
       launcher: parseEnum(

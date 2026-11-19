@@ -3,7 +3,8 @@ import { join } from 'node:path'
 import { AgentRunManager } from './agents/agentRunManager.ts'
 import { StoreCompanyDirectory } from './agents/companyDirectory.ts'
 import { EventBus } from './agents/eventBus.ts'
-import { FakeQuotaProvider } from './agents/quota.ts'
+import { ClaudeEventsQuotaProvider, FakeQuotaProvider, claudeQuotaFile } from './agents/quota.ts'
+import type { QuotaProvider } from './agents/quota.ts'
 import { DockerExecLauncher, LocalLauncher } from './agents/runnerLauncher.ts'
 import type { RunnerLauncher } from './agents/runnerLauncher.ts'
 import { RuntimeStore } from './agents/runtimeStore.ts'
@@ -63,16 +64,28 @@ async function main(): Promise<void> {
     level,
     message,
   ) => console.log(`[${level}] ${message}`)
+  // 額度來源（PAO_QUOTA_PROVIDER；auto = claude 模式用真的 claude-events、fake 模式用假額度）
+  let quota: QuotaProvider
+  if (agentCfg.quotaProvider === 'claude-events') {
+    const real = new ClaudeEventsQuotaProvider({
+      file: claudeQuotaFile(config.dataDir),
+      onWarn: (msg) => console.warn(`[警告] ${msg}`),
+    })
+    await real.load()
+    quota = real
+  } else {
+    quota = new FakeQuotaProvider({
+      fiveHour: agentCfg.fakeQuotaFiveHour,
+      weekly: agentCfg.fakeQuotaWeekly,
+    })
+  }
   const manager = new AgentRunManager({
     directory: new StoreCompanyDirectory(store, (id) => docker.containerName(id), {
       maxTurns: agentCfg.claudeMaxTurns,
       model: agentCfg.claudeModel,
     }),
     launcher,
-    quota: new FakeQuotaProvider({
-      fiveHour: agentCfg.fakeQuotaFiveHour,
-      weekly: agentCfg.fakeQuotaWeekly,
-    }),
+    quota,
     store: runtime,
     bus,
     settings: {
@@ -181,6 +194,7 @@ async function main(): Promise<void> {
       claudeAuth: agentCfg.auth,
       maxConcurrentAgents: agentCfg.maxConcurrent,
       quotaPausePercent: agentCfg.quotaPausePercent,
+      quotaProvider: `${agentCfg.quotaProvider}（設定 ${agentCfg.quotaProviderSetting}）`,
       flow: config.flow,
       skillsMount: config.docker.skills
         ? { source: config.docker.skills.dir, target: config.docker.skills.target, readonly: true }

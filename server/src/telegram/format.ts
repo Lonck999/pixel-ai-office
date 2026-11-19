@@ -1,3 +1,4 @@
+import { quotaWindowLabel } from '@pixel-ai-office/shared'
 import type { CaseGate, CaseQuestion, QuotaPause, QuestionKind } from '@pixel-ai-office/shared'
 import type { InlineKeyboardButton, InlineKeyboardMarkup } from './botApi.ts'
 
@@ -200,14 +201,16 @@ export function formatGate(
   return { text: lines.join('\n'), keyboard: { inline_keyboard: rows } }
 }
 
-const WINDOW_LABEL = { fiveHour: '5 小時額度', weekly: '每週額度' } as const
-
 /** quota.paused */
 export function formatQuotaPaused(pause: QuotaPause, webBaseUrl: string): string {
-  const parts = pause.windows.map((w) => {
-    const win = pause.snapshot[w]
-    return `${WINDOW_LABEL[w]}剩 ${win ? Math.round(win.remainingPercent) : '?'}%`
-  })
+  const hard = pause.hardLimit ?? []
+  const parts = pause.windows
+    .filter((w) => !hard.includes(w))
+    .map((w) => {
+      const win = pause.snapshot[w]
+      return `${quotaWindowLabel(w)}剩 ${win ? Math.round(win.remainingPercent) : '?'}%`
+    })
+  if (hard.length > 0) parts.unshift(`已達上限：${hard.map(quotaWindowLabel).join('、')}`)
   const lines = [
     '⏸ 額度不足，所有 agent 已暫停',
     `原因：${parts.join('、') || cleanText(pause.reason)}`,

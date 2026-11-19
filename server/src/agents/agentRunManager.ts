@@ -4,6 +4,7 @@ import {
   fakeScriptSchema,
   formatPath,
   parseAgentEventLine,
+  quotaWindowLabel,
   startRunRequestSchema,
 } from '@pixel-ai-office/shared'
 import type {
@@ -25,8 +26,8 @@ import { z } from 'zod'
 import { ServiceError } from '../companies/companyService.ts'
 import type { ClaudeAuthMode } from '../config.ts'
 import type { EventBus } from './eventBus.ts'
-import { lowWindows } from './quota.ts'
-import type { QuotaProvider } from './quota.ts'
+import { hasQuotaProblem, quotaProblems } from './quota.ts'
+import type { QuotaProblems, QuotaProvider, RateLimitObservation } from './quota.ts'
 import type { RunnerHandle, RunnerLauncher } from './runnerLauncher.ts'
 import type { RuntimeState, RuntimeStore } from './runtimeStore.ts'
 import { agentKeyOf, computeAgentStatuses, pickRunsToStart } from './scheduler.ts'
@@ -203,6 +204,7 @@ export class AgentRunManager {
 
   quotaStatus(): QuotaStatus {
     return {
+      provider: this.o.quota.kind,
       snapshot: this.lastSnapshot,
       pauseAtPercent: this.o.settings.quotaPausePercent,
       paused: this.state.quotaPause,
@@ -454,9 +456,26 @@ export class AgentRunManager {
   /** 查額度；到暫停線就暫停（定期執行，也可由 API 觸發） */
   async checkQuota(): Promise<QuotaStatus> {
     const snap = await this.readQuota()
-    const low = lowWindows(snap, this.o.settings.quotaPausePercent)
-    if (!this.state.quotaPause && low.length > 0 && snap) this.triggerQuotaPause(snap, low)
+    const problems = quotaProblems(snap, this.o.settings.quotaPausePercent)
+    if (!this.state.quotaPause && hasQuotaProblem(problems) && snap) {
+      this.triggerQuotaPause(snap, problems)
+    }
     return this.quotaStatus()
+  }
+
+  /**
+   * claude 模式工作的 rate_limit 事件 → 額度來源（只有真的額度來源會收），收完馬上檢查要不要暫停。
+   * 開發用 API（POST /api/dev/quota/rate-limit）也走這裡
+   */
+  async observeRateLimit(ev: RateLimitObservation): Promise<QuotaStatus> {
+    const provider = this.o.quota
+    if (!provider.observeRateLimit) return this.quotaStatus()
+    try {
+      await provider.observeRateLimit(ev)
+    } catch (err) {
+      this.log('error', `記錄額度失敗：${String(err)}`)
+    }
+    return this.checkQuota()
   }
 
   /** 使用者按「恢復」：額度回到暫停線以上才可以 */
@@ -465,12 +484,19 @@ export class AgentRunManager {
       throw new ServiceError(409, 'QUOTA_NOT_PAUSED', '目前沒有因為額度暫停')
     }
     const snap = await this.readQuota()
-    const low = lowWindows(snap, this.o.settings.quotaPausePercent)
-    if (low.length > 0) {
+    const problems = quotaProblems(snap, this.o.settings.quotaPausePercent)
+    if (problems.hardLimit.length > 0) {
       throw new ServiceError(
         409,
         'QUOTA_STILL_LOW',
-        `額度還在 ${this.o.settings.quotaPausePercent}% 以下（${low.map(windowName).join('、')}），不能恢復`,
+        `額度已達上限（${problems.hardLimit.map(quotaWindowLabel).join('、')}），重置前不能恢復`,
+      )
+    }
+    if (problems.windows.length > 0) {
+      throw new ServiceError(
+        409,
+        'QUOTA_STILL_LOW',
+        `額度還在 ${this.o.settings.quotaPausePercent}% 以下（${problems.windows.map(windowName).join('、')}），不能恢復`,
       )
     }
     this.state.quotaPause = null
@@ -489,14 +515,22 @@ export class AgentRunManager {
     return this.quotaStatus()
   }
 
-  private triggerQuotaPause(snap: QuotaSnapshot, windows: Array<'fiveHour' | 'weekly'>): void {
+  private triggerQuotaPause(snap: QuotaSnapshot, problems: QuotaProblems): void {
     const running = this.state.runs.filter((r) => r.status === 'running')
+    const windows = problems.windows
     const detail = windows
+      .filter((w) => !problems.hardLimit.includes(w))
       .map((w) => `${windowName(w)}剩 ${snap[w]?.remainingPercent ?? '?'}%`)
       .join('、')
+    const hard = problems.hardLimit.map(quotaWindowLabel).join('、')
+    const reason =
+      hard !== ''
+        ? `額度已達上限（${hard}${detail ? `；${detail}` : ''}），全部暫停，等使用者恢復`
+        : `額度不足（${detail}，暫停線 ${this.o.settings.quotaPausePercent}%），全部暫停，等使用者恢復`
     const pause = {
-      reason: `額度不足（${detail}，暫停線 ${this.o.settings.quotaPausePercent}%），全部暫停，等使用者恢復`,
+      reason,
       windows,
+      hardLimit: problems.hardLimit,
       at: this.now().toISOString(),
       snapshot: snap,
       interruptedRunIds: running.map((r) => r.id),
@@ -598,9 +632,9 @@ export class AgentRunManager {
     await this.refreshCompanies()
     // 每次開始新工作前先看額度
     const snap = await this.readQuota()
-    const low = lowWindows(snap, this.o.settings.quotaPausePercent)
-    if (low.length > 0 && snap) {
-      this.triggerQuotaPause(snap, low)
+    const problems = quotaProblems(snap, this.o.settings.quotaPausePercent)
+    if (hasQuotaProblem(problems) && snap) {
+      this.triggerQuotaPause(snap, problems)
       return
     }
     const toStart = pickRunsToStart(
@@ -741,6 +775,17 @@ export class AgentRunManager {
           this.scheduleKill(proc)
           this.changed(run)
           void this.pump()
+        }
+        break
+      case 'rate_limit':
+        // 只有 claude 模式的事件算真的額度；假 agent 的事件不能改真的額度
+        if (run.mode === 'claude') {
+          void this.observeRateLimit({
+            status: ev.status,
+            window: ev.window,
+            utilization: ev.utilization,
+            resetsAt: ev.resetsAt,
+          }).catch((err: unknown) => this.log('error', `處理額度事件失敗：${String(err)}`))
         }
         break
       case 'session.finished':
