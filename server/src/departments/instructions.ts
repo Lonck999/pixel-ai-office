@@ -116,6 +116,7 @@ const COMMON_FIELDS = `deliverable 的欄位（都要有；不用的填 null 或
 - needsUi：需求部門判斷要不要畫面（true／false），其他部門 null
 - options：規劃書的方案 [{ "id", "title", "summary", "recommended" }]，其他部門 []
 - workItems：規劃書的工作項目 [{ "id", "title", "doneWhen" }]，其他部門 []
+- options[].id、workItems[].id：只能用小寫英文、數字與連字號，要以英文字母開頭（例如 "option-a"、"wi-1"；不能寫 "A"、"方案A"）
 - impact：專案經理評估需求變更時才填 { "summary", "affectedWorkItemIds": [工作項目 id], "redo": [字串], "extraHours": 數字, "extraCost": 數字, "currency": "TWD" }，否則 null
 - mismatches：文件部門發現文件與實際對不上時才填 [{ "document": 哪份文件, "says": 文件寫什麼, "reality": 實際是什麼, "evidence": 證據 }]（欄位名稱只能是這四個），否則 []
 - classification：專案經理判斷文件對不上時才填（"doc-wrong"｜"impl-wrong"｜"unclear"），否則 null
