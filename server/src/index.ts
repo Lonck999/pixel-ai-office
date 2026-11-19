@@ -64,7 +64,10 @@ async function main(): Promise<void> {
     message,
   ) => console.log(`[${level}] ${message}`)
   const manager = new AgentRunManager({
-    directory: new StoreCompanyDirectory(store, (id) => docker.containerName(id)),
+    directory: new StoreCompanyDirectory(store, (id) => docker.containerName(id), {
+      maxTurns: agentCfg.claudeMaxTurns,
+      model: agentCfg.claudeModel,
+    }),
     launcher,
     quota: new FakeQuotaProvider({
       fiveHour: agentCfg.fakeQuotaFiveHour,

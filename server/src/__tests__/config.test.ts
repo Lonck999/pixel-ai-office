@@ -24,7 +24,20 @@ describe('loadServerConfig', () => {
       quotaPausePercent: 20,
       launcher: 'auto',
       quotaProvider: 'fake',
+      claudeMaxTurns: 30,
+      claudeModel: null,
     })
+  })
+
+  it('PAO_CLAUDE_MAX_TURNS／PAO_CLAUDE_MODEL：claude 模式每件工作的輪數上限與模型', () => {
+    const c = loadServerConfig({
+      PAO_CLAUDE_MAX_TURNS: '8',
+      PAO_CLAUDE_MODEL: ' claude-haiku-4-5 ',
+    })
+    expect(c.agents.claudeMaxTurns).toBe(8)
+    expect(c.agents.claudeModel).toBe('claude-haiku-4-5')
+    expect(() => loadServerConfig({ PAO_CLAUDE_MAX_TURNS: '0' })).toThrow(/PAO_CLAUDE_MAX_TURNS/)
+    expect(() => loadServerConfig({ PAO_CLAUDE_MAX_TURNS: 'abc' })).toThrow(/PAO_CLAUDE_MAX_TURNS/)
   })
 
   it('auth=credentials-file-ro 才掛憑證檔（家目錄的單一檔案）；設 none 會被擋', () => {
