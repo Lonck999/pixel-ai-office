@@ -66,6 +66,20 @@ export function buildExecArgs(o: ExecArgsOptions): string[] {
   return args
 }
 
+/**
+ * docker exec 的工作目錄：這件工作的 cwd（例如 /workspace/.worktrees/wi-1，#70 第二次試跑）。
+ * 只接受公司工作區本身或它底下的路徑，其他一律用工作區（不讓工作跑到工作區外面）
+ */
+export function containerWorkdir(workspace: string, cwd: string | undefined): string {
+  const base = workspace.replace(/\/+$/, '')
+  if (!cwd) return base
+  const c = cwd.replace(/\\/g, '/')
+  if (c === base) return base
+  if (!c.startsWith(`${base}/`)) return base
+  if (c.split('/').some((seg) => seg === '..')) return base
+  return c
+}
+
 /** 要不要把 OAuth token 傳進容器：只有 auth=oauth-token-env 且這件工作是 claude 模式 */
 export function shouldPassOauthToken(auth: ClaudeAuthMode, mode: RunnerJob['mode']): boolean {
   return auth === 'oauth-token-env' && mode === 'claude'
@@ -185,7 +199,7 @@ export class DockerExecLauncher implements RunnerLauncher {
       containerName: spec.containerName,
       runId: spec.job.runId,
       runnerPath: this.o.runnerPath,
-      workdir: this.o.workdir,
+      workdir: containerWorkdir(this.o.workdir, spec.job.cwd),
       passOauthToken,
     })
     const env = buildChildEnv(baseEnv, { passOauthToken })
