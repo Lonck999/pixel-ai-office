@@ -1,4 +1,4 @@
-import type { AgentStatus } from '@pixel-ai-office/shared'
+import type { AgentStatus, QuotaPause } from '@pixel-ai-office/shared'
 import { describeStatus } from './behavior'
 import { currentWork } from './officeFeed'
 import type { OfficeFeedState } from './officeFeed'
@@ -24,14 +24,22 @@ export interface AgentListItem {
   color: string
 }
 
-export function stateTextOf(agent: AgentStatus, departmentName: (id: string) => string): string {
-  return describeStatus(agent, departmentName)
+/** 目前的額度暫停紀錄（沒有暫停是 null）：分辨「額度已達上限」與「額度不足」 */
+export type QuotaPauseLike = Pick<QuotaPause, 'hardLimit' | 'snapshot'> | null | undefined
+
+export function stateTextOf(
+  agent: AgentStatus,
+  departmentName: (id: string) => string,
+  quotaPause?: QuotaPauseLike,
+): string {
+  return describeStatus(agent, departmentName, quotaPause)
 }
 
 export function tooltipInfo(
   state: OfficeFeedState,
   agentId: string,
   departmentName: (id: string) => string,
+  quotaPause?: QuotaPauseLike,
 ): TooltipInfo | null {
   const a = state.agents[agentId]
   if (!a) return null
@@ -39,7 +47,7 @@ export function tooltipInfo(
   return {
     name: a.agentName,
     departmentName: a.departmentName,
-    stateText: stateTextOf(a, departmentName),
+    stateText: stateTextOf(a, departmentName, quotaPause),
     work: work ? `${work.caseTitle}${work.workItem ? `／${work.workItem}` : ''}` : null,
     lastEvent: state.events[agentId]?.[0]?.text ?? null,
     color: departmentColor(a.departmentId),
@@ -51,6 +59,7 @@ export function listItems(
   state: OfficeFeedState,
   departmentOrder: string[],
   departmentName: (id: string) => string,
+  quotaPause?: QuotaPauseLike,
 ): AgentListItem[] {
   const rank = (id: string): number => {
     const i = departmentOrder.indexOf(id)
@@ -65,7 +74,7 @@ export function listItems(
       agentId: a.agentId,
       name: a.agentName,
       departmentName: a.departmentName,
-      stateText: stateTextOf(a, departmentName),
+      stateText: stateTextOf(a, departmentName, quotaPause),
       state: a.state,
       color: departmentColor(a.departmentId),
     }))

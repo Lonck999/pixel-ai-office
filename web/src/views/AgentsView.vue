@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import type { AgentStatus, FakeOutcome } from '@pixel-ai-office/shared'
-import { quotaBars, quotaExtraRows, quotaSourceInfo } from '@/building/quota'
+import { agentQuotaPauseLabel, quotaBars, quotaExtraRows, quotaSourceInfo } from '@/building/quota'
 import { useAgentsStore } from '@/stores/agents'
 import { useCompaniesStore } from '@/stores/companies'
 
@@ -65,7 +65,9 @@ function detail(a: AgentStatus): string {
     return `${a.activity.tool}（${a.activity.kind}）${a.activity.detail ? `：${a.activity.detail}` : ''}`
   if (a.state === 'waiting_user') return a.question ?? ''
   if (a.state === 'waiting_handoff') return a.waitingFor ? `等 ${a.waitingFor}` : ''
-  if (a.state === 'paused') return a.pausedReason === 'quota' ? '額度不足' : '公司暫停'
+  // 額度暫停：目前的暫停有已達上限寫「額度已達上限（重置 …）」，否則「額度不足」
+  if (a.state === 'paused')
+    return a.pausedReason === 'quota' ? agentQuotaPauseLabel(store.quota?.paused) : '公司暫停'
   return a.lastOutcome ? `上次：${a.lastOutcome}` : ''
 }
 

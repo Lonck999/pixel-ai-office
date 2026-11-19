@@ -118,4 +118,35 @@ describe('狀態 → 動作', () => {
       '暫停（額度不足）',
     )
   })
+
+  it('額度暫停：目前的暫停是已達上限寫「額度已達上限（重置 …）」，% 暫停寫「額度不足」', () => {
+    const paused = status({ state: 'paused', pausedReason: 'quota' })
+    const snapshot = {
+      source: 'claude-events' as const,
+      fiveHour: null,
+      // 1795082400 = 11/19 18:00 台灣時間
+      weekly: { remainingPercent: 0, resetsAt: new Date(1795082400 * 1000).toISOString() },
+      updatedAt: '2026-11-19T04:00:00.000Z',
+    }
+    const hard = describeStatus(paused, undefined, { hardLimit: ['weekly'], snapshot })
+    expect(hard).toBe('暫停：額度已達上限（重置 每週額度 11/19 18:00（台灣時間））')
+    expect(hard).not.toContain('額度不足')
+    // 不知道重置時間：只寫已達上限
+    expect(
+      describeStatus(paused, undefined, {
+        hardLimit: ['weekly'],
+        snapshot: { ...snapshot, weekly: { remainingPercent: 0, resetsAt: null } },
+      }),
+    ).toBe('暫停：額度已達上限')
+    // % 暫停（hardLimit 空的）或沒有暫停紀錄：額度不足
+    expect(describeStatus(paused, undefined, { hardLimit: [], snapshot })).toBe('暫停（額度不足）')
+    expect(describeStatus(paused, undefined, null)).toBe('暫停（額度不足）')
+    // 公司暫停不受額度暫停紀錄影響
+    expect(
+      describeStatus(status({ state: 'paused', pausedReason: 'company' }), undefined, {
+        hardLimit: ['weekly'],
+        snapshot,
+      }),
+    ).toBe('暫停（公司暫停）')
+  })
 })

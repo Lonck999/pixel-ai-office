@@ -65,6 +65,31 @@ describe('AgentTooltip', () => {
     expect(w.attributes('role')).toBe('tooltip')
   })
 
+  it('額度暫停：已達上限寫「額度已達上限（重置 …）」，% 暫停寫「額度不足」（提示與清單一樣）', () => {
+    const s = reduceFeed(emptyFeed('acme'), {
+      type: 'agent.status',
+      agent: agent({ state: 'paused', pausedReason: 'quota', question: null }),
+    })
+    const snapshot = {
+      source: 'claude-events' as const,
+      fiveHour: null,
+      // 1795082400 = 11/19 18:00 台灣時間
+      weekly: { remainingPercent: 0, resetsAt: new Date(1795082400 * 1000).toISOString() },
+      updatedAt: '2026-11-19T04:00:00.000Z',
+    }
+    const hard = tooltipInfo(s, 'requirements-1', (id) => id, { hardLimit: ['weekly'], snapshot })!
+    expect(hard.stateText).toBe('暫停：額度已達上限（重置 每週額度 11/19 18:00（台灣時間））')
+    expect(mount(AgentTooltip, { props: { info: hard, x: 0, y: 0 } }).text()).toContain(
+      '額度已達上限（重置 每週額度 11/19 18:00（台灣時間））',
+    )
+    expect(listItems(s, [], (id) => id, { hardLimit: ['weekly'], snapshot })[0]?.stateText).toBe(
+      hard.stateText,
+    )
+    const soft = tooltipInfo(s, 'requirements-1', (id) => id, { hardLimit: [], snapshot })!
+    expect(soft.stateText).toBe('暫停（額度不足）')
+    expect(tooltipInfo(s, 'requirements-1', (id) => id)!.stateText).toBe('暫停（額度不足）')
+  })
+
   it('沒有這個 agent 時沒有提示', () => {
     expect(tooltipInfo(emptyFeed('acme'), 'nope', (id) => id)).toBeNull()
   })

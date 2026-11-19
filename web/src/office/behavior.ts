@@ -1,4 +1,5 @@
-import type { AgentState, AgentStatus, ToolKind } from '@pixel-ai-office/shared'
+import type { AgentState, AgentStatus, QuotaPause, ToolKind } from '@pixel-ai-office/shared'
+import { agentQuotaPauseLabel } from '@/building/quota'
 import type { CharacterAnimName } from './assetPack'
 
 /**
@@ -104,10 +105,14 @@ export function behaviorFor(status: StatusLike): Behavior {
   }
 }
 
-/** 給人看的狀態說明（tooltip、清單） */
+/**
+ * 給人看的狀態說明（tooltip、側邊面板、清單）。
+ * quotaPause = 目前的額度暫停紀錄：已達上限時額度暫停寫「額度已達上限（重置 …）」，否則寫「額度不足」。
+ */
 export function describeStatus(
   status: StatusLike & Pick<AgentStatus, 'question' | 'waitingFor'>,
   departmentName?: (id: string) => string,
+  quotaPause?: Pick<QuotaPause, 'hardLimit' | 'snapshot'> | null,
 ): string {
   const label = STATE_LABEL[status.state]
   switch (status.state) {
@@ -124,11 +129,12 @@ export function describeStatus(
     case 'queued':
       return status.queuePosition ? `${label}（第 ${status.queuePosition} 位）` : label
     case 'paused':
-      return status.pausedReason === 'quota'
-        ? `${label}（額度不足）`
-        : status.pausedReason === 'company'
-          ? `${label}（公司暫停）`
-          : label
+      if (status.pausedReason === 'quota') {
+        const q = agentQuotaPauseLabel(quotaPause)
+        // 已達上限的標籤本身有括號（重置時間），改用冒號避免括號套括號
+        return q === '額度不足' ? `${label}（額度不足）` : `${label}：${q}`
+      }
+      return status.pausedReason === 'company' ? `${label}（公司暫停）` : label
     default:
       return label
   }

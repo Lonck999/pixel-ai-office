@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import type { CompanyRecord } from '@pixel-ai-office/shared'
+import type { AgentStatus, CompanyRecord, QuotaPause } from '@pixel-ai-office/shared'
 
 // 辦公室畫面（#66）：自己這家公司被別的分頁暫停／封存時，經 SSE 公司事件馬上顯示
 
@@ -66,6 +66,50 @@ function json(body: unknown, status = 200): Response {
 }
 
 let serverCompany: CompanyRecord
+let serverAgents: AgentStatus[]
+let serverPause: QuotaPause | null
+
+function agent(over: Partial<AgentStatus> = {}): AgentStatus {
+  return {
+    companyId: 'acme',
+    departmentId: 'requirements',
+    agentId: 'requirements-1',
+    departmentName: '需求部門',
+    agentName: '需求分析',
+    toolProfile: null,
+    promptFile: null,
+    sdkTools: [],
+    state: 'paused',
+    queuePosition: null,
+    runId: null,
+    activity: null,
+    question: null,
+    waitingFor: null,
+    pausedReason: 'quota',
+    lastOutcome: null,
+    updatedAt: T0,
+    ...over,
+  }
+}
+
+const SNAP = {
+  source: 'claude-events' as const,
+  fiveHour: null,
+  // 1795082400 = 11/19 18:00 台灣時間
+  weekly: { remainingPercent: 12, resetsAt: new Date(1795082400 * 1000).toISOString() },
+  updatedAt: T0,
+}
+
+function pause(hardLimit: string[]): QuotaPause {
+  return {
+    reason: hardLimit.length ? '每週額度已達上限' : '每週額度剩 12%',
+    windows: ['weekly'],
+    hardLimit,
+    at: T0,
+    snapshot: SNAP,
+    interruptedRunIds: [],
+  }
+}
 
 beforeEach(async () => {
   const { readFileSync } = await import('node:fs')
@@ -74,6 +118,8 @@ beforeEach(async () => {
     readFileSync(join(process.cwd(), '../config/defaults/layout.json'), 'utf8'),
   ) as unknown
   serverCompany = company()
+  serverAgents = []
+  serverPause = null
   vi.stubGlobal(
     'fetch',
     vi.fn<typeof fetch>((input) => {
@@ -85,9 +131,9 @@ beforeEach(async () => {
       if (url === '/api/companies/acme/agents')
         return Promise.resolve(
           json({
-            agents: [],
+            agents: serverAgents,
             slots: { used: 0, max: 3, queued: 0 },
-            quota: { pauseAtPercent: 20, snapshot: null, paused: null },
+            quota: { pauseAtPercent: 20, snapshot: null, paused: serverPause },
             defaultMode: 'fake',
             auth: 'none',
           }),
@@ -164,5 +210,36 @@ describe('OfficeView（公司狀態）', () => {
     serverCompany = company({ status: 'paused', updatedAt: T1 })
     const w = await mountView()
     expect(w.find('[data-testid="company-banner"]').text()).toContain('這家公司暫停中')
+  })
+})
+
+describe('OfficeView（agent 的額度暫停標籤）', () => {
+  it('% 暫停寫「額度不足」；收到已達上限的 quota.paused → 清單與側邊面板改「額度已達上限（重置 …）」', async () => {
+    serverAgents = [agent()]
+    serverPause = pause([])
+    const w = await mountView()
+    const item = () => w.find('[data-test="agent-item-requirements-1"]')
+    expect(item().text()).toContain('暫停（額度不足）')
+    await item().trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="panel-state"]').text()).toBe('暫停（額度不足）')
+    FakeEventSource.last!.emit('quota.paused', { type: 'quota.paused', pause: pause(['weekly']) })
+    await flushPromises()
+    const hard = '暫停：額度已達上限（重置 每週額度 11/19 18:00（台灣時間））'
+    expect(item().text()).toContain(hard)
+    expect(w.find('[data-test="panel-state"]').text()).toBe(hard)
+    expect(w.text()).not.toContain('額度不足')
+    FakeEventSource.last!.emit('quota.resumed', { type: 'quota.resumed' })
+    await flushPromises()
+    expect(item().text()).toContain('暫停（額度不足）')
+  })
+
+  it('打開時已經是已達上限：快照就顯示「額度已達上限」', async () => {
+    serverAgents = [agent()]
+    serverPause = pause(['weekly'])
+    const w = await mountView()
+    expect(w.find('[data-test="agent-item-requirements-1"]').text()).toContain(
+      '額度已達上限（重置 每週額度 11/19 18:00（台灣時間））',
+    )
   })
 })
