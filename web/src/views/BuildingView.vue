@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { resumeQuota } from '@/api/agents'
 import { agentsOf, allQuestions } from '@/building/buildingFeed'
 import { asBuildingPack } from '@/building/buildingPack'
@@ -286,6 +286,13 @@ onUnmounted(() => {
           :resume-error="resumeError"
           @resume="onResume"
         />
+        <nav class="quick" aria-label="其他頁面">
+          <RouterLink to="/skills">技能庫</RouterLink>
+          <RouterLink to="/docs">文件</RouterLink>
+          <RouterLink to="/records">工作紀錄</RouterLink>
+          <RouterLink to="/usage">用量與費用</RouterLink>
+          <RouterLink to="/companies">公司清單</RouterLink>
+        </nav>
       </aside>
     </div>
 
@@ -414,6 +421,12 @@ onUnmounted(() => {
   .grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+.quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 14px;
 }
 .legend {
   display: flex;

@@ -68,7 +68,7 @@ describe('大樓版面', () => {
     expect(f.windowXs[0]).toBe(f.plateX + f.plateW)
     expect(f.windowXs[1]! - f.windowXs[0]!).toBe(16)
     // 最後一扇窗的右邊就是右柱子
-    expect(f.windowXs.at(-1)! + 16).toBe(f.x + f.w - 16)
+    expect(f.windowXs[f.windowXs.length - 1]! + 16).toBe(f.x + f.w - 16)
     expect(computeBuildingLayout([{ companyId: 'a', windows: 1 }], M).windowCells).toBe(6)
   })
 

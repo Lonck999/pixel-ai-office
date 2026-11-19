@@ -22,7 +22,7 @@ import {
   orderFloors,
   windowStateOf,
 } from '../building/floorState'
-import { aggregateInbox, answerHref, waitedText } from '../building/inbox'
+import { aggregateInbox, answerHref, gateTitle, waitedText } from '../building/inbox'
 import { clampPercent, quotaBars, quotaLevel, quotaPauseText } from '../building/quota'
 import { reconnectDelay } from '../building/useBuildingFeed'
 import { emptyFeed, reduceFeed } from '../office/officeFeed'
@@ -116,6 +116,8 @@ function gate(
     comment: null,
     auto: false,
     changeRequestId: null,
+    skillId: null,
+    skillVersion: null,
     detail: null,
     createdAt,
     resolvedAt: null,
@@ -379,6 +381,35 @@ describe('待你處理清單', () => {
     expect(items[0]!.detail).toBe('requirements（由 pm 轉）：這個功能給誰用？')
     // 沒給公司清單時全部列出（公司名用 id）
     expect(aggregateInbox(s, null).map((i) => i.id)).toContain('qz')
+  })
+
+  it('外來技能關卡（#69）：標成「外來技能確認」、連到技能庫；不認得的關卡種類不會被當成結案', () => {
+    let s = emptyBuildingFeed()
+    s = reduceBuilding(s, {
+      type: 'gate.opened',
+      gate: {
+        ...gate('a', 'gs'),
+        kind: 'skill',
+        skillId: 'pdf-tools',
+        skillVersion: '1.2.0',
+        options: [],
+      },
+    })
+    s = reduceBuilding(s, {
+      type: 'gate.opened',
+      gate: { ...gate('a', 'gx', 'open', T2), kind: 'future-kind' as never },
+    })
+    const items = aggregateInbox(s, [company('a')])
+    expect(items.find((i) => i.id === 'gs')).toMatchObject({
+      title: '外來技能確認',
+      href: '/skills',
+      detail: '技能「pdf-tools v1.2.0」等你點頭才放進共用技能庫',
+    })
+    const unknown = items.find((i) => i.id === 'gx')!
+    expect(unknown.title).toBe('等你確認')
+    expect(unknown.title).not.toContain('結案')
+    expect(unknown.href).toBe('/cases?company=a&case=case-a')
+    expect(gateTitle('close')).toBe('確認結案')
   })
 
   it('同一時間：優先公司在前', () => {

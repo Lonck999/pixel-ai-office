@@ -23,10 +23,31 @@ export interface InboxItem {
   priority: boolean
 }
 
-const GATE_TITLE: Record<CaseGate['kind'], string> = {
+const GATE_TITLE: Record<string, string> = {
   plan: '確認規劃書（選方案）',
   close: '確認結案',
   change: '確認需求變更',
+  // #69：外來技能等你點頭才放進共用技能庫（在技能庫頁同意／不同意）
+  skill: '外來技能確認',
+}
+
+/** 關卡的標題；不認得的種類（之後新增的）只寫「等你確認」，不會被當成結案或規劃確認 */
+export function gateTitle(kind: string): string {
+  return GATE_TITLE[kind] ?? '等你確認'
+}
+
+/** 關卡去哪裡處理：外來技能到技能庫頁，其他到案件頁 */
+export function gateHref(g: Pick<CaseGate, 'kind' | 'companyId' | 'caseId'>): string {
+  if (g.kind === 'skill') return '/skills'
+  return answerHref(g.companyId, g.caseId)
+}
+
+function gateDetail(g: CaseGate): string {
+  if (g.kind === 'skill') {
+    const name = [g.skillId, g.skillVersion ? `v${g.skillVersion}` : null].filter(Boolean).join(' ')
+    return name ? `技能「${name}」等你點頭才放進共用技能庫` : '外來技能等你點頭才放進共用技能庫'
+  }
+  return g.detail ?? (g.options.length ? `${g.options.length} 個方案` : '')
 }
 
 const QUESTION_TITLE: Record<CaseQuestion['kind'], string> = {
@@ -85,10 +106,10 @@ export function aggregateInbox(
       companyName: byId.get(g.companyId)?.name ?? g.companyId,
       caseId: g.caseId,
       caseTitle: caseTitle(g.caseId),
-      title: GATE_TITLE[g.kind] ?? '確認',
-      detail: g.detail ?? (g.options.length ? `${g.options.length} 個方案` : ''),
+      title: gateTitle(g.kind),
+      detail: gateDetail(g),
       createdAt: g.createdAt,
-      href: answerHref(g.companyId, g.caseId),
+      href: gateHref(g),
       priority: byId.get(g.companyId)?.priority ?? false,
     })
   }
