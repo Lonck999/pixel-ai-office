@@ -505,6 +505,13 @@ export class FlowEngine {
             step.status = 'pending'
           }
         } else if (step.status === 'waiting_user' || step.status === 'held') {
+          // 問問題的那次工作還停在「等使用者」：收掉（#70：回答後重派了新的一次，舊的那次一直掛著 waiting_user）
+          const last = step.runIds.at(-1)
+          if (step.status === 'waiting_user' && last && last !== step.currentRunId) {
+            if (this.o.manager.peekRun(last)?.status === 'waiting_user') {
+              await this.o.manager.cancelRun(last).catch(() => undefined)
+            }
+          }
           step.status = 'pending'
         }
       }
@@ -614,6 +621,15 @@ export class FlowEngine {
         q.status = 'resolved'
         q.note = '案件已結案'
         this.o.bus.publish({ type: 'question.updated', question: { ...q } })
+      }
+      // 還沒派出的步驟不會再派（結案後只派文件副本），直接標成取消，不留在案件裡（#70）
+      const dropped = c.steps.filter((x) => x.status === 'pending' && x.kind !== 'copy')
+      for (const x of dropped) {
+        x.status = 'cancelled'
+        x.updatedAt = this.iso()
+      }
+      if (dropped.length > 0) {
+        this.note(c, 'steps.dropped', `結案：${dropped.length} 件還沒派出的工作不做了`)
       }
       this.o.bus.publish({ type: 'gate.resolved', gate: { ...gate } })
       this.note(c, 'case.closed', '你點頭了，案件結案', { gateId: gate.id, handoffId: h.id })
@@ -1154,6 +1170,20 @@ export class FlowEngine {
   ): void {
     step.status = 'held'
     step.updatedAt = this.iso()
+    // 已結案／取消的案件不再開問題（#70：結案後還在跑的文件副本被取消，曾經在已結案的案件開出「要不要重做」）
+    if (!isOpen(c)) {
+      step.status = 'cancelled'
+      this.note(
+        c,
+        'step.dropped',
+        `案件已經結束，「${this.deptName(cfg, step.departmentId)}」沒完成的工作不再重做：${reason}`,
+        {
+          stepId: step.id,
+          runId: run?.id ?? null,
+        },
+      )
+      return
+    }
     this.openQuestion(c, cfg, {
       kind: 'failure',
       askedBy: this.ownerRef(cfg),
@@ -2286,6 +2316,30 @@ export class FlowEngine {
     docsHandoff: Handoff,
   ): void {
     const owner = this.ownerRef(cfg)
+    // 已結案／取消：只記下來，不再開判斷步驟（#70：結案後的文件副本回報對不上，留下永遠不會派出的步驟）
+    if (!isOpen(c)) {
+      this.note(c, 'mismatch.ignored', `案件已經結束，不處理文件對不上：${r.document}`, {
+        handoffId: docsHandoff.id,
+        stepId: step.id,
+      })
+      return
+    }
+    // 同一份文件已經有還沒處理完的對不上：不重複開（#70：文件部門每次更新都回報同一件事，專案經理判斷了 3 次）
+    const same = c.mismatches.find(
+      (x) =>
+        x.document.trim() === r.document.trim() &&
+        x.status !== 'resolved' &&
+        x.status !== 'cancelled',
+    )
+    if (same) {
+      this.note(
+        c,
+        'mismatch.duplicate',
+        `「${this.deptName(cfg, step.departmentId)}」又回報「${r.document}」對不上；同一份文件的回報（${same.id}）還在處理，不重複開`,
+        { handoffId: docsHandoff.id, stepId: step.id },
+      )
+      return
+    }
     const m: CaseMismatch = {
       ...r,
       id: this.nextId(c, 'm'),
@@ -3979,7 +4033,9 @@ export class FlowEngine {
       parentStepId: init.parentStepId ?? null,
       requestKind: init.requestKind ?? null,
       inputHandoffIds: [...init.inputHandoffIds],
-      status: 'pending',
+      // 案件已結束：結案後還在跑的工作交回來時可能再開步驟（例如專案經理判斷完文件對不上要文件部門改），
+      // 這些不會再派出（結案後只派文件副本），直接標成取消，不留下永遠等著的步驟（#70）
+      status: !isOpen(c) && init.kind !== 'copy' ? 'cancelled' : 'pending',
       runIds: [],
       currentRunId: null,
       waitingForStepIds: [],
