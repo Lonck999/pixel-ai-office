@@ -20,6 +20,8 @@ import { StoreFlowDirectory } from './flow/flowDirectory.ts'
 import { FlowEngine } from './flow/flowEngine.ts'
 import { WorkspaceGit, dockerGitRunner } from './flow/workspaceGit.ts'
 import { attachLibrary, createLibrary } from './library/index.ts'
+import { NightModeController } from './nightMode/controller.ts'
+import { DevClock } from './nightMode/routes.ts'
 import { TelegramBot } from './telegram/bot.ts'
 
 async function main(): Promise<void> {
@@ -31,6 +33,9 @@ async function main(): Promise<void> {
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'server', 'package.json'), 'utf8')) as {
     version: string
   }
+  // 開發用時鐘（PAO_DEV_CLOCK=true，只在開發環境）：模擬夜間用；平常就是真的時間
+  const devClock = config.nightMode.devClock ? new DevClock() : null
+  const now: () => Date = devClock ? () => devClock.now() : () => new Date()
   const docker = new DockerManager(config.docker, execFileRunner)
   const store = new CompanyStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`))
   // agent 執行層（#63）
@@ -70,16 +75,22 @@ async function main(): Promise<void> {
   if (agentCfg.quotaProvider === 'claude-events') {
     const real = new ClaudeEventsQuotaProvider({
       file: claudeQuotaFile(config.dataDir),
+      now,
       onWarn: (msg) => console.warn(`[警告] ${msg}`),
     })
     await real.load()
     quota = real
   } else {
-    quota = new FakeQuotaProvider({
-      fiveHour: agentCfg.fakeQuotaFiveHour,
-      weekly: agentCfg.fakeQuotaWeekly,
-    })
+    quota = new FakeQuotaProvider(
+      {
+        fiveHour: agentCfg.fakeQuotaFiveHour,
+        weekly: agentCfg.fakeQuotaWeekly,
+      },
+      now,
+    )
   }
+  // 夜間自動模式（docs/12）：manager 與夜間模式互相用到，先宣告
+  let night: NightModeController | null = null
   const manager = new AgentRunManager({
     directory: new StoreCompanyDirectory(store, (id) => docker.containerName(id), {
       maxTurns: agentCfg.claudeMaxTurns,
@@ -99,6 +110,8 @@ async function main(): Promise<void> {
       containerWorkspace: config.docker.containerWorkspace,
     },
     log: (level, message, data) => logAgent(level, message, data),
+    now,
+    nightRules: () => night?.nightRulesActive() ?? false,
   })
   const service = new CompanyService({
     store,
@@ -123,6 +136,7 @@ async function main(): Promise<void> {
     store: new CaseStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`)),
     settings: { ...config.flow, mode: agentCfg.defaultMode },
     log: (level, message, data) => logAgent(level, message, data),
+    now,
     skills: library.skills,
     research: library.research,
     documents: library.documents,
@@ -174,8 +188,25 @@ async function main(): Promise<void> {
           directory: flowDirectory,
           bus,
           log: (level, message, data) => logAgent(level, message, data),
+          now,
+          // 夜間：問題與確認先不送，09:00 晨報後補送
+          deferOutgoing: () => night?.deferNotifications() ?? false,
         })
       : null
+  night = new NightModeController({
+    settings: config.nightMode,
+    pauseAtPercent: agentCfg.quotaPausePercent,
+    manager,
+    bus,
+    dataDir: config.dataDir,
+    flow: engine,
+    sender: () => telegram,
+    companyName: (id) => companyNames.get(id) ?? null,
+    webBaseUrl: tg.webBaseUrl,
+    now,
+    log: (level, message, data) => logAgent(level, message, data),
+  })
+  const nightCtl = night
   const app = buildApp({
     service,
     version: pkg.version,
@@ -194,14 +225,23 @@ async function main(): Promise<void> {
       settings: library.settings,
     },
     telegram: { status: () => (telegram ? telegram.status() : { enabled: false }) },
+    nightMode: {
+      night: nightCtl,
+      devClock,
+      afterClockChange: async () => {
+        await manager.checkQuota()
+      },
+    },
   })
   logAgent = (level, message, data) => app.log[level](data ?? {}, message)
   await manager.init()
   // 流程引擎要在 agent 執行層之後啟動：重新啟動時接續上次的案件
   await engine.init()
   attached.records.startRetention()
-  // 機器人在流程引擎之後啟動：補送機器人沒開時開出來的問題與確認
+  // 機器人在流程引擎之後啟動：補送機器人沒開時開出來的問題與確認（夜間先不送）
   if (telegram) await telegram.start()
+  // 夜間自動模式：重開時接續排好的自動恢復；夜間已經過了就補送晨報
+  await nightCtl.init()
 
   app.log.info(
     {
@@ -221,6 +261,7 @@ async function main(): Promise<void> {
         ? { source: config.docker.skills.dir, target: config.docker.skills.target, readonly: true }
         : null,
       library: config.library,
+      nightMode: config.nightMode,
       // 只記錄有沒有開、允許幾個人；token 絕不記錄
       telegram: {
         enabled: tg.enabled,
@@ -239,6 +280,7 @@ async function main(): Promise<void> {
 
   const shutdown = async (signal: string) => {
     app.log.info(`收到 ${signal}，關閉伺服器`)
+    await nightCtl.close()
     await telegram?.stop()
     await engine.close()
     await manager.close()

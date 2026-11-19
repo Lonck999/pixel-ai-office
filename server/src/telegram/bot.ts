@@ -76,6 +76,11 @@ export interface TelegramBotOptions {
   poll?: boolean
   /** 輪詢出錯時第一次等幾毫秒（之後加倍，最多 60 秒） */
   pollBackoffMs?: number
+  /**
+   * 夜間自動模式（docs/12）：回 true 時問題、確認、提醒、額度暫停／恢復先不送
+   * （夜間模式自己記下來，09:00 晨報後再補送還開著的問題與確認）。不給 = 一直照常送
+   */
+  deferOutgoing?: () => boolean
 }
 
 export interface TelegramStatus {
@@ -154,8 +159,8 @@ export class TelegramBot {
   async start(): Promise<void> {
     await this.store.load()
     this.unsubscribe = this.o.bus.subscribe((m) => this.onEvent(m.event))
-    // 機器人沒開時開出來的問題與確認：補送（已經送過的不重送）
-    await this.serial(() => this.syncOpenItems())
+    // 機器人沒開時開出來的問題與確認：補送（已經送過的不重送）；夜間先不送，等晨報
+    if (!this.deferred()) await this.serial(() => this.syncOpenItems())
     if (this.o.poll !== false) this.loop = this.pollLoop()
     this.log('info', 'Telegram 機器人已啟動', {
       apiBase: this.o.settings.apiBase,
@@ -188,7 +193,39 @@ export class TelegramBot {
 
   /* ───────── 出：平台事件 → Telegram ───────── */
 
+  private deferred(): boolean {
+    return this.o.deferOutgoing?.() ?? false
+  }
+
+  /**
+   * 夜間結束：送晨報，接著補送還開著、還沒送過的問題與確認（帶按鈕，跟平常一樣可以直接回答）。
+   * 回傳晨報有沒有送出
+   */
+  sendMorningReport(text: string): Promise<{ ok: boolean; error: string | null }> {
+    return this.serial(async () => {
+      const before = this.stats.lastError
+      const ids = await this.sendText(text)
+      const ok = ids.length > 0
+      await this.syncOpenItems()
+      return {
+        ok,
+        error: ok ? null : this.stats.lastError !== before ? this.stats.lastError : '送不出去',
+      }
+    })
+  }
+
   private onEvent(e: PlatformEvent): void {
+    // 夜間：要找使用者的通知先不送（網頁照常馬上看得到），09:00 晨報一起處理
+    if (
+      this.deferred() &&
+      (e.type === 'question.opened' ||
+        e.type === 'gate.opened' ||
+        e.type === 'reminder.due' ||
+        e.type === 'quota.paused' ||
+        e.type === 'quota.resumed')
+    ) {
+      return
+    }
     switch (e.type) {
       case 'question.opened':
         void this.serial(() => this.sendItem('question', e.question.caseId, e.question.id))
