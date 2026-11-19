@@ -163,7 +163,7 @@
     {
       "id": "review",
       "name": "審查（只讀＋git 檢視與合併）",
-      "description": "讀程式與改動差異、讀規劃書與驗證報告；Bash 只能跑唯讀 git 指令與 git merge",
+      "description": "讀程式與改動差異、讀規劃書與驗證報告；Bash 只能跑唯讀 git 指令、切回主線（git switch main）與 git merge",
       "tools": ["Read", "Glob", "Grep", "Bash"],
       "allowedTools": [
         "Read",
@@ -176,7 +176,9 @@
         "Bash(git branch *)",
         "Bash(git merge *)",
         "Bash(git rev-parse *)",
-        "Bash(git ls-files *)"
+        "Bash(git ls-files *)",
+        "Bash(git switch main)",
+        "Bash(git switch master)"
       ],
       "disallowedTools": [
         "Write",
@@ -198,9 +200,21 @@
           "git branch",
           "git merge",
           "git rev-parse",
-          "git ls-files"
+          "git ls-files",
+          "git switch main",
+          "git switch master"
         ],
-        "deny": ["git push", "git merge --abort", "git branch -D", "git branch -d"]
+        "deny": [
+          "git push",
+          "git merge --abort",
+          "git branch -D",
+          "git branch -d",
+          "git switch main -f",
+          "git switch main --force",
+          "git switch main --discard-changes",
+          "git switch main -c",
+          "git switch main -C"
+        ]
       }
     },
     {
