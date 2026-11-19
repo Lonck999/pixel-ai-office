@@ -1,9 +1,9 @@
 /**
- * Claude Agent SDK 模式（未實測（等登入方式決定））。
+ * Claude Agent SDK 模式。
  *
- * 這個檔案的程式會通過型別檢查與建置（對照真的 @anthropic-ai/claude-agent-sdk 型別），
- * 但使用者決定「先不登入」，所以從來沒有真的跑過、沒有對 Anthropic 發過任何請求。
- * 等登入方式決定後要實測：hooks 觸發時機、AskUserQuestion 攔截、取消、用量欄位。
+ * 2026-11-19 第一次真的實測（oauth-token-env，結果見 docs/04_agent執行層說明.md「實測結果」）：
+ * 登入、hooks（PreToolUse／PostToolUse）、交付解析、取消、usage 與 rate_limit 事件都確認過；
+ * AskUserQuestion 攔截還沒實際觸發過（agent 照系統提示改寫 NEEDS_USER_INPUT）。
  *
  * 規則：
  * - 每件工作都是全新對話：不傳 resume／continue，persistSession=false（不寫對話紀錄、無法接續）
@@ -58,12 +58,23 @@ export function askUserQuestionText(input: unknown): string {
   return typeof q === 'string' && q.trim() !== '' ? q.trim() : 'agent 需要你回答一個問題'
 }
 
-/** 最後一段話裡的「NEEDS_USER_INPUT: 問題」 */
+/**
+ * 最後一段話裡的「NEEDS_USER_INPUT: 問題」。
+ * 問題只取到空白行或 ``` 區塊之前（實測：agent 常在標記後面接著交付 JSON，不能把 JSON 當成問題）
+ */
 export function extractNeedsUserQuestion(text: string): string | null {
   const at = text.lastIndexOf(NEEDS_USER_MARKER)
   if (at === -1) return null
-  const q = text.slice(at + NEEDS_USER_MARKER.length).trim()
+  const rest = text.slice(at + NEEDS_USER_MARKER.length)
+  const end = rest.search(/\n[ \t]*\n|```/)
+  const q = (end === -1 ? rest : rest.slice(0, end)).trim()
   return q === '' ? null : clip(q, 4000)
+}
+
+/** 交付通過時，工作的摘要用交付的 done（不把整段回覆與 JSON 塞進摘要） */
+export function deliverableSummary(done: string, fallback: string): string {
+  const d = done.trim()
+  return d === '' ? fallback : d
 }
 
 export interface MapState {
@@ -291,6 +302,7 @@ export async function runClaude(
     }
     // 交付：最後一段回覆（result 的文字；沒有就用最後一則 assistant 文字）裡的 ```json
     let deliverableProblem: string | null = null
+    let deliverableDone: string | null = null
     if (!signal.aborted && !state.resultIsError) {
       const texts = [state.lastResultText, state.lastAssistantText].filter(
         (t): t is string => typeof t === 'string' && t.trim() !== '',
@@ -300,6 +312,7 @@ export async function runClaude(
       if (parsed.ok) {
         if (parsed.warning) out.emit({ type: 'notice', message: parsed.warning })
         out.emit({ type: 'deliverable', deliverable: parsed.deliverable })
+        deliverableDone = parsed.deliverable.done
         if (
           question === null &&
           parsed.deliverable.decision === 'question' &&
@@ -341,7 +354,11 @@ export async function runClaude(
         summary: clip(
           deliverableProblem
             ? `沒有有效的交付：${deliverableProblem}`
-            : (state.lastResultText ?? (question ? '需要使用者回答' : '完成')),
+            : question
+              ? `需要使用者回答：${question}`
+              : deliverableDone !== null
+                ? deliverableSummary(deliverableDone, '完成')
+                : (state.lastResultText ?? '完成'),
           4000,
         ),
         durationMs,

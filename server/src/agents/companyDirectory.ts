@@ -5,14 +5,23 @@ import { claudeJobOptionsFor } from '../departments/instructions.ts'
 import type { CompanyDirectory } from './agentRunManager.ts'
 import type { CompanyInfo, DepartmentInfo } from './scheduler.ts'
 
+/** 平台層的 claude 模式設定（PAO_CLAUDE_MAX_TURNS、PAO_CLAUDE_MODEL），每個部門都套用 */
+export type ClaudeBaseOptions = Partial<Pick<ClaudeJobOptions, 'model' | 'maxTurns'>>
+
 /** 從公司狀態檔與各公司自己的 departments.json 讀資料（部門設定第一次讀後快取） */
 export class StoreCompanyDirectory implements CompanyDirectory {
   private readonly store: CompanyStore
   private readonly containerName: (companyId: string) => string
+  private readonly claudeBase: ClaudeBaseOptions
 
-  constructor(store: CompanyStore, containerName: (companyId: string) => string) {
+  constructor(
+    store: CompanyStore,
+    containerName: (companyId: string) => string,
+    claudeBase: ClaudeBaseOptions = {},
+  ) {
     this.store = store
     this.containerName = containerName
+    this.claudeBase = claudeBase
   }
 
   async list(): Promise<CompanyInfo[]> {
@@ -45,7 +54,13 @@ export class StoreCompanyDirectory implements CompanyDirectory {
   async claudeOptions(key: AgentKey): Promise<ClaudeJobOptions | null> {
     const dir = this.store.configDir(key.companyId)
     const config = await loadCompanyConfigDir(dir)
-    return claudeJobOptionsFor(dir, config.departments, key.departmentId, key.agentId)
+    return claudeJobOptionsFor(
+      dir,
+      config.departments,
+      key.departmentId,
+      key.agentId,
+      this.claudeBase,
+    )
   }
 
   workspaceDir(companyId: string): string {

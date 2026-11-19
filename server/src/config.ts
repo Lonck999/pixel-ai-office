@@ -66,6 +66,10 @@ export interface AgentSettings {
   cancelGraceMs: number
   /** 開發用 API（設定假額度、設定等交付） */
   devRoutes: boolean
+  /** claude 模式每件工作最多幾輪（SDK maxTurns；PAO_CLAUDE_MAX_TURNS，預設 30） */
+  claudeMaxTurns: number
+  /** claude 模式用哪個模型（SDK model；PAO_CLAUDE_MODEL，不設 = SDK 預設） */
+  claudeModel: string | null
 }
 
 /** 流程引擎（#64）的設定 */
@@ -213,6 +217,7 @@ export const DEFAULTS = {
   containerRunnerPath: '/opt/agent-runner/dist/main.js',
   localRunnerPath: 'agent-runner/dist/main.js',
   cancelGraceMs: 10_000,
+  claudeMaxTurns: 30,
   // 退件 3 次、卡住 30 分鐘找使用者；等使用者每天提醒一次（使用者 2026-11-18 決定）
   flowMaxRejects: PLATFORM_RULES.maxRejectsBeforeEscalate,
   flowStuckMinutes: PLATFORM_RULES.stuckMinutesBeforeEscalate,
@@ -417,6 +422,14 @@ export function loadServerConfig(
         600_000,
       ),
       devRoutes: parseBool(env.PAO_DEV_ROUTES, true, 'PAO_DEV_ROUTES'),
+      claudeMaxTurns: parseIntIn(
+        env.PAO_CLAUDE_MAX_TURNS,
+        DEFAULTS.claudeMaxTurns,
+        'PAO_CLAUDE_MAX_TURNS',
+        1,
+        500,
+      ),
+      claudeModel: env.PAO_CLAUDE_MODEL?.trim() || null,
     },
     flow: {
       maxRejects: parseIntIn(

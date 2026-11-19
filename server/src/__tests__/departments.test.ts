@@ -193,6 +193,20 @@ describe('claude 模式的部門設定（工作說明＋工具權限＋交付格
         agentId: 'review-1',
       })
       expect(o?.toolProfile?.bash.policy).toBe('allowlist')
+      // 沒給平台設定：沿用 claudeJobOptionsFor 的預設
+      expect(o?.model).toBeNull()
+      // 平台設定（PAO_CLAUDE_MAX_TURNS、PAO_CLAUDE_MODEL）會帶進每個部門的 SDK options
+      const limited = new StoreCompanyDirectory(store, (id) => `pao-company-${id}`, {
+        maxTurns: 8,
+        model: 'claude-haiku-4-5',
+      })
+      expect(
+        await limited.claudeOptions({
+          companyId: 'acme',
+          departmentId: 'review',
+          agentId: 'review-1',
+        }),
+      ).toMatchObject({ maxTurns: 8, model: 'claude-haiku-4-5' })
       expect(
         await dir.claudeOptions({ companyId: 'acme', departmentId: 'review', agentId: 'x' }),
       ).toBeNull()
