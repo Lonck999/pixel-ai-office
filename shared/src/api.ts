@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { idSchema, nameSchema } from './schemas/common.ts'
 import { companySettingsSchema, companyStatusSchema } from './schemas/company.ts'
+import type { LayoutFile } from './schemas/layout.ts'
 
 /**
  * REST API 的請求與回應格式（後端 server/ 與前端 web/ 共用）。
@@ -76,6 +77,21 @@ export interface CompanyListResponse {
 
 export interface CompanyResponse {
   company: CompanyRecord
+}
+
+/** 辦公室畫面（#66）用的部門清單：只有顯示需要的欄位 */
+export interface OfficeDepartment {
+  id: string
+  name: string
+  agents: Array<{ id: string; name: string }>
+}
+
+/** GET /api/companies/:id/office：這家公司的樓層格局（layout.json）與部門 */
+export interface OfficeLayoutResponse {
+  companyId: string
+  companyName: string
+  layout: LayoutFile
+  departments: OfficeDepartment[]
 }
 
 /** 所有錯誤回應的格式 */
