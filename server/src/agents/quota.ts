@@ -41,6 +41,9 @@ export class FakeQuotaProvider implements QuotaProvider {
   readonly kind = 'fake'
   private fiveHour: number
   private weekly: number
+  /** 假的重置時間（ms；null = 不知道）。過了就回到 100%（夜間自動恢復的測試用，docs/12） */
+  private fiveHourResetsAt: number | null = null
+  private weeklyResetsAt: number | null = null
   private updatedAt: Date
   private readonly now: () => Date
 
@@ -54,20 +57,47 @@ export class FakeQuotaProvider implements QuotaProvider {
     this.updatedAt = now()
   }
 
-  set(values: { fiveHour?: number | undefined; weekly?: number | undefined }): void {
+  set(values: {
+    fiveHour?: number | undefined
+    weekly?: number | undefined
+    fiveHourResetsAt?: string | null | undefined
+    weeklyResetsAt?: string | null | undefined
+  }): void {
     if (values.fiveHour !== undefined) this.fiveHour = clampPercent(values.fiveHour)
     if (values.weekly !== undefined) this.weekly = clampPercent(values.weekly)
+    if (values.fiveHourResetsAt !== undefined) {
+      this.fiveHourResetsAt = values.fiveHourResetsAt ? Date.parse(values.fiveHourResetsAt) : null
+    }
+    if (values.weeklyResetsAt !== undefined) {
+      this.weeklyResetsAt = values.weeklyResetsAt ? Date.parse(values.weeklyResetsAt) : null
+    }
     this.updatedAt = this.now()
   }
 
   async get(): Promise<QuotaSnapshot> {
+    const now = this.now().getTime()
+    // 過了假的重置時間：回到 100%（跟真的額度一樣，重置後就有額度了）
+    if (this.fiveHourResetsAt !== null && this.fiveHourResetsAt <= now) {
+      this.fiveHour = 100
+      this.fiveHourResetsAt = null
+      this.updatedAt = this.now()
+    }
+    if (this.weeklyResetsAt !== null && this.weeklyResetsAt <= now) {
+      this.weekly = 100
+      this.weeklyResetsAt = null
+      this.updatedAt = this.now()
+    }
     return {
       source: 'fake',
-      fiveHour: { remainingPercent: this.fiveHour, resetsAt: null },
-      weekly: { remainingPercent: this.weekly, resetsAt: null },
+      fiveHour: { remainingPercent: this.fiveHour, resetsAt: isoOfMs(this.fiveHourResetsAt) },
+      weekly: { remainingPercent: this.weekly, resetsAt: isoOfMs(this.weeklyResetsAt) },
       updatedAt: this.updatedAt.toISOString(),
     }
   }
+}
+
+function isoOfMs(ms: number | null): string | null {
+  return ms === null || !Number.isFinite(ms) ? null : new Date(ms).toISOString()
 }
 
 /* ───────── 真的額度：claude 模式的 rate_limit 事件 ───────── */
@@ -273,10 +303,22 @@ export interface QuotaProblems {
   hardLimit: string[]
 }
 
-/** 要不要暫停：5 小時或每週剩 ≤ pauseAtPercent，或任何額度 status=rejected */
+export interface QuotaRuleOptions {
+  /**
+   * 夜間規則（docs/12_夜間自動模式說明.md）：5 小時額度不看暫停線，
+   * 只有已達上限（status=rejected）或剩 0% 才算問題；每週額度照樣看 pauseAtPercent
+   */
+  fiveHourHardOnly?: boolean
+}
+
+/**
+ * 要不要暫停：5 小時或每週剩 ≤ pauseAtPercent，或任何額度 status=rejected。
+ * 夜間規則（fiveHourHardOnly）時 5 小時額度只有用完才算
+ */
 export function quotaProblems(
   snapshot: QuotaSnapshot | null,
   pauseAtPercent: number,
+  options: QuotaRuleOptions = {},
 ): QuotaProblems {
   const out: QuotaProblems = { windows: [], hardLimit: [] }
   if (!snapshot) return out
@@ -284,7 +326,8 @@ export function quotaProblems(
     const w = snapshot[key]
     if (!w) continue
     if (w.status === 'rejected') out.hardLimit.push(key)
-    if (w.remainingPercent <= pauseAtPercent || w.status === 'rejected') out.windows.push(key)
+    const line = key === 'fiveHour' && options.fiveHourHardOnly ? 0 : pauseAtPercent
+    if (w.remainingPercent <= line || w.status === 'rejected') out.windows.push(key)
   }
   for (const w of snapshot.others ?? []) {
     if (w.status === 'rejected') out.hardLimit.push(w.id)

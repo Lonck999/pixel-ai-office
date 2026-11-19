@@ -98,9 +98,9 @@ export function registerAgentRoutes(app: FastifyInstance, options: AgentRoutesOp
 
   app.get('/api/quota', async (): Promise<QuotaResponse> => ({ quota: manager.quotaStatus() }))
 
-  // 額度暫停後，只有使用者按恢復才會繼續
+  // 額度暫停後，使用者按恢復才會繼續（夜間 5 小時額度用完時另有自動恢復，見 docs/12）
   app.post('/api/quota/resume', async (): Promise<QuotaResponse> => ({
-    quota: await manager.resumeAfterQuota(),
+    quota: await manager.resumeAfterQuota('user'),
   }))
 
   // 即時事件（Server-Sent Events）：agent 狀態、工作事件、額度、名額
@@ -150,6 +150,8 @@ export function registerAgentRoutes(app: FastifyInstance, options: AgentRoutesOp
     provider.set({
       fiveHour: parsed.data.fiveHourRemainingPercent,
       weekly: parsed.data.weeklyRemainingPercent,
+      fiveHourResetsAt: parsed.data.fiveHourResetsAt,
+      weeklyResetsAt: parsed.data.weeklyResetsAt,
     })
     return { quota: await manager.checkQuota() }
   })
