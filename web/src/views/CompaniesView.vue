@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import type { CompanyStatus, ContainerState } from '@pixel-ai-office/shared'
+import { useCompanyEvents } from '@/building/useCompanyEvents'
 import { useCompaniesStore } from '@/stores/companies'
 
 // 第一版的簡單公司清單（/companies）；像素大樓總覽在首頁（#67）
 const store = useCompaniesStore()
+// 即時更新：別的分頁、API 開／暫停／恢復／改優先／封存公司，表格馬上換掉那一筆（跟大樓總覽同一個 reducer）
+const live = useCompanyEvents({
+  onEvent: (e) => store.applyEvent(e),
+  // 連上與重連時重抓清單（補上連線前、斷線期間的變化；較新的事件不會被舊清單蓋掉）
+  onReady: () => void store.load(),
+})
 const newName = ref('')
 const newPriority = ref(false)
 
@@ -46,6 +53,7 @@ function confirmArchive(id: string, name: string): void {
 
 onMounted(() => {
   void store.load()
+  live.connect()
 })
 </script>
 
@@ -75,6 +83,9 @@ onMounted(() => {
         顯示已封存
       </label>
       <button type="button" :disabled="store.loading" @click="store.load()">重新整理</button>
+      <span class="sub" data-test="live">{{
+        live.connected.value ? '即時更新中' : '即時更新未連線（可按重新整理）'
+      }}</span>
     </div>
 
     <p v-if="store.loading && store.companies.length === 0">載入中…</p>

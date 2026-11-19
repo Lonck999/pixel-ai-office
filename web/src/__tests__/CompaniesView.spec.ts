@@ -28,6 +28,27 @@ function json(body: unknown, status = 200): Response {
   })
 }
 
+/** 假 EventSource：測試裡手動送事件 */
+class FakeEventSource {
+  static last: FakeEventSource | null = null
+  readyState = 1
+  onerror: (() => void) | null = null
+  listeners = new Map<string, Array<(ev: MessageEvent<string>) => void>>()
+  constructor(public url: string) {
+    FakeEventSource.last = this
+  }
+  addEventListener(type: string, fn: (ev: MessageEvent<string>) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn])
+  }
+  emit(type: string, data: unknown): void {
+    for (const fn of this.listeners.get(type) ?? [])
+      fn({ data: JSON.stringify(data) } as MessageEvent<string>)
+  }
+  close(): void {
+    this.readyState = 2
+  }
+}
+
 let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>
 
 beforeEach(() => {
@@ -110,5 +131,107 @@ describe('CompaniesView', () => {
     await flushPromises()
     expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/companies/acme/pause')
     expect(wrapper.find('[role="alert"]').text()).toBe('找不到公司「acme」')
+  })
+})
+
+describe('CompaniesView（即時更新）', () => {
+  const T1 = '2026-11-18T01:00:00.000Z'
+  const T2 = '2026-11-18T02:00:00.000Z'
+
+  beforeEach(() => {
+    FakeEventSource.last = null
+    vi.stubGlobal('EventSource', FakeEventSource)
+  })
+
+  it('別的分頁暫停／恢復／改優先／開公司／封存：表格馬上更新，不重抓清單', async () => {
+    fetchMock.mockResolvedValue(json({ companies: [company()] }))
+    const wrapper = mount(CompaniesView)
+    await flushPromises()
+    const es = FakeEventSource.last!
+    expect(es.url).toBe('/api/agents/stream')
+    es.emit('ready', {})
+    await flushPromises()
+    expect(wrapper.find('[data-test="live"]').text()).toBe('即時更新中')
+    const fetches = fetchMock.mock.calls.length
+    const row = (id: string) => wrapper.find(`tr[data-company="${id}"]`)
+
+    es.emit('company.updated', {
+      type: 'company.updated',
+      change: 'paused',
+      company: company({ status: 'paused', updatedAt: T1 }),
+    })
+    await flushPromises()
+    expect(row('acme').text()).toContain('暫停')
+    expect(row('acme').text()).toContain('恢復')
+
+    // 比表格那一筆舊的事件丟掉
+    es.emit('company.updated', {
+      type: 'company.updated',
+      change: 'resumed',
+      company: company({ updatedAt: '2026-11-18T00:30:00.000Z' }),
+    })
+    await flushPromises()
+    expect(row('acme').text()).toContain('恢復')
+
+    es.emit('company.updated', {
+      type: 'company.updated',
+      change: 'priority',
+      company: company({ priority: true, updatedAt: T2 }),
+    })
+    await flushPromises()
+    expect(row('acme').text()).toContain('營運中')
+    expect(row('acme').text()).toContain('優先')
+
+    es.emit('company.updated', {
+      type: 'company.updated',
+      change: 'created',
+      company: company({ id: 'beta', name: '乙公司', floor: 2, updatedAt: T2 }),
+    })
+    await flushPromises()
+    expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+    expect(row('beta').text()).toContain('乙公司')
+
+    es.emit('company.archived', {
+      type: 'company.archived',
+      company: company({ status: 'archived', updatedAt: '2026-11-18T03:00:00.000Z' }),
+    })
+    await flushPromises()
+    expect(row('acme').exists()).toBe(false)
+    // 封存後晚到的舊事件不會讓公司回來
+    es.emit('company.updated', {
+      type: 'company.updated',
+      change: 'resumed',
+      company: company({ updatedAt: T2 }),
+    })
+    await flushPromises()
+    expect(row('acme').exists()).toBe(false)
+    expect(fetchMock.mock.calls.length).toBe(fetches)
+  })
+
+  it('勾「顯示已封存」時，封存事件換成封存後的資料（不拿掉）', async () => {
+    fetchMock.mockResolvedValue(json({ companies: [company()] }))
+    const wrapper = mount(CompaniesView)
+    await flushPromises()
+    await wrapper.find('.toolbar input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    FakeEventSource.last!.emit('company.archived', {
+      type: 'company.archived',
+      company: company({ status: 'archived', updatedAt: T1 }),
+    })
+    await flushPromises()
+    expect(wrapper.find('tr[data-company="acme"]').text()).toContain('已封存')
+  })
+
+  it('重新連上（ready）時重抓清單；離開頁面時關掉連線', async () => {
+    fetchMock.mockResolvedValue(json({ companies: [company()] }))
+    const wrapper = mount(CompaniesView)
+    await flushPromises()
+    const es = FakeEventSource.last!
+    const before = fetchMock.mock.calls.length
+    es.emit('ready', {})
+    await flushPromises()
+    expect(fetchMock.mock.calls.length).toBe(before + 1)
+    wrapper.unmount()
+    expect(es.readyState).toBe(2)
   })
 })
