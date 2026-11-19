@@ -1,0 +1,189 @@
+{
+  "schemaVersion": 1,
+  "id": "default",
+  "name": "預設素材包（MetroCity 角色＋Kenney 家具＋自製地板、螢幕、貓）",
+  "tileSize": 16,
+  "credits": "見 /assets/CREDITS.md",
+  "images": {
+    "body": "metrocity/character-model.png",
+    "shadow": "metrocity/shadow.png",
+    "hairs": "metrocity/hairs.png",
+    "outfit1": "metrocity/outfit1.png",
+    "outfit2": "metrocity/outfit2.png",
+    "outfit3": "metrocity/outfit3.png",
+    "outfit4": "metrocity/outfit4.png",
+    "outfit5": "metrocity/outfit5.png",
+    "outfit6": "metrocity/outfit6.png",
+    "kenney": "kenney/roguelike-indoor.png",
+    "tiles": "original/tiles.png",
+    "monitor": "original/monitor.png",
+    "cat": "original/cat.png",
+    "catBed": "original/cat-bed.png"
+  },
+  "sprites": {
+    "floor.wood": { "image": "tiles", "x": 0, "y": 0, "w": 16, "h": 16 },
+    "floor.tile": { "image": "tiles", "x": 16, "y": 0, "w": 16, "h": 16 },
+    "floor.carpet": { "image": "tiles", "x": 32, "y": 0, "w": 16, "h": 16 },
+    "wall.top": { "image": "tiles", "x": 48, "y": 0, "w": 16, "h": 16 },
+    "wall.front": { "image": "tiles", "x": 64, "y": 0, "w": 16, "h": 16 },
+    "floor.corridor": { "image": "tiles", "x": 80, "y": 0, "w": 16, "h": 16 },
+    "monitor.off": { "image": "monitor", "x": 0, "y": 0, "w": 16, "h": 16 },
+    "monitor.on1": { "image": "monitor", "x": 16, "y": 0, "w": 16, "h": 16 },
+    "monitor.on2": { "image": "monitor", "x": 32, "y": 0, "w": 16, "h": 16 },
+    "catBed": { "image": "catBed", "x": 0, "y": 0, "w": 16, "h": 16 },
+    "table.top.left": { "image": "kenney", "x": 0, "y": 0, "w": 16, "h": 16 },
+    "table.top.mid": { "image": "kenney", "x": 17, "y": 0, "w": 16, "h": 16 },
+    "table.top.right": { "image": "kenney", "x": 34, "y": 0, "w": 16, "h": 16 },
+    "table.bottom.left": { "image": "kenney", "x": 0, "y": 17, "w": 16, "h": 16 },
+    "table.bottom.mid": { "image": "kenney", "x": 17, "y": 17, "w": 16, "h": 16 },
+    "table.bottom.right": { "image": "kenney", "x": 34, "y": 17, "w": 16, "h": 16 },
+    "table.single": { "image": "kenney", "x": 102, "y": 51, "w": 16, "h": 16 },
+    "chair.front": { "image": "kenney", "x": 0, "y": 34, "w": 16, "h": 16 },
+    "chair.back": { "image": "kenney", "x": 17, "y": 34, "w": 16, "h": 16 },
+    "counter.doors": { "image": "kenney", "x": 0, "y": 204, "w": 16, "h": 16 },
+    "counter.drawers": { "image": "kenney", "x": 17, "y": 204, "w": 16, "h": 16 },
+    "counter.cups": { "image": "kenney", "x": 85, "y": 204, "w": 16, "h": 16 },
+    "counter.bottles": { "image": "kenney", "x": 102, "y": 204, "w": 16, "h": 16 },
+    "counter.plates": { "image": "kenney", "x": 119, "y": 204, "w": 16, "h": 16 },
+    "counter.sink": { "image": "kenney", "x": 136, "y": 204, "w": 16, "h": 16 },
+    "stove": { "image": "kenney", "x": 238, "y": 238, "w": 16, "h": 16 },
+    "plant.a": { "image": "kenney", "x": 272, "y": 0, "w": 16, "h": 16 },
+    "plant.b": { "image": "kenney", "x": 289, "y": 0, "w": 16, "h": 16 }
+  },
+  "roles": {
+    "floorDepartment": ["floor.wood"],
+    "floorPantry": ["floor.tile"],
+    "floorMeeting": ["floor.carpet"],
+    "floorCatBed": ["floor.carpet"],
+    "floorCorridor": ["floor.corridor"],
+    "wallTop": ["wall.top"],
+    "wallFront": ["wall.front"],
+    "deskLeft": ["table.bottom.left"],
+    "deskMid": ["table.bottom.mid"],
+    "deskRight": ["table.bottom.right"],
+    "deskSingle": ["table.single"],
+    "tableTopLeft": ["table.top.left"],
+    "tableTopMid": ["table.top.mid"],
+    "tableTopRight": ["table.top.right"],
+    "tableBottomLeft": ["table.bottom.left"],
+    "tableBottomMid": ["table.bottom.mid"],
+    "tableBottomRight": ["table.bottom.right"],
+    "chairFacingUp": ["chair.back"],
+    "chairFacingDown": ["chair.front"],
+    "monitorOff": ["monitor.off"],
+    "monitorOn": ["monitor.on1", "monitor.on2"],
+    "counter": ["counter.doors", "counter.drawers"],
+    "counterSink": ["counter.sink"],
+    "counterItems": ["counter.cups", "counter.bottles", "counter.plates"],
+    "stove": ["stove"],
+    "plant": ["plant.a", "plant.b"],
+    "catBed": ["catBed"]
+  },
+  "characters": {
+    "frameWidth": 32,
+    "frameHeight": 32,
+    "anchor": { "x": 16, "y": 31 },
+    "shadow": { "image": "shadow", "x": 0, "y": 0, "w": 32, "h": 32 },
+    "layers": [
+      {
+        "id": "body",
+        "variants": [
+          { "image": "body", "row": 0 },
+          { "image": "body", "row": 1 },
+          { "image": "body", "row": 2 },
+          { "image": "body", "row": 3 },
+          { "image": "body", "row": 4 },
+          { "image": "body", "row": 5 }
+        ]
+      },
+      {
+        "id": "outfit",
+        "variants": [
+          { "image": "outfit1", "row": 0 },
+          { "image": "outfit2", "row": 0 },
+          { "image": "outfit3", "row": 0 },
+          { "image": "outfit4", "row": 0 },
+          { "image": "outfit5", "row": 0 },
+          { "image": "outfit6", "row": 0 }
+        ]
+      },
+      {
+        "id": "hair",
+        "variants": [
+          { "image": "hairs", "row": 0 },
+          { "image": "hairs", "row": 1 },
+          { "image": "hairs", "row": 2 },
+          { "image": "hairs", "row": 3 },
+          { "image": "hairs", "row": 4 },
+          { "image": "hairs", "row": 5 },
+          { "image": "hairs", "row": 6 },
+          { "image": "hairs", "row": 7 }
+        ]
+      }
+    ],
+    "animations": {
+      "walk": {
+        "fps": 10,
+        "directions": {
+          "down": { "col": 0, "row": 0, "count": 6 },
+          "right": { "col": 6, "row": 0, "count": 6 },
+          "up": { "col": 12, "row": 0, "count": 6 },
+          "left": { "col": 18, "row": 0, "count": 6 }
+        }
+      },
+      "stand": {
+        "fps": 1,
+        "directions": {
+          "down": { "col": 0, "row": 0, "count": 1 },
+          "right": { "col": 6, "row": 0, "count": 1 },
+          "up": { "col": 12, "row": 0, "count": 1 },
+          "left": { "col": 18, "row": 0, "count": 1 }
+        }
+      },
+      "sit": {
+        "fps": 1,
+        "offsetY": -3,
+        "directions": {
+          "down": { "col": 0, "row": 0, "count": 1 },
+          "right": { "col": 6, "row": 0, "count": 1 },
+          "up": { "col": 12, "row": 0, "count": 1 },
+          "left": { "col": 18, "row": 0, "count": 1 }
+        }
+      },
+      "type": {
+        "fps": 8,
+        "offsetY": -3,
+        "bob": 1,
+        "directions": {
+          "down": { "col": 0, "row": 0, "count": 1 },
+          "right": { "col": 6, "row": 0, "count": 1 },
+          "up": { "col": 12, "row": 0, "count": 1 },
+          "left": { "col": 18, "row": 0, "count": 1 }
+        }
+      },
+      "read": {
+        "fps": 2,
+        "offsetY": -3,
+        "bob": 1,
+        "directions": {
+          "down": { "col": 0, "row": 0, "count": 1 },
+          "right": { "col": 6, "row": 0, "count": 1 },
+          "up": { "col": 12, "row": 0, "count": 1 },
+          "left": { "col": 18, "row": 0, "count": 1 }
+        }
+      }
+    }
+  },
+  "cat": {
+    "image": "cat",
+    "frameWidth": 16,
+    "frameHeight": 16,
+    "anchor": { "x": 8, "y": 15 },
+    "facing": "right",
+    "animations": {
+      "walk": { "fps": 6, "row": 0, "col": 0, "count": 2 },
+      "sit": { "fps": 2, "row": 0, "col": 2, "count": 2 },
+      "sleep": { "fps": 1, "row": 0, "col": 4, "count": 2 }
+    }
+  }
+}

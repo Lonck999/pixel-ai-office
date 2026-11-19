@@ -97,6 +97,12 @@ onMounted(() => {
             {{ c.name }}
             <span v-if="c.priority" class="tag">優先</span>
             <div class="sub">{{ c.id }}</div>
+            <a
+              v-if="c.status !== 'archived'"
+              class="office-link"
+              :href="`/companies/${encodeURIComponent(c.id)}/office`"
+              >看辦公室</a
+            >
           </td>
           <td>{{ statusText[c.status] }}</td>
           <td>
