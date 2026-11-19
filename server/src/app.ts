@@ -25,6 +25,8 @@ export interface AppOptions {
   agents?: AgentRoutesOptions
   /** 流程引擎（#64）；不給就不註冊案件相關 API */
   flow?: FlowRoutesOptions
+  /** Telegram 機器人（#68）狀態；不給就不註冊 */
+  telegram?: { status: () => object }
 }
 
 function errorBody(code: string, message: string, details?: unknown): ApiErrorResponse {
@@ -116,6 +118,11 @@ export function buildApp(options: AppOptions): FastifyInstance {
 
   if (options.agents) registerAgentRoutes(app, options.agents)
   if (options.flow) registerFlowRoutes(app, options.flow)
+  if (options.telegram) {
+    const tg = options.telegram
+    // 機器人狀態（有沒有開、最後一次收訊息、最後的錯誤；不含 token）
+    app.get('/api/telegram/status', async () => tg.status())
+  }
 
   return app
 }

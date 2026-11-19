@@ -17,6 +17,7 @@ import { DockerManager } from './docker/dockerManager.ts'
 import { CaseStore } from './flow/caseStore.ts'
 import { StoreFlowDirectory } from './flow/flowDirectory.ts'
 import { FlowEngine } from './flow/flowEngine.ts'
+import { TelegramBot } from './telegram/bot.ts'
 
 async function main(): Promise<void> {
   const config = loadServerConfig()
@@ -79,14 +80,28 @@ async function main(): Promise<void> {
     },
   })
   // 流程引擎（#64）
+  const flowDirectory = new StoreFlowDirectory(store)
   const engine = new FlowEngine({
     manager,
     bus,
-    directory: new StoreFlowDirectory(store),
+    directory: flowDirectory,
     store: new CaseStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`)),
     settings: { ...config.flow, mode: agentCfg.defaultMode },
     log: (level, message, data) => logAgent(level, message, data),
   })
+  // Telegram 機器人（#68）：沒設 PAO_TELEGRAM_ENABLED=true 就完全不建立、不連 Telegram
+  const tg = config.telegram
+  const telegram =
+    tg.enabled && tg.token && tg.chatId !== null
+      ? new TelegramBot({
+          settings: { ...tg, token: tg.token, chatId: tg.chatId },
+          dataDir: config.dataDir,
+          engine,
+          directory: flowDirectory,
+          bus,
+          log: (level, message, data) => logAgent(level, message, data),
+        })
+      : null
   const app = buildApp({
     service,
     version: pkg.version,
@@ -94,11 +109,14 @@ async function main(): Promise<void> {
     logger: { level: config.logLevel },
     agents: { manager, bus, devRoutes: agentCfg.devRoutes },
     flow: { engine, devRoutes: agentCfg.devRoutes },
+    telegram: { status: () => (telegram ? telegram.status() : { enabled: false }) },
   })
   logAgent = (level, message, data) => app.log[level](data ?? {}, message)
   await manager.init()
   // 流程引擎要在 agent 執行層之後啟動：重新啟動時接續上次的案件
   await engine.init()
+  // 機器人在流程引擎之後啟動：補送機器人沒開時開出來的問題與確認
+  if (telegram) await telegram.start()
 
   app.log.info(
     {
@@ -113,6 +131,13 @@ async function main(): Promise<void> {
       maxConcurrentAgents: agentCfg.maxConcurrent,
       quotaPausePercent: agentCfg.quotaPausePercent,
       flow: config.flow,
+      // 只記錄有沒有開、允許幾個人；token 絕不記錄
+      telegram: {
+        enabled: tg.enabled,
+        apiBase: tg.apiBase,
+        allowedUsers: tg.allowedUserIds.length,
+        webBaseUrl: tg.webBaseUrl,
+      },
     },
     '設定載入完成',
   )
@@ -124,6 +149,7 @@ async function main(): Promise<void> {
 
   const shutdown = async (signal: string) => {
     app.log.info(`收到 ${signal}，關閉伺服器`)
+    await telegram?.stop()
     await engine.close()
     await manager.close()
     await app.close()
