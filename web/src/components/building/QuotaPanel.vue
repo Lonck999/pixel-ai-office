@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { QuotaStatus, SlotsInfo } from '@pixel-ai-office/shared'
-import { quotaBars, quotaExtraRows, quotaPauseText, quotaSourceInfo } from '@/building/quota'
+import {
+  quotaBars,
+  quotaExtraRows,
+  quotaPauseText,
+  quotaPauseTitle,
+  quotaSourceInfo,
+} from '@/building/quota'
 
 /**
  * 額度條（5 小時、每週；20% 暫停線；重置時間用台灣時間）、來源（實際／假／未知）與最後更新時間、
@@ -29,9 +35,7 @@ const source = computed(() => quotaSourceInfo(props.quota))
       <span v-if="source.updatedText" class="updated">最後更新 {{ source.updatedText }}</span>
     </p>
     <div v-if="pauseText" class="banner" role="alert" data-testid="quota-banner">
-      <strong
-        >{{ quota?.paused?.hardLimit?.length ? '額度已達上限' : '額度不足' }}，已全部暫停</strong
-      >
+      <strong>{{ quotaPauseTitle(quota) }}</strong>
       <p>{{ pauseText }}</p>
       <button type="button" :disabled="resuming" @click="emit('resume')">
         {{ resuming ? '恢復中…' : '恢復' }}
@@ -61,7 +65,7 @@ const source = computed(() => quotaSourceInfo(props.quota))
         <div class="line" :style="{ left: `${b.line}%` }" :title="`${b.line}% 暫停線`"></div>
       </div>
       <div class="bar-sub">
-        <span>{{ b.line }}% 以下全部暫停</span>
+        <span>{{ b.lineText }}</span>
         <span v-if="b.resetsText">{{ b.resetsText }} 重置（台灣時間）</span>
       </div>
     </div>

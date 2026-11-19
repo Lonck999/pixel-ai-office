@@ -16,6 +16,7 @@ import FloorTooltip from '@/components/building/FloorTooltip.vue'
 import InboxPanel from '@/components/building/InboxPanel.vue'
 import ModalDialog from '@/components/building/ModalDialog.vue'
 import QuotaPanel from '@/components/building/QuotaPanel.vue'
+import NightModePanel from '@/components/NightModePanel.vue'
 import { loadAssetPack } from '@/office/sprites'
 import type { LoadedPack } from '@/office/sprites'
 import { useCompaniesStore } from '@/stores/companies'
@@ -290,6 +291,7 @@ onUnmounted(() => {
           :resume-error="resumeError"
           @resume="onResume"
         />
+        <NightModePanel compact :pause-at-percent="feed.state.value.quota?.pauseAtPercent ?? 20" />
         <nav class="quick" aria-label="其他頁面">
           <RouterLink to="/skills">技能庫</RouterLink>
           <RouterLink to="/docs">文件</RouterLink>

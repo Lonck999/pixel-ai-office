@@ -29,7 +29,12 @@ import { ServiceError } from '../companies/companyService.ts'
 import type { ClaudeAuthMode } from '../config.ts'
 import type { EventBus } from './eventBus.ts'
 import { hasQuotaProblem, quotaProblems } from './quota.ts'
-import type { QuotaProblems, QuotaProvider, RateLimitObservation } from './quota.ts'
+import type {
+  QuotaProblems,
+  QuotaProvider,
+  QuotaRuleOptions,
+  RateLimitObservation,
+} from './quota.ts'
 import type { RunnerHandle, RunnerLauncher } from './runnerLauncher.ts'
 import type { RuntimeState, RuntimeStore } from './runtimeStore.ts'
 import { agentKeyOf, computeAgentStatuses, pickRunsToStart } from './scheduler.ts'
@@ -72,6 +77,11 @@ export interface AgentRunManagerOptions {
   log?: Logger
   now?: () => Date
   newRunId?: () => string
+  /**
+   * 夜間自動模式（docs/12）：現在要不要用夜間額度規則（5 小時額度不設暫停線、用完才停）。
+   * 不給 = 一直是白天規則
+   */
+  nightRules?: () => boolean
 }
 
 /** 執行中的工作被中斷的原因 */
@@ -126,6 +136,11 @@ export class AgentRunManager {
   private readonly pendingWrites = new Set<Promise<unknown>>()
   private pollTimer: NodeJS.Timeout | null = null
   private closed = false
+  /**
+   * 夜間規則下開始的工作（docs/12）：09:00 換回白天規則時，這些工作讓它跑完；
+   * 白天規則的「剩 ≤ 20%」等它們跑完才暫停（這段時間不開始新工作）
+   */
+  private readonly nightLaunched = new Set<string>()
 
   constructor(options: AgentRunManagerOptions) {
     this.o = options
@@ -205,12 +220,37 @@ export class AgentRunManager {
   }
 
   quotaStatus(): QuotaStatus {
-    return {
+    const status: QuotaStatus = {
       provider: this.o.quota.kind,
       snapshot: this.lastSnapshot,
       pauseAtPercent: this.o.settings.quotaPausePercent,
       paused: this.state.quotaPause,
     }
+    if (this.o.nightRules) status.nightRules = this.nightRulesActive()
+    return status
+  }
+
+  /** 現在是不是用夜間額度規則（docs/12） */
+  nightRulesActive(): boolean {
+    return this.o.nightRules?.() ?? false
+  }
+
+  /** 現在的規則算出來的額度問題（夜間：5 小時額度用完才算） */
+  quotaProblemsNow(snap: QuotaSnapshot | null = this.lastSnapshot): QuotaProblems {
+    return quotaProblems(snap, this.o.settings.quotaPausePercent, this.ruleOptions())
+  }
+
+  private ruleOptions(): QuotaRuleOptions {
+    return { fiveHourHardOnly: this.nightRulesActive() }
+  }
+
+  /**
+   * 09:00 換回白天規則時（docs/12）：還有夜間開始的工作在跑、而且只是「剩 ≤ 暫停線」（不是已達上限），
+   * 先不暫停、不中斷，讓它們跑完；這段時間也不開始新工作
+   */
+  private deferForNightRuns(problems: QuotaProblems): boolean {
+    if (this.nightRulesActive() || problems.hardLimit.length > 0) return false
+    return this.state.runs.some((r) => r.status === 'running' && this.nightLaunched.has(r.id))
   }
 
   async listAgents(companyId?: string): Promise<AgentListResponse> {
@@ -459,9 +499,9 @@ export class AgentRunManager {
   /** 查額度；到暫停線就暫停（定期執行，也可由 API 觸發） */
   async checkQuota(): Promise<QuotaStatus> {
     const snap = await this.readQuota()
-    const problems = quotaProblems(snap, this.o.settings.quotaPausePercent)
+    const problems = this.quotaProblemsNow(snap)
     if (!this.state.quotaPause && hasQuotaProblem(problems) && snap) {
-      this.triggerQuotaPause(snap, problems)
+      if (!this.deferForNightRuns(problems)) this.triggerQuotaPause(snap, problems)
     } else if (this.state.quotaPause && snap) {
       // 已經因為 % 暫停，之後才收到 rejected（已達上限）：改寫暫停原因（原本的留在 history）
       const known = new Set(this.state.quotaPause.hardLimit ?? [])
@@ -485,13 +525,17 @@ export class AgentRunManager {
     return this.checkQuota()
   }
 
-  /** 使用者按「恢復」：額度回到暫停線以上才可以 */
-  async resumeAfterQuota(): Promise<QuotaStatus> {
+  /**
+   * 使用者按「恢復」：額度回到暫停線以上才可以。
+   * 夜間規則時（docs/12）5 小時額度只要還沒用完就可以恢復；每週額度照樣要在暫停線以上。
+   * 夜間自動恢復也走這裡（by = 'night-auto'）
+   */
+  async resumeAfterQuota(by: 'user' | 'night-auto' = 'user'): Promise<QuotaStatus> {
     if (!this.state.quotaPause) {
       throw new ServiceError(409, 'QUOTA_NOT_PAUSED', '目前沒有因為額度暫停')
     }
     const snap = await this.readQuota()
-    const problems = quotaProblems(snap, this.o.settings.quotaPausePercent)
+    const problems = this.quotaProblemsNow(snap)
     if (problems.hardLimit.length > 0) {
       throw new ServiceError(
         409,
@@ -500,10 +544,13 @@ export class AgentRunManager {
       )
     }
     if (problems.windows.length > 0) {
+      const night = this.nightRulesActive()
       throw new ServiceError(
         409,
         'QUOTA_STILL_LOW',
-        `額度還在 ${this.o.settings.quotaPausePercent}% 以下（${problems.windows.map(windowName).join('、')}），不能恢復`,
+        night && !problems.windows.includes('weekly')
+          ? `5 小時額度已經用完，重置前不能恢復（夜間規則：5 小時額度沒有 ${this.o.settings.quotaPausePercent}% 暫停線）`
+          : `額度還在 ${this.o.settings.quotaPausePercent}% 以下（${problems.windows.map(windowName).join('、')}），不能恢復`,
       )
     }
     this.state.quotaPause = null
@@ -515,7 +562,10 @@ export class AgentRunManager {
       }
     }
     this.o.bus.publish({ type: 'quota.resumed', at: this.now().toISOString() })
-    this.log('info', '使用者恢復：額度暫停解除')
+    this.log(
+      'info',
+      by === 'night-auto' ? '夜間自動恢復：額度暫停解除' : '使用者恢復：額度暫停解除',
+    )
     this.persist()
     this.emitStatuses()
     await this.pump()
@@ -530,6 +580,11 @@ export class AgentRunManager {
       .join('、')
     const hard = problems.hardLimit.map(quotaWindowLabel).join('、')
     if (hard === '') {
+      if (this.nightRulesActive() && !problems.windows.includes('weekly')) {
+        // 夜間規則：5 小時額度沒有暫停線，會停一定是用完了（剩 0%）
+        const resets = formatResets(snap.fiveHour?.resetsAt ?? null)
+        return `5 小時額度已用完（${detail}，夜間規則），全部暫停${resets ? `，${resets}重置` : ''}，夜間會在重置後自動恢復`
+      }
       return `額度不足（${detail}，暫停線 ${this.o.settings.quotaPausePercent}%），全部暫停，等使用者恢復`
     }
     const resets = quotaResetsText({ hardLimit: problems.hardLimit, snapshot: snap })
@@ -573,6 +628,8 @@ export class AgentRunManager {
   }
 
   private triggerQuotaPause(snap: QuotaSnapshot, problems: QuotaProblems): void {
+    // 已經暫停了（例如輪詢與排程同時查到）：不重複暫停
+    if (this.state.quotaPause) return
     const running = this.state.runs.filter((r) => r.status === 'running')
     const windows = problems.windows
     const reason = this.quotaPauseReason(snap, problems)
@@ -681,9 +738,10 @@ export class AgentRunManager {
     await this.refreshCompanies()
     // 每次開始新工作前先看額度
     const snap = await this.readQuota()
-    const problems = quotaProblems(snap, this.o.settings.quotaPausePercent)
+    const problems = this.quotaProblemsNow(snap)
     if (hasQuotaProblem(problems) && snap) {
-      this.triggerQuotaPause(snap, problems)
+      // 09:00 後夜間開始的工作還在跑：先不暫停，也不開始新工作（docs/12）
+      if (!this.deferForNightRuns(problems)) this.triggerQuotaPause(snap, problems)
       return
     }
     const toStart = pickRunsToStart(
@@ -755,6 +813,8 @@ export class AgentRunManager {
       resolveExited,
     }
     this.procs.set(run.id, proc)
+    if (this.nightRulesActive()) this.nightLaunched.add(run.id)
+    else this.nightLaunched.delete(run.id)
     this.log('info', `開始工作 ${run.id}（第 ${run.attempt} 次，全新對話）：${handle.description}`)
     const splitter = new LineSplitter()
     handle.onStdout((chunk) => {
@@ -900,8 +960,15 @@ export class AgentRunManager {
       this.log('warn', `工作 ${run.id} 有 ${proc.invalidLines} 行看不懂的輸出（已記在 .log）`)
     }
     this.log('info', `工作 ${run.id} 結束：${run.status}${run.error ? `（${run.error}）` : ''}`)
+    const wasNight = this.nightLaunched.delete(run.id)
     this.changed(run)
     proc.resolveExited()
+    // 夜間開始的最後一件跑完：白天規則該暫停就暫停（排隊是空的時候 pump 不會查額度）
+    if (wasNight && !this.nightRulesActive() && !this.closed) {
+      void this.checkQuota().catch((err: unknown) =>
+        this.log('error', `查額度失敗：${String(err)}`),
+      )
+    }
     void this.pump()
   }
 
@@ -1039,6 +1106,18 @@ export class AgentRunManager {
 export function runCwd(base: string, workdir: string | null, posixPaths: boolean): string {
   if (!workdir) return base
   return posixPaths ? posix.join(base, workdir) : join(base, workdir)
+}
+
+function formatResets(iso: string | null): string | null {
+  return quotaResetsText({
+    hardLimit: ['fiveHour'],
+    snapshot: {
+      source: 'x',
+      fiveHour: { remainingPercent: 0, resetsAt: iso },
+      weekly: null,
+      updatedAt: new Date(0).toISOString(),
+    },
+  })
 }
 
 function windowName(w: 'fiveHour' | 'weekly'): string {

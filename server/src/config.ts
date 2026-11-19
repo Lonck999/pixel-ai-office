@@ -2,6 +2,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PLATFORM_RULES } from '@pixel-ai-office/shared'
+import { isValidTimeZone, parseClock } from './nightMode/window.ts'
 
 /**
  * 伺服器設定：全部從環境變數讀（可放在專案根目錄的 .env，見 .env.example），
@@ -131,6 +132,25 @@ export interface TelegramSettings {
   pollTimeoutSec: number
 }
 
+/** 夜間自動模式（docs/12_夜間自動模式說明.md） */
+export interface NightModeSettings {
+  /** false = 一直用白天規則（跟以前一樣） */
+  enabled: boolean
+  /** 「HH:mm」，預設 23:00 */
+  start: string
+  /** 「HH:mm」，預設 09:00；比 start 早表示跨午夜 */
+  end: string
+  /** 用哪個時區算（預設 Asia/Taipei，不看主機時區） */
+  timeZone: string
+  /** 多久檢查一次換時段、自動恢復（毫秒） */
+  tickMs: number
+  /**
+   * 開發用時鐘（PAO_DEV_CLOCK）：可以用 PUT /api/dev/clock 把平台時間設到別的時間，
+   * 用來模擬 22:59→23:00→09:00。預設 false；NODE_ENV=production 或關掉開發用 API 時不能開
+   */
+  devClock: boolean
+}
+
 export interface ServerConfig {
   host: string
   port: number
@@ -146,6 +166,7 @@ export interface ServerConfig {
   flow: FlowSettings
   library: LibrarySettings
   telegram: TelegramSettings
+  nightMode: NightModeSettings
 }
 
 /** 專案根目錄：server/src 或 server/dist 的上兩層 */
@@ -244,7 +265,58 @@ export const DEFAULTS = {
   telegramApiBase: 'https://api.telegram.org',
   telegramPollTimeoutSec: 30,
   webPort: 5180,
+  // 夜間自動模式：每天 23:00～09:00 台灣時間（使用者 2026-11-20 決定，docs/12）
+  nightStart: '23:00',
+  nightEnd: '09:00',
+  nightTimeZone: 'Asia/Taipei',
+  nightTickMs: 15_000,
 } as const
+
+/** 讀夜間自動模式設定 */
+export function loadNightModeSettings(
+  env: NodeJS.ProcessEnv,
+  devRoutes: boolean,
+): NightModeSettings {
+  const start = env.PAO_NIGHT_START?.trim() || DEFAULTS.nightStart
+  const end = env.PAO_NIGHT_END?.trim() || DEFAULTS.nightEnd
+  for (const [name, v] of [
+    ['PAO_NIGHT_START', start],
+    ['PAO_NIGHT_END', end],
+  ] as const) {
+    if (parseClock(v) === null) {
+      throw new ConfigError(`環境變數 ${name} 要是「HH:mm」（例如 23:00），目前是「${v}」`)
+    }
+  }
+  if (parseClock(start) === parseClock(end)) {
+    throw new ConfigError('PAO_NIGHT_START 與 PAO_NIGHT_END 不能是同一個時間')
+  }
+  const timeZone = env.PAO_NIGHT_TZ?.trim() || DEFAULTS.nightTimeZone
+  if (!isValidTimeZone(timeZone)) {
+    throw new ConfigError(
+      `環境變數 PAO_NIGHT_TZ 要是時區名稱（例如 Asia/Taipei），目前是「${timeZone}」`,
+    )
+  }
+  const devClock = parseBool(env.PAO_DEV_CLOCK, false, 'PAO_DEV_CLOCK')
+  if (devClock && (env.NODE_ENV?.trim() === 'production' || !devRoutes)) {
+    throw new ConfigError(
+      'PAO_DEV_CLOCK=true 只能在開發環境用（要 PAO_DEV_ROUTES=true，而且 NODE_ENV 不是 production）',
+    )
+  }
+  return {
+    enabled: parseBool(env.PAO_NIGHT_MODE_ENABLED, true, 'PAO_NIGHT_MODE_ENABLED'),
+    start,
+    end,
+    timeZone,
+    tickMs: parseIntIn(
+      env.PAO_NIGHT_TICK_MS,
+      DEFAULTS.nightTickMs,
+      'PAO_NIGHT_TICK_MS',
+      200,
+      600_000,
+    ),
+    devClock,
+  }
+}
 
 /** 讀 Telegram 設定；token 有問題時錯誤訊息不帶 token 的值 */
 export function loadTelegramSettings(env: NodeJS.ProcessEnv): TelegramSettings {
@@ -372,6 +444,7 @@ export function loadServerConfig(
     DEFAULTS.agentMode,
     'PAO_AGENT_MODE',
   )
+  const devRoutes = parseBool(env.PAO_DEV_ROUTES, true, 'PAO_DEV_ROUTES')
   const quotaProviderSetting = parseEnum(
     env.PAO_QUOTA_PROVIDER,
     ['auto', ...QUOTA_PROVIDER_KINDS] as const,
@@ -441,7 +514,7 @@ export function loadServerConfig(
         100,
         600_000,
       ),
-      devRoutes: parseBool(env.PAO_DEV_ROUTES, true, 'PAO_DEV_ROUTES'),
+      devRoutes,
       claudeMaxTurns: parseIntIn(
         env.PAO_CLAUDE_MAX_TURNS,
         DEFAULTS.claudeMaxTurns,
@@ -495,5 +568,6 @@ export function loadServerConfig(
       timeZone: env.PAO_TIMEZONE?.trim() || 'Asia/Taipei',
     },
     telegram: loadTelegramSettings(env),
+    nightMode: loadNightModeSettings(env, devRoutes),
   }
 }

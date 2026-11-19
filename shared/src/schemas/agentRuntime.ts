@@ -314,6 +314,11 @@ export interface QuotaStatus {
   pauseAtPercent: number
   /** 不是 null 表示目前因額度暫停中（要使用者按恢復） */
   paused: QuotaPause | null
+  /**
+   * true = 現在用夜間規則（docs/12）：5 小時額度不設暫停線，用完（rejected 或剩 0%）才停；
+   * 每週額度照樣 pauseAtPercent。沒有這個欄位 = 白天規則
+   */
+  nightRules?: boolean
 }
 
 /* ───────── 平台事件（SSE 送給畫面） ───────── */
@@ -403,6 +408,9 @@ export const setFakeQuotaRequestSchema = z
   .object({
     fiveHourRemainingPercent: z.number().min(0).max(100).optional(),
     weeklyRemainingPercent: z.number().min(0).max(100).optional(),
+    /** 假額度的重置時間（ISO；null = 不知道）。過了這個時間假額度回到 100%（夜間自動恢復的測試用） */
+    fiveHourResetsAt: z.iso.datetime().nullable().optional(),
+    weeklyResetsAt: z.iso.datetime().nullable().optional(),
   })
   .strict()
 export type SetFakeQuotaRequest = z.infer<typeof setFakeQuotaRequestSchema>

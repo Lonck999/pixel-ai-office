@@ -1,0 +1,142 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { NightModeController } from '../nightMode/controller.ts'
+import { TelegramBot } from '../telegram/bot.ts'
+import { MockBotApi } from '../telegram/mockBotApi.ts'
+import { createHarness, script, settle } from './flowHarness.ts'
+import type { Harness } from './flowHarness.ts'
+
+/**
+ * 夜間自動模式＋Telegram（docs/12）：晚上開出來的問題不送 Telegram（網頁照常看得到），
+ * 09:00 送一份晨報，接著補送還開著的問題（帶按鈕，可以直接回答）。
+ * 本機假 Bot API、假 agent，不連 api.telegram.org、不呼叫 Claude。
+ */
+
+const TOKEN = '123456789:***'
+const USER = 4242
+const WEB = 'http://127.0.0.1:5999'
+
+let h: Harness
+let mock: MockBotApi
+let bot: TelegramBot
+let night: NightModeController
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 4; i++) {
+    await h.engine.idle()
+    await bot.idle()
+    await night.idle()
+  }
+}
+
+beforeEach(async () => {
+  h = await createHarness()
+  await h.companies.add('acme')
+  // 台灣時間 11/26 23:30
+  h.clock.t = Date.parse('2026-11-26T15:30:00.000Z')
+  mock = new MockBotApi(TOKEN)
+  await mock.start()
+  let ctl: NightModeController | null = null
+  bot = new TelegramBot({
+    settings: {
+      enabled: true,
+      token: TOKEN,
+      allowedUserIds: [USER],
+      chatId: USER,
+      apiBase: mock.baseUrl,
+      webBaseUrl: WEB,
+      pollTimeoutSec: 0,
+    },
+    dataDir: h.tmp,
+    engine: h.engine,
+    directory: h.companies,
+    bus: h.bus,
+    poll: false,
+    now: h.clock.now,
+    deferOutgoing: () => ctl?.deferNotifications() ?? false,
+  })
+  night = new NightModeController({
+    settings: {
+      enabled: true,
+      start: '23:00',
+      end: '09:00',
+      timeZone: 'Asia/Taipei',
+      tickMs: 60_000,
+      devClock: false,
+    },
+    pauseAtPercent: 20,
+    manager: h.manager,
+    bus: h.bus,
+    dataDir: h.tmp,
+    flow: h.engine,
+    sender: () => bot,
+    companyName: (id) => h.companies.configs.get(id)?.company.name ?? null,
+    webBaseUrl: WEB,
+    now: h.clock.now,
+  })
+  ctl = night
+  await night.init({ startTimer: false })
+  await bot.start()
+})
+
+afterEach(async () => {
+  await night.close()
+  await bot.stop()
+  await mock.stop()
+  await h.close()
+})
+
+describe('夜間通知與晨報（Telegram）', () => {
+  it('晚上的問題不送 Telegram；09:00 送一份晨報，再補送問題（有按鈕可以回答）', async () => {
+    expect(night.status().mode).toBe('night')
+    const c = await h.engine.createCase('acme', {
+      title: '記帳小工具',
+      idea: '做一個記帳的小工具',
+      fake: script([
+        { department: 'requirements', nth: 1, decision: 'question', question: '這個功能給誰用？' },
+      ]),
+    })
+    await settle(h, c.id)
+    await flush()
+    // 網頁（inbox）馬上看得到
+    expect((await h.engine.inbox()).questions.map((q) => q.text)).toContain('這個功能給誰用？')
+    // Telegram 沒送
+    const texts = () => [...mock.sent.values()].map((m) => m.text)
+    expect(texts().some((x) => x.includes('這個功能給誰用？'))).toBe(false)
+    expect(night.status().queuedCount).toBeGreaterThanOrEqual(1)
+
+    // 09:00（台灣）
+    h.clock.t = Date.parse('2026-11-27T01:00:00.000Z')
+    await night.tick()
+    await flush()
+    const all = texts()
+    const reportIdx = all.findIndex((x) => x.includes('晨報'))
+    const questionIdx = all.findIndex((x) => x.includes('這個功能給誰用？') && !x.includes('晨報'))
+    expect(reportIdx).toBeGreaterThanOrEqual(0)
+    expect(questionIdx).toBeGreaterThan(reportIdx)
+    const report = all[reportIdx] ?? ''
+    expect(report).toContain('公司 acme')
+    expect(report).toContain('等你處理（1）')
+    expect(report).toContain(`${WEB}/cases?company=acme&case=`)
+    // 補送的問題有記編號，回覆那則訊息就是回答（跟平常的 Telegram 問題一樣）
+    const qid = (await h.engine.inbox()).questions[0]?.id ?? ''
+    expect(bot.store.itemById('question', qid)?.messageIds.length).toBeGreaterThan(0)
+    expect(night.reports()[0]?.telegram.status).toBe('sent')
+    expect(night.reports()[0]?.companies[0]?.cases[0]?.title).toBe('記帳小工具')
+
+    // 之後的問題照常馬上送
+    const before = mock.sent.size
+    const c2 = await h.engine.createCase('acme', {
+      title: '第二件',
+      idea: '另一個想法',
+      fake: script([
+        { department: 'requirements', nth: 1, decision: 'question', question: '白天的問題？' },
+      ]),
+    })
+    await settle(h, c2.id)
+    await flush()
+    expect(mock.sent.size).toBeGreaterThan(before)
+    expect(texts().some((x) => x.includes('白天的問題？'))).toBe(true)
+    // 晨報只有一份
+    expect(texts().filter((x) => x.includes('☀️ 晨報'))).toHaveLength(1)
+  })
+})
