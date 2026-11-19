@@ -125,6 +125,8 @@ export class ClaudeEventsQuotaProvider implements QuotaProvider {
   private data: ClaudeQuotaFile = { schemaVersion: 1, windows: {}, lastEventAt: null }
   private readonly o: Required<ClaudeEventsQuotaOptions>
   private writing: Promise<void> = Promise.resolve()
+  /** 還沒有資料時 snapshot 的 updatedAt（固定值，不然每次查都會變、一直發 quota.updated） */
+  private readonly createdAt: string
 
   constructor(options: ClaudeEventsQuotaOptions) {
     this.o = {
@@ -133,6 +135,7 @@ export class ClaudeEventsQuotaProvider implements QuotaProvider {
       noResetTtlMs: NO_RESET_TTL_MS,
       ...options,
     }
+    this.createdAt = this.o.now().toISOString()
   }
 
   /** 讀存檔；沒有檔案就是「還沒有額度資料」，壞檔改名備份後從空的開始 */
@@ -218,7 +221,7 @@ export class ClaudeEventsQuotaProvider implements QuotaProvider {
       weekly: main('weekly'),
       others,
       lastEventAt: this.data.lastEventAt,
-      updatedAt: this.data.lastEventAt ?? now.toISOString(),
+      updatedAt: this.data.lastEventAt ?? this.createdAt,
     }
   }
 

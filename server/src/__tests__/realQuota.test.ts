@@ -66,6 +66,9 @@ describe('ClaudeEventsQuotaProvider：rate_limit 事件 → 額度', () => {
       lastEventAt: null,
     })
     expect(quotaProblems(snap, 20)).toEqual({ windows: [], hardLimit: [] })
+    // 沒有資料時每次查到的都一樣（不會因為時間變了就一直發 quota.updated）
+    clock = new Date(T0.getTime() + 60_000)
+    expect(await p.get()).toEqual(snap)
   })
 
   it('實測的事件：每週用了 88% → 剩 12%、重置時間換成 ISO、狀態與更新時間都記下', async () => {
