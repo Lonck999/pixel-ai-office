@@ -58,12 +58,23 @@ export function askUserQuestionText(input: unknown): string {
   return typeof q === 'string' && q.trim() !== '' ? q.trim() : 'agent 需要你回答一個問題'
 }
 
-/** 最後一段話裡的「NEEDS_USER_INPUT: 問題」 */
+/**
+ * 最後一段話裡的「NEEDS_USER_INPUT: 問題」。
+ * 問題只取到空白行或 ``` 區塊之前（實測：agent 常在標記後面接著交付 JSON，不能把 JSON 當成問題）
+ */
 export function extractNeedsUserQuestion(text: string): string | null {
   const at = text.lastIndexOf(NEEDS_USER_MARKER)
   if (at === -1) return null
-  const q = text.slice(at + NEEDS_USER_MARKER.length).trim()
+  const rest = text.slice(at + NEEDS_USER_MARKER.length)
+  const end = rest.search(/\n[ \t]*\n|```/)
+  const q = (end === -1 ? rest : rest.slice(0, end)).trim()
   return q === '' ? null : clip(q, 4000)
+}
+
+/** 交付通過時，工作的摘要用交付的 done（不把整段回覆與 JSON 塞進摘要） */
+export function deliverableSummary(done: string, fallback: string): string {
+  const d = done.trim()
+  return d === '' ? fallback : d
 }
 
 export interface MapState {
@@ -291,6 +302,7 @@ export async function runClaude(
     }
     // 交付：最後一段回覆（result 的文字；沒有就用最後一則 assistant 文字）裡的 ```json
     let deliverableProblem: string | null = null
+    let deliverableDone: string | null = null
     if (!signal.aborted && !state.resultIsError) {
       const texts = [state.lastResultText, state.lastAssistantText].filter(
         (t): t is string => typeof t === 'string' && t.trim() !== '',
@@ -300,6 +312,7 @@ export async function runClaude(
       if (parsed.ok) {
         if (parsed.warning) out.emit({ type: 'notice', message: parsed.warning })
         out.emit({ type: 'deliverable', deliverable: parsed.deliverable })
+        deliverableDone = parsed.deliverable.done
         if (
           question === null &&
           parsed.deliverable.decision === 'question' &&
@@ -341,7 +354,11 @@ export async function runClaude(
         summary: clip(
           deliverableProblem
             ? `沒有有效的交付：${deliverableProblem}`
-            : (state.lastResultText ?? (question ? '需要使用者回答' : '完成')),
+            : question
+              ? `需要使用者回答：${question}`
+              : deliverableDone !== null
+                ? deliverableSummary(deliverableDone, '完成')
+                : (state.lastResultText ?? '完成'),
           4000,
         ),
         durationMs,

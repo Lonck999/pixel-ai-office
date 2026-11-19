@@ -335,6 +335,16 @@ describe('Claude SDK 模式的轉換（不連網，只測對照）', () => {
       '要用哪個資料庫？',
     )
     expect(extractNeedsUserQuestion('全部做完')).toBeNull()
+    // 實測（真的 Claude）：標記後面空一行接著交付 JSON → 問題只取標記那段
+    expect(
+      extractNeedsUserQuestion(
+        '說明。\n\nNEEDS_USER_INPUT: 公司名稱要用什麼？（選項：甲、乙）\n\n```json\n{"decision":"question"}\n```',
+      ),
+    ).toBe('公司名稱要用什麼？（選項：甲、乙）')
+    expect(extractNeedsUserQuestion('NEEDS_USER_INPUT: 要哪個？```json\n{}\n```')).toBe('要哪個？')
+    expect(extractNeedsUserQuestion('NEEDS_USER_INPUT: 第一行\n第二行\n\n其他')).toBe(
+      '第一行\n第二行',
+    )
   })
 
   it('runClaude 用假的 query()：每次全新對話（不 resume、不存對話）、事件完整', async () => {

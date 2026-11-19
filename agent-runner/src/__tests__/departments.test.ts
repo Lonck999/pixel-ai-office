@@ -288,7 +288,14 @@ describe('runClaude 用假的 SDK query()（不連網、不登入）', () => {
     ])
     const d = events.find((e) => e.type === 'deliverable')
     expect(d?.type === 'deliverable' && d.deliverable.formatId).toBe('verification-report')
-    expect(events.at(-1)).toMatchObject({ type: 'session.finished', outcome: 'ok' })
+    // 摘要用交付的 done，不是整段回覆＋JSON（實測發現）
+    expect(events.at(-1)).toMatchObject({
+      type: 'session.finished',
+      outcome: 'ok',
+      summary: d?.type === 'deliverable' ? d.deliverable.done : 'x',
+    })
+    const fin = events.at(-1)
+    expect(fin?.type === 'session.finished' ? fin.summary : '').not.toContain('```')
     expect(seen?.tools).toEqual(['Read', 'Glob', 'Grep', 'Bash', 'Write'])
     expect(seen?.permissionMode).toBe('dontAsk')
     expect(seen?.disallowedTools).toEqual(
