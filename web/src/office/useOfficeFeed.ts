@@ -1,5 +1,6 @@
 import { onUnmounted, ref, shallowRef } from 'vue'
-import type { PlatformEvent } from '@pixel-ai-office/shared'
+import type { CompanyRecord, PlatformEvent } from '@pixel-ai-office/shared'
+import { COMPANY_EVENT_TYPES, officeCompanyAfter } from '@/building/companyEvents'
 import * as api from '@/api/office'
 import { AGENT_STREAM_URL } from '@/api/agents'
 import { CASE_EVENT_TYPES } from '@/api/cases'
@@ -10,6 +11,7 @@ import type { OfficeFeedState } from './officeFeed'
 export const OFFICE_EVENT_TYPES: PlatformEvent['type'][] = [
   'agent.status',
   'run.event',
+  ...COMPANY_EVENT_TYPES,
   ...CASE_EVENT_TYPES,
 ]
 
@@ -21,6 +23,8 @@ export function useOfficeFeed(companyId: string) {
   const state = shallowRef<OfficeFeedState>(emptyFeed(companyId))
   const connected = ref(false)
   const error = ref<string | null>(null)
+  /** 這家公司的資料（狀態：營運中／暫停／封存）；company.updated／company.archived 馬上更新 */
+  const company = shallowRef<CompanyRecord | null>(null)
   let source: EventSource | null = null
   let caseTimer: ReturnType<typeof setTimeout> | null = null
   /** 查過案件仍對不上的 run（直接派的工作不屬於任何案件），不再為它重抓 */
@@ -28,11 +32,17 @@ export function useOfficeFeed(companyId: string) {
 
   async function snapshot(): Promise<void> {
     try {
-      const [agents, questions, cases] = await Promise.all([
+      const [agents, questions, cases, info] = await Promise.all([
         api.listCompanyAgents(companyId),
         api.listOpenQuestions(companyId).catch(() => ({ questions: [] })),
         api.listLiveCases(companyId).catch(() => []),
+        api.getCompany(companyId).catch(() => null),
       ])
+      if (
+        info &&
+        (!company.value || Date.parse(info.updatedAt) >= Date.parse(company.value.updatedAt))
+      )
+        company.value = info
       state.value = applySnapshot(state.value, {
         agents: agents.agents,
         questions: questions.questions,
@@ -62,6 +72,8 @@ export function useOfficeFeed(companyId: string) {
   }
 
   function apply(e: PlatformEvent): void {
+    const nextCompany = officeCompanyAfter(company.value, e, companyId)
+    if (nextCompany !== company.value) company.value = nextCompany
     state.value = reduceFeed(state.value, e)
     if (
       (e.type === 'agent.status' || e.type === 'case.updated') &&
@@ -103,5 +115,5 @@ export function useOfficeFeed(companyId: string) {
 
   onUnmounted(disconnect)
 
-  return { state, connected, error, snapshot, connect, disconnect, apply }
+  return { state, company, connected, error, snapshot, connect, disconnect, apply }
 }

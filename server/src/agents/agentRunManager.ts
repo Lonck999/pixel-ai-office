@@ -4,6 +4,7 @@ import {
   fakeScriptSchema,
   formatPath,
   parseAgentEventLine,
+  quotaResetsText,
   quotaWindowLabel,
   startRunRequestSchema,
 } from '@pixel-ai-office/shared'
@@ -459,6 +460,10 @@ export class AgentRunManager {
     const problems = quotaProblems(snap, this.o.settings.quotaPausePercent)
     if (!this.state.quotaPause && hasQuotaProblem(problems) && snap) {
       this.triggerQuotaPause(snap, problems)
+    } else if (this.state.quotaPause && snap) {
+      // 已經因為 % 暫停，之後才收到 rejected（已達上限）：改寫暫停原因（原本的留在 history）
+      const known = new Set(this.state.quotaPause.hardLimit ?? [])
+      if (problems.hardLimit.some((id) => !known.has(id))) this.upgradeQuotaPause(snap, problems)
     }
     return this.quotaStatus()
   }
@@ -515,18 +520,60 @@ export class AgentRunManager {
     return this.quotaStatus()
   }
 
-  private triggerQuotaPause(snap: QuotaSnapshot, problems: QuotaProblems): void {
-    const running = this.state.runs.filter((r) => r.status === 'running')
-    const windows = problems.windows
-    const detail = windows
+  /** 暫停原因的文字：有已達上限的額度就寫「額度已達上限」＋重置時間（台灣時間），否則「額度不足」 */
+  private quotaPauseReason(snap: QuotaSnapshot, problems: QuotaProblems): string {
+    const detail = problems.windows
       .filter((w) => !problems.hardLimit.includes(w))
       .map((w) => `${windowName(w)}剩 ${snap[w]?.remainingPercent ?? '?'}%`)
       .join('、')
     const hard = problems.hardLimit.map(quotaWindowLabel).join('、')
-    const reason =
-      hard !== ''
-        ? `額度已達上限（${hard}${detail ? `；${detail}` : ''}），全部暫停，等使用者恢復`
-        : `額度不足（${detail}，暫停線 ${this.o.settings.quotaPausePercent}%），全部暫停，等使用者恢復`
+    if (hard === '') {
+      return `額度不足（${detail}，暫停線 ${this.o.settings.quotaPausePercent}%），全部暫停，等使用者恢復`
+    }
+    const resets = quotaResetsText({ hardLimit: problems.hardLimit, snapshot: snap })
+    return `額度已達上限（${hard}${detail ? `；${detail}` : ''}），全部暫停${resets ? `，${resets}重置` : ''}，等使用者恢復`
+  }
+
+  /**
+   * 暫停中又收到新的已達上限（例如先因每週剩 12% 暫停，之後 SDK 回報 rejected）：
+   * 改寫暫停原因、合併 windows／hardLimit、換成新的額度快照；原本的原因放進 history。
+   * 不會再中斷工作（暫停時已經都停了），但會再發一次 quota.paused（畫面與 Telegram 換成「已達上限」）
+   */
+  private upgradeQuotaPause(snap: QuotaSnapshot, problems: QuotaProblems): void {
+    const prev = this.state.quotaPause
+    if (!prev) return
+    const merged: QuotaProblems = {
+      windows: [...new Set([...prev.windows, ...problems.windows])],
+      hardLimit: [...new Set([...(prev.hardLimit ?? []), ...problems.hardLimit])],
+    }
+    const at = this.now().toISOString()
+    const pause = {
+      ...prev,
+      reason: this.quotaPauseReason(snap, merged),
+      windows: merged.windows,
+      hardLimit: merged.hardLimit,
+      updatedAt: at,
+      snapshot: snap,
+      history: [
+        ...(prev.history ?? []),
+        {
+          at: prev.updatedAt ?? prev.at,
+          reason: prev.reason,
+          windows: prev.windows,
+          hardLimit: prev.hardLimit ?? [],
+        },
+      ],
+    }
+    this.state.quotaPause = pause
+    this.log('warn', `暫停原因更新：${pause.reason}`, { before: prev.reason })
+    this.o.bus.publish({ type: 'quota.paused', pause })
+    this.persist()
+  }
+
+  private triggerQuotaPause(snap: QuotaSnapshot, problems: QuotaProblems): void {
+    const running = this.state.runs.filter((r) => r.status === 'running')
+    const windows = problems.windows
+    const reason = this.quotaPauseReason(snap, problems)
     const pause = {
       reason,
       windows,

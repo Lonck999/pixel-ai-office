@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { FastifyInstance } from 'fastify'
-import type { CompanyRecord, OfficeLayoutResponse } from '@pixel-ai-office/shared'
+import { platformEventSchema } from '@pixel-ai-office/shared'
+import type { CompanyRecord, OfficeLayoutResponse, PlatformEvent } from '@pixel-ai-office/shared'
+import { EventBus } from '../agents/eventBus.ts'
 import { buildApp } from '../app.ts'
 import { CompanyService } from '../companies/companyService.ts'
 import { CompanyStore } from '../companies/companyStore.ts'
@@ -305,6 +307,80 @@ describe('REST API', () => {
     await service.setPriority('acme', { priority: true })
     await service.setPriority('acme', { priority: true })
     expect(calls).toEqual(['acme'])
+  })
+
+  it('每個改公司的動作都發事件：開公司、暫停、恢復、設／取消優先、封存（POST archive 與 DELETE）；沒變、失敗不發', async () => {
+    const events: PlatformEvent[] = []
+    const bus = new EventBus()
+    bus.subscribe((m) => events.push(m.event))
+    let n = 0
+    const service = new CompanyService({
+      store: new CompanyStore(join(tmp, 'data3')),
+      docker: new DockerManager(
+        {
+          enabled: false,
+          bin: 'docker',
+          image: 'x',
+          namePrefix: 'pao',
+          credentialsFile: null,
+          containerHome: '/home/node',
+          containerWorkspace: '/workspace',
+        },
+        fake.runner,
+      ),
+      template: await loadCompanyConfigDir(templateDir),
+      templateDir,
+      generateId: () => `c-ev${++n}`,
+      bus,
+    })
+    app = buildApp({ service, version: 't', dockerEnabled: false })
+    const a = await create({ name: '甲公司' })
+    const b = await create({ name: '乙公司', priority: true })
+    await app.inject({ method: 'POST', url: `/api/companies/${a.id}/pause` })
+    await app.inject({ method: 'POST', url: `/api/companies/${a.id}/resume` })
+    await app.inject({
+      method: 'PUT',
+      url: `/api/companies/${a.id}/priority`,
+      payload: { priority: true },
+    })
+    await app.inject({
+      method: 'PUT',
+      url: `/api/companies/${a.id}/priority`,
+      payload: { priority: true },
+    })
+    await app.inject({
+      method: 'PUT',
+      url: `/api/companies/${a.id}/priority`,
+      payload: { priority: false },
+    })
+    await app.inject({ method: 'POST', url: `/api/companies/${a.id}/archive` })
+    await app.inject({ method: 'DELETE', url: `/api/companies/${b.id}` })
+    // 已封存的再暫停 → 409，不發事件
+    expect(
+      (await app.inject({ method: 'POST', url: `/api/companies/${b.id}/pause` })).statusCode,
+    ).toBe(409)
+    const summary = events.map((e) =>
+      e.type === 'company.updated'
+        ? `${e.change}:${e.company.id}:${e.company.status}:${e.company.priority}`
+        : e.type === 'company.archived'
+          ? `archived:${e.company.id}:${e.company.status}`
+          : e.type,
+    )
+    expect(summary).toEqual([
+      `created:${a.id}:active:false`,
+      `created:${b.id}:active:true`,
+      `paused:${a.id}:paused:false`,
+      `resumed:${a.id}:active:false`,
+      `priority:${a.id}:active:true`,
+      `priority:${a.id}:active:false`,
+      `archived:${a.id}:archived`,
+      `archived:${b.id}:archived`,
+    ])
+    // 事件格式符合共用 schema（畫面直接拿來換掉那一筆）
+    for (const e of events) expect(platformEventSchema.safeParse(e).success).toBe(true)
+    if (events[0]?.type === 'company.updated') {
+      expect(events[0].company).toMatchObject({ name: '甲公司', container: { state: 'disabled' } })
+    }
   })
 
   it('GET /api/companies/:id/office：回傳這家公司的格局與部門（#66）', async () => {

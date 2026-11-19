@@ -44,11 +44,14 @@ const loaded = shallowRef<LoadedPack | null>(null)
 const loadError = ref<string | null>(null)
 const feed = useBuildingFeed({
   companyIds: () => store.companies.filter((c) => c.status !== 'archived').map((c) => c.id),
+  // 別的分頁／API 開公司、暫停、恢復、改優先、封存 → 馬上換掉那一筆
+  onCompany: (e) => store.applyEvent(e),
 })
 const now = ref(Date.now())
 let clock: ReturnType<typeof setInterval> | null = null
 
 const quotaPaused = computed(() => !!feed.state.value.quota?.paused)
+const quotaHardLimit = computed(() => (feed.state.value.quota?.paused?.hardLimit?.length ?? 0) > 0)
 
 /** 由下往上 */
 const floorsBottomUp = computed<FloorSummary[]>(() => {
@@ -65,6 +68,7 @@ const floorsBottomUp = computed<FloorSummary[]>(() => {
       questions,
       gates,
       quotaPaused: quotaPaused.value,
+      quotaHardLimit: quotaHardLimit.value,
     }),
   )
 })

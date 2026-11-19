@@ -36,6 +36,9 @@ const hover = ref<{ agentId: string | null; x: number; y: number }>({ agentId: n
 const feed = useOfficeFeed(companyId)
 let demoTimer: ReturnType<typeof setInterval> | null = null
 
+/** 公司狀態（別的分頁暫停／封存時經 SSE 馬上更新） */
+const companyStatus = computed(() => feed.company.value?.status ?? null)
+
 const departmentOrder = computed(() => office.value?.departments.map((d) => d.id) ?? [])
 const deptName = (id: string): string =>
   office.value?.departments.find((d) => d.id === id)?.name ?? id
@@ -174,6 +177,24 @@ onUnmounted(() => {
     </div>
     <p v-if="loadError" class="error" role="alert">{{ loadError }}</p>
     <p v-else-if="feed.error.value" class="error" role="alert">{{ feed.error.value }}</p>
+    <p
+      v-if="companyStatus === 'archived'"
+      class="company-banner archived"
+      role="status"
+      data-testid="company-banner"
+    >
+      這家公司已結束（封存）：工作都取消了、容器已刪除，資料保留。
+      <RouterLink to="/">回大樓總覽</RouterLink>
+    </p>
+    <p
+      v-else-if="companyStatus === 'paused'"
+      class="company-banner paused"
+      role="status"
+      data-testid="company-banner"
+    >
+      這家公司暫停中：agent 都停下來了，到大樓總覽按「恢復」才會繼續。
+      <RouterLink to="/">回大樓總覽</RouterLink>
+    </p>
 
     <div v-if="scene && loaded" class="stage" :class="{ 'with-panel': !!selected }">
       <OfficeCanvas
@@ -295,6 +316,22 @@ h1 small {
 .error {
   color: #b00020;
   white-space: pre-wrap;
+}
+.company-banner {
+  margin: 0.5rem 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.company-banner.paused {
+  background: #fff4d6;
+  color: #6b4b00;
+  border: 1px solid #e6c36a;
+}
+.company-banner.archived {
+  background: #f1e3e3;
+  color: #6b1f1f;
+  border: 1px solid #d29a9a;
 }
 .loading {
   color: #666;

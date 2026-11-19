@@ -2,6 +2,8 @@ import type {
   AgentEvent,
   AgentListResponse,
   CaseSummary,
+  CompanyRecord,
+  CompanyResponse,
   FlowCase,
   OfficeLayoutResponse,
   QuestionListResponse,
@@ -15,6 +17,11 @@ const enc = encodeURIComponent
 
 export function getOffice(companyId: string): Promise<OfficeLayoutResponse> {
   return request<OfficeLayoutResponse>('GET', `/api/companies/${enc(companyId)}/office`)
+}
+
+/** 這家公司的資料（封存的也拿得到，辦公室畫面用來顯示「已暫停／已結束」） */
+export async function getCompany(companyId: string): Promise<CompanyRecord> {
+  return (await request<CompanyResponse>('GET', `/api/companies/${enc(companyId)}`)).company
 }
 
 export function listCompanyAgents(companyId: string): Promise<AgentListResponse> {

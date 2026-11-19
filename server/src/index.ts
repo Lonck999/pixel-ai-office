@@ -104,6 +104,8 @@ async function main(): Promise<void> {
     docker,
     template,
     templateDir,
+    // 公司改了就推 company.updated／company.archived（大樓總覽與辦公室畫面即時更新）
+    bus,
     hooks: {
       beforePause: (id) => manager.pauseCompany(id),
       afterResume: (id) => manager.resumeCompany(id),

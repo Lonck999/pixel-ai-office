@@ -62,6 +62,18 @@ function markUnknown(state: BuildingFeedState, companyId: string): BuildingFeedS
   return { ...state, unknownCompanies: [...state.unknownCompanies, companyId] }
 }
 
+/** 公司封存：拿掉這一層 */
+function dropFloor(state: BuildingFeedState, companyId: string): BuildingFeedState {
+  if (!state.floors[companyId] && !state.unknownCompanies.includes(companyId)) return state
+  const floors = { ...state.floors }
+  delete floors[companyId]
+  return {
+    ...state,
+    floors,
+    unknownCompanies: state.unknownCompanies.filter((x) => x !== companyId),
+  }
+}
+
 const GATE_RANK: Record<CaseGate['status'], number> = {
   open: 0,
   approved: 1,
@@ -98,6 +110,19 @@ export function reduceBuilding(state: BuildingFeedState, e: PlatformEvent): Buil
     }
   }
   switch (e.type) {
+    case 'company.updated': {
+      // 別的分頁剛開的公司：先放一層空的，不用再當成「不認得的公司」重抓清單
+      const id = e.company.id
+      if (e.company.status === 'archived') return dropFloor(next, id)
+      const floors = next.floors[id] ? next.floors : { ...next.floors, [id]: emptyFeed(id) }
+      return {
+        ...next,
+        floors,
+        unknownCompanies: next.unknownCompanies.filter((x) => x !== id),
+      }
+    }
+    case 'company.archived':
+      return dropFloor(next, e.company.id)
     case 'case.updated':
       return putCase(next, e.case)
     case 'gate.opened':

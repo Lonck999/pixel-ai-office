@@ -11,6 +11,7 @@ import {
 } from './agentEvent.ts'
 import { fakeResultSpecSchema } from './handoff.ts'
 import { flowPlatformEventSchemas } from './flowCase.ts'
+import { companyRecordSchema } from '../api.ts'
 
 /**
  * 平台這一層的 agent 狀態、工作（run）、排隊與額度（#63）。
@@ -201,6 +202,18 @@ export const quotaSnapshotSchema = z
   .strict()
 export type QuotaSnapshot = z.infer<typeof quotaSnapshotSchema>
 
+/** 暫停原因改過之前的樣子（例如先因 % 暫停、之後收到 rejected 改成已達上限） */
+export const quotaPauseHistoryEntrySchema = z
+  .object({
+    /** 這個原因從什麼時候開始 */
+    at: z.iso.datetime(),
+    reason: z.string(),
+    windows: z.array(z.enum(['fiveHour', 'weekly'])),
+    hardLimit: z.array(z.string().max(60)),
+  })
+  .strict()
+export type QuotaPauseHistoryEntry = z.infer<typeof quotaPauseHistoryEntrySchema>
+
 export const quotaPauseSchema = z
   .object({
     reason: z.string(),
@@ -208,13 +221,62 @@ export const quotaPauseSchema = z
     windows: z.array(z.enum(['fiveHour', 'weekly'])),
     /** 已達上限（status=rejected）的額度 id（fiveHour、weekly 或 SDK 的 rateLimitType）；沒有就是空的 */
     hardLimit: z.array(z.string().max(60)).optional(),
+    /** 開始暫停的時間（原因改了也不變） */
     at: z.iso.datetime(),
+    /** 暫停原因最後一次改的時間（沒改過就沒有） */
+    updatedAt: z.iso.datetime().optional(),
     snapshot: quotaSnapshotSchema,
     /** 暫停時被中斷的工作 */
     interruptedRunIds: z.array(z.string()),
+    /** 之前的暫停原因（舊的在前）；暫停中又收到已達上限時，原本的原因留在這裡 */
+    history: z.array(quotaPauseHistoryEntrySchema).optional(),
   })
   .strict()
 export type QuotaPause = z.infer<typeof quotaPauseSchema>
+
+/** 已達上限的額度各自何時重置（ISO；不知道是 null），依 pause.hardLimit 的順序 */
+export function quotaPauseResets(
+  pause: Pick<QuotaPause, 'hardLimit' | 'snapshot'>,
+): Array<{ id: string; resetsAt: string | null }> {
+  return (pause.hardLimit ?? []).map((id) => {
+    const snap = pause.snapshot
+    const w =
+      id === 'fiveHour' || id === 'weekly' ? snap[id] : (snap.others ?? []).find((o) => o.id === id)
+    return { id, resetsAt: w?.resetsAt ?? null }
+  })
+}
+
+/** 額度時間的顯示時區（台灣時間） */
+export const QUOTA_TIME_ZONE = 'Asia/Taipei'
+
+const taipeiFormat = new Intl.DateTimeFormat('en-US', {
+  timeZone: QUOTA_TIME_ZONE,
+  month: 'numeric',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+})
+
+/** ISO → 台灣時間「M/D HH:mm」；不合法或沒有回 null */
+export function formatTaipeiTime(iso: string | null | undefined): string | null {
+  if (!iso) return null
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return null
+  const parts = Object.fromEntries(taipeiFormat.formatToParts(d).map((p) => [p.type, p.value]))
+  return `${parts.month}/${parts.day} ${parts.hour}:${parts.minute}`
+}
+
+/** 「每週額度 11/19 18:00（台灣時間）」這種重置時間說明；都不知道回 null */
+export function quotaResetsText(pause: Pick<QuotaPause, 'hardLimit' | 'snapshot'>): string | null {
+  const parts = quotaPauseResets(pause).map((r) => {
+    const t = formatTaipeiTime(r.resetsAt)
+    return `${quotaWindowLabel(r.id)} ${t ? `${t}（台灣時間）` : '不知道'}`
+  })
+  if (parts.length === 0 || quotaPauseResets(pause).every((r) => !formatTaipeiTime(r.resetsAt)))
+    return null
+  return parts.join('、')
+}
 
 /** SDK rateLimitType → 平台的額度 id（five_hour → fiveHour、seven_day → weekly，其他照舊） */
 export function quotaWindowIdOf(rateLimitType: string | null | undefined): string {
@@ -251,6 +313,10 @@ export interface QuotaStatus {
 
 /* ───────── 平台事件（SSE 送給畫面） ───────── */
 
+/** company.updated 的 change：created = 開新公司、paused／resumed = 暫停／恢復、priority = 改優先 */
+export const COMPANY_CHANGES = ['created', 'paused', 'resumed', 'priority'] as const
+export type CompanyChange = (typeof COMPANY_CHANGES)[number]
+
 export const platformEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('agent.status'), agent: agentStatusSchema }).strict(),
   z.object({ type: z.literal('run.updated'), run: agentRunSchema }).strict(),
@@ -276,6 +342,19 @@ export const platformEventSchema = z.discriminatedUnion('type', [
       queued: z.number().int().min(0),
     })
     .strict(),
+  /**
+   * 公司改變（開公司、暫停、恢復、改優先）：帶完整的公司資料，畫面直接換掉那一筆。
+   * 不管是哪個分頁、API 或其他入口改的都會發（CompanyService 統一發）
+   */
+  z
+    .object({
+      type: z.literal('company.updated'),
+      change: z.enum(COMPANY_CHANGES),
+      company: companyRecordSchema,
+    })
+    .strict(),
+  /** 公司被結束（封存）：畫面拿掉這一層；company 是封存後的資料（status = archived） */
+  z.object({ type: z.literal('company.archived'), company: companyRecordSchema }).strict(),
   // 流程引擎（#64）：案件、交接單、問題、確認關卡、每日提醒
   ...flowPlatformEventSchemas,
 ])

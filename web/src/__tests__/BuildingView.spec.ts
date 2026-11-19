@@ -429,6 +429,72 @@ describe('BuildingView', () => {
     expect(w.find('[aria-live="polite"]').text()).toContain('公司c：確認結案')
   })
 
+  it('SSE 公司事件：別的分頁開公司、暫停、改優先、封存 → 不用重抓清單就馬上更新', async () => {
+    const w = await mountView()
+    const es = FakeEventSource.last!
+    es.emit('ready', { at: T0 })
+    await flushPromises()
+    const listCalls = () => calls.filter((c) => c.url.startsWith('/api/companies')).length
+    const before = listCalls()
+    const T1 = '2026-11-19T10:00:00.000Z'
+    es.emit('company.updated', {
+      type: 'company.updated',
+      change: 'created',
+      company: company('d', { name: '丁公司', createdAt: T1, updatedAt: T1 }),
+    })
+    es.emit('company.updated', {
+      type: 'company.updated',
+      change: 'paused',
+      company: company('a', {
+        createdAt: '2026-11-19T01:00:00.000Z',
+        updatedAt: T1,
+        status: 'paused',
+      }),
+    })
+    es.emit('company.updated', {
+      type: 'company.updated',
+      change: 'priority',
+      company: company('c', {
+        createdAt: '2026-11-19T03:00:00.000Z',
+        updatedAt: T1,
+        status: 'paused',
+        priority: true,
+      }),
+    })
+    es.emit('company.archived', {
+      type: 'company.archived',
+      company: company('b', {
+        createdAt: '2026-11-19T02:00:00.000Z',
+        updatedAt: T1,
+        status: 'archived',
+      }),
+    })
+    await flushPromises()
+    expect(w.findAll('[data-floor]').map((r) => r.attributes('data-floor'))).toEqual([
+      'd',
+      'c',
+      'a',
+    ])
+    expect(w.find('[data-floor="d"]').text()).toContain('丁公司')
+    expect(w.find('[data-floor="a"]').text()).toContain('暫停中')
+    expect(
+      w
+        .find('[data-floor="c"]')
+        .findAll('button')
+        .some((b) => b.text() === '取消優先'),
+    ).toBe(true)
+    // 晚到的舊事件不會讓封存的公司回來
+    es.emit('company.updated', {
+      type: 'company.updated',
+      change: 'resumed',
+      company: company('b', { createdAt: '2026-11-19T02:00:00.000Z', updatedAt: T0 }),
+    })
+    await flushPromises()
+    expect(w.find('[data-floor="b"]').exists()).toBe(false)
+    // 新公司的事件已經知道是誰，不用再當成「不認得的公司」重抓清單
+    expect(listCalls()).toBe(before)
+  })
+
   it('後端斷線讓 EventSource 放棄（CLOSED）→ 自己重連', async () => {
     vi.useFakeTimers()
     try {
