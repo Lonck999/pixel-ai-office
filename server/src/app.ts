@@ -106,6 +106,14 @@ export function buildApp(options: AppOptions): FastifyInstance {
     },
   )
 
+  // 設定／取消優先公司（大樓總覽 #67）；靜態路徑，不會跟上面的 :action 搶
+  app.put<{ Params: { id: string } }>(
+    '/api/companies/:id/priority',
+    async (request): Promise<CompanyResponse> => ({
+      company: await service.setPriority(request.params.id, request.body),
+    }),
+  )
+
   // 刪除 = 封存：結束公司，資料保留、不再顯示（docs「大樓總覽第一版功能」⑥）
   app.delete<{ Params: { id: string } }>(
     '/api/companies/:id',

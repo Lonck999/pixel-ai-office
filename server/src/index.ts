@@ -76,6 +76,7 @@ async function main(): Promise<void> {
       beforePause: (id) => manager.pauseCompany(id),
       afterResume: (id) => manager.resumeCompany(id),
       beforeArchive: (id) => manager.archiveCompany(id),
+      afterPriorityChange: () => manager.companiesChanged(),
     },
   })
   // 流程引擎（#64）

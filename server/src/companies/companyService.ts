@@ -7,6 +7,7 @@ import {
   companySettingsSchema,
   createCompanyRequestSchema,
   formatPath,
+  setPriorityRequestSchema,
 } from '@pixel-ai-office/shared'
 import type {
   CompanyAction,
@@ -56,6 +57,8 @@ export interface CompanyLifecycleHooks {
   afterResume?: (companyId: string) => Promise<void>
   /** 封存前：取消這家公司所有工作 */
   beforeArchive?: (companyId: string) => Promise<void>
+  /** 改了優先設定後：重排隊伍（插隊只搶下一個空出來的名額，不打斷正在跑的） */
+  afterPriorityChange?: (companyId: string) => Promise<void>
 }
 
 const zhTW = z.locales.zhTW()
@@ -204,6 +207,36 @@ export class CompanyService {
         await this.dockerStep(record, () => this.docker.remove(id))
       }
       return record
+    })
+  }
+
+  /** 設定／取消優先公司（排隊時插隊）。不動容器；改完通知 agent 執行層重排隊伍 */
+  setPriority(id: string, input: unknown): Promise<CompanyRecord> {
+    return this.serial(async () => {
+      const parsed = setPriorityRequestSchema.safeParse(input ?? {}, { error: zhTW.localeError })
+      if (!parsed.success) {
+        throw new ServiceError(
+          400,
+          'INVALID_REQUEST',
+          '優先設定的資料不對（要是 { "priority": true／false }）',
+          parsed.error.issues.map((i) => ({ path: formatPath(i.path), message: i.message })),
+        )
+      }
+      const record = await this.require(id)
+      if (record.status === 'archived') {
+        throw new ServiceError(
+          409,
+          'COMPANY_ARCHIVED',
+          `公司「${record.name}」已封存，不能再改優先`,
+        )
+      }
+      if (record.priority !== parsed.data.priority) {
+        record.priority = parsed.data.priority
+        record.updatedAt = this.now().toISOString()
+        await this.store.save(record)
+        await this.hooks.afterPriorityChange?.(id)
+      }
+      return this.withLiveState(record)
     })
   }
 

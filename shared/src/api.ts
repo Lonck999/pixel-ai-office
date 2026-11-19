@@ -103,6 +103,12 @@ export interface ApiErrorResponse {
   }
 }
 
+/** PUT /api/companies/:id/priority：設定／取消優先公司（大樓總覽 #67） */
+export const setPriorityRequestSchema = z
+  .object({ priority: z.boolean({ error: 'priority 要是 true 或 false' }) })
+  .strict()
+export type SetPriorityRequest = z.infer<typeof setPriorityRequestSchema>
+
 /** 公司狀態可以做的動作 */
 export const COMPANY_ACTIONS = ['pause', 'resume', 'archive'] as const
 export type CompanyAction = (typeof COMPANY_ACTIONS)[number]

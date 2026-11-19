@@ -157,6 +157,25 @@ describe('排隊與名額', () => {
     expect(launcher.launched.at(-1)?.job.runId).toBe('r-4')
   })
 
+  it('中途把公司設成優先（#67）：companiesChanged 後排隊位置馬上重算並通知畫面', async () => {
+    for (let i = 0; i < 3; i++) await start('alpha', i)
+    await start('alpha', 3) // r-4 一般
+    await start('beta', 0) // r-5 之後改成優先
+    await flush()
+    let list = (await manager.listAgents()).agents
+    expect(statusOf(list, 'beta', 0).queuePosition).toBe(2)
+    dir.companies.get('beta')!.priority = true
+    events.length = 0
+    await manager.companiesChanged()
+    list = (await manager.listAgents()).agents
+    expect(statusOf(list, 'beta', 0).queuePosition).toBe(1)
+    expect(statusOf(list, 'alpha', 3).queuePosition).toBe(2)
+    const pushed = events.filter((e) => e.type === 'agent.status' && e.agent.companyId === 'beta')
+    expect(pushed.at(-1)).toMatchObject({ agent: { queuePosition: 1 } })
+    // 不打斷正在跑的
+    expect([...launcher.handles.values()].some((h) => h.cancelRequested)).toBe(false)
+  })
+
   it('等使用者回答（waiting.user）馬上釋放名額，狀態是 waiting_user 並帶問題', async () => {
     for (let i = 0; i < 4; i++) await start('alpha', i)
     await flush()
