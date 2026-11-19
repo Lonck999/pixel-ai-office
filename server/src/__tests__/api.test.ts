@@ -135,6 +135,29 @@ describe('REST API', () => {
     expect(list.companies.map((c) => c.id)).toEqual(['c-test1', 'beta'])
   })
 
+  it('開公司時把工作區初始化成 git 倉庫（main＋初始提交，#70）；失敗不讓開公司失敗、記在 lastError', async () => {
+    await setup()
+    const a = await create({ name: '甲公司' })
+    expect(a.container).toMatchObject({ state: 'running', lastError: null })
+    expect(fake.execs).toHaveLength(1)
+    const args = fake.execs[0]!
+    expect(args.slice(0, 4)).toEqual(['exec', '--workdir', '/workspace', 'pao-company-c-test1'])
+    const script = args.at(-1)!
+    expect(script).toContain('if [ -e .git ]; then echo exists; exit 0; fi')
+    expect(script).toContain('init -q -b main')
+    expect(script).toContain('commit -q --allow-empty')
+    // 恢復時也會檢查（已經是倉庫就不動，由指令本身判斷）
+    await app.inject({ method: 'POST', url: '/api/companies/c-test1/pause' })
+    await app.inject({ method: 'POST', url: '/api/companies/c-test1/resume' })
+    expect(fake.execs).toHaveLength(2)
+
+    fake.execFails = true
+    const b = await create({ name: '乙公司' })
+    expect(b.status).toBe('active')
+    expect(b.container.state).toBe('running')
+    expect(b.container.lastError).toContain('工作區沒有初始化成 git 倉庫')
+  })
+
   it('暫停 → 恢復 → 封存（DELETE = 封存，資料保留、預設不顯示）', async () => {
     await setup()
     const c = await create({ name: '甲公司', id: 'acme' })

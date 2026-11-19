@@ -28,6 +28,16 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends git bash ca-certificates curl procps \
   && rm -rf /var/lib/apt/lists/*
 
+# git 的系統設定（整合試跑 #70）：
+#   safe.directory：/workspace 是主機綁定的資料夾，在 Docker Desktop（Windows）上擁有者是 root、
+#     agent 是 node 使用者，不設的話 git 一律回「dubious ownership」
+#   user.name／user.email：容器裡沒有 git 身分，開發部門 commit 會失敗（agent 只好每次用 -c 臨時設）
+#   init.defaultBranch：主線一律叫 main（平台開公司時也會用 main 初始化工作區）
+RUN git config --system --add safe.directory /workspace \
+  && git config --system user.name "Pixel AI Office agent" \
+  && git config --system user.email "agent@pixel-ai-office.invalid" \
+  && git config --system init.defaultBranch main
+
 # Claude Code（版本固定；容器裡不自動更新，要升級就改這裡重建映像檔）
 # 只安裝、不登入（使用者決定先不登入，見 docs/04_agent執行層說明.md）
 ENV DISABLE_AUTOUPDATER=1

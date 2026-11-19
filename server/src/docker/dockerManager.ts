@@ -12,6 +12,17 @@ export const LABEL_COMPANY = 'pixel-ai-office.company'
 /** 憑證檔案在容器裡的檔名（Claude Code 讀 ~/.claude/.credentials.json） */
 export const CREDENTIALS_FILENAME = '.credentials.json'
 
+/**
+ * 在容器裡初始化工作區 git 倉庫的指令（#70）。已經有 .git 就不動。
+ * 用 -c 帶 safe.directory 與身分，舊映像檔（沒有 git 系統設定）也能用。
+ */
+export const WORKSPACE_REPO_SCRIPT = [
+  'if [ -e .git ]; then echo exists; exit 0; fi',
+  'git -c safe.directory="$PWD" init -q -b main',
+  'git -c safe.directory="$PWD" -c user.name="Pixel AI Office" -c user.email="platform@pixel-ai-office.invalid" commit -q --allow-empty -m "初始化公司工作區"',
+  'echo created',
+].join(' && ')
+
 export class DockerError extends Error {
   override name = 'DockerError'
   readonly result: CommandResult | undefined
@@ -320,6 +331,31 @@ export class DockerManager {
   async stop(companyId: string): Promise<void> {
     this.assertEnabled()
     await this.exec('停止容器', ['stop', '--time', '10', this.containerName(companyId)])
+  }
+
+  /** `docker exec` 參數：在容器裡把工作區初始化成 git 倉庫（測試用來檢查） */
+  buildInitWorkspaceRepoArgs(companyId: string): string[] {
+    return [
+      'exec',
+      '--workdir',
+      this.settings.containerWorkspace,
+      this.containerName(companyId),
+      'sh',
+      '-c',
+      WORKSPACE_REPO_SCRIPT,
+    ]
+  }
+
+  /**
+   * 工作區還不是 git 倉庫就初始化：主線 main＋一個空的初始提交（整合試跑 #70：以前工作區不是 git 倉庫，
+   * 開發部門自己 `git init` 在工作分支上，沒有 main，審查部門沒有東西可以合併）。
+   * 已經是 git 倉庫就不動。失敗不丟錯（不讓開公司失敗），回傳結果由呼叫端記錄。
+   */
+  async initWorkspaceRepo(companyId: string): Promise<{ ok: boolean; result: string }> {
+    if (!this.enabled) return { ok: false, result: 'docker 沒開' }
+    const r = await this.run(this.settings.bin, this.buildInitWorkspaceRepoArgs(companyId))
+    if (r.code !== 0) return { ok: false, result: explain('初始化工作區 git 倉庫', r) }
+    return { ok: true, result: r.stdout.trim() }
   }
 
   /**
