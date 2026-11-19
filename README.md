@@ -10,6 +10,8 @@
 
 第一版開發項目 4「10 個部門」（分支 `feat/departments`）：每個部門的工作說明（`config/defaults/prompts/`）、工具權限（對應 Claude Agent SDK 的 options，路徑與指令限制用 PreToolUse hook）、各交付格式的結構化內容與檢查、claude 模式解析交付 JSON；公司映像檔加 Playwright＋Chromium（`WITH_BROWSER` 建置參數）。新增部門只要加設定與一個工作說明檔。說明見 `docs/06_部門說明.md`。
 
+第一版開發項目 5「單層辦公室畫面」（分支 `feat/office-view`）：`/companies/<公司 id>/office` 用 Canvas 2D 畫一家公司的像素辦公室，每個 agent 一個角色，依即時狀態動作（工作中回座位、等交付轉椅子、等你回答冒「!」、閒置閒晃逗貓、排隊、暫停）；滑過提示、點擊面板、無障礙清單；素材經過可替換的素材包（預設 MetroCity＋Kenney 的 CC0 素材與自製圖，來源見 `web/public/assets/CREDITS.md`）。網址加 `?demo=30` 是 30 個假 agent 的示範模式、`?stats=1` 顯示 fps。說明見 `docs/07_辦公室畫面說明.md`。
+
 ## 需要的環境
 
 - Node.js 24（見 `.nvmrc`），npm 11
@@ -41,7 +43,7 @@ docs/                   需求、流程圖、時程、研究報告、骨架說�
 shared/                 前後端共用：設定檔格式（zod schema）、跨檔驗證、API 型別、agent 事件格式
 agent-runner/           在公司容器裡跑一件工作的程式（fake 模式／Claude Agent SDK 模式）
 server/                 後端（Fastify）：設定、設定檔載入、公司狀態存檔、Docker 容器管理、agent 執行層、流程引擎、REST API
-web/                    前端（Vue 3 + Pinia + Vue Router，create-vue 建立）
+web/                    前端（Vue 3 + Pinia + Vue Router，create-vue 建立）；辦公室畫面在 web/src/office/，素材包在 web/public/assets/packs/
 data/                   執行時產生的平台資料（公司狀態、工作區；不進版控，位置可用 PAO_DATA_DIR 改）
 ```
 
