@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import type { MorningReport, NightModeStatus } from '@pixel-ai-office/shared'
 import NightModePanel from '../components/NightModePanel.vue'
 import { nightModeView } from '../building/nightMode'
+import { quotaBars, quotaPauseText, quotaPauseTitle } from '../building/quota'
 
 /** 夜間自動模式的狀態與晨報（docs/12）；時間顯示台灣時間 */
 
@@ -144,5 +145,45 @@ describe('NightModePanel', () => {
     await flushPromises()
     expect(w2.find('[data-test="night-mode"]').exists()).toBe(false)
     w2.unmount()
+  })
+})
+
+describe('額度條與暫停橫幅（夜間規則）', () => {
+  const pausedAt = '2026-11-20T17:00:00.000Z'
+  const quota = {
+    provider: 'fake',
+    snapshot: {
+      source: 'fake',
+      fiveHour: { remainingPercent: 0, resetsAt: '2026-11-20T19:00:00.000Z' },
+      weekly: { remainingPercent: 90, resetsAt: null },
+      updatedAt: pausedAt,
+    },
+    pauseAtPercent: 20,
+    paused: {
+      reason: '5 小時額度已用完',
+      windows: ['fiveHour' as const],
+      hardLimit: [],
+      at: pausedAt,
+      snapshot: {
+        source: 'fake',
+        fiveHour: { remainingPercent: 0, resetsAt: null },
+        weekly: { remainingPercent: 90, resetsAt: null },
+        updatedAt: pausedAt,
+      },
+      interruptedRunIds: [],
+    },
+    nightRules: true,
+  }
+
+  it('夜間：5 小時額度沒有暫停線、橫幅寫「已用完、重置後自動恢復」；白天照舊', () => {
+    const [five, week] = quotaBars(quota)
+    expect(five).toMatchObject({ line: 0, lineText: '夜間：用完才停（沒有暫停線）' })
+    expect(week).toMatchObject({ line: 20, lineText: '20% 以下全部暫停' })
+    expect(quotaPauseTitle(quota)).toBe('5 小時額度已用完，已全部暫停')
+    expect(quotaPauseText(quota)).toContain('夜間會在重置後自動恢復')
+    const day = { ...quota, nightRules: false }
+    expect(quotaBars(day)[0]).toMatchObject({ line: 20 })
+    expect(quotaPauseTitle(day)).toBe('額度不足，已全部暫停')
+    expect(quotaPauseText(day)).toContain('5 小時額度剩 20% 以下')
   })
 })

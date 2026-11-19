@@ -37,6 +37,14 @@ const GATE_LABEL: Record<string, string> = {
 
 const RUN_EVENT_LIMIT = 5
 
+const CASE_STATUS_TEXT: Record<string, string> = {
+  active: '進行中',
+  waiting_plan_approval: '規劃書等你確認',
+  waiting_close_approval: '等你點頭結案',
+  closed: '已結案',
+  cancelled: '已取消',
+}
+
 function clip(text: string, max: number): string {
   const t = text.replace(/\s+/g, ' ').trim()
   return t.length > max ? `${t.slice(0, max - 1)}…` : t
@@ -200,7 +208,7 @@ export function formatMorningReport(
       for (const k of c.cases) {
         const done = k.workItemsDone.length > 0 ? `；做完：${k.workItemsDone.join('、')}` : ''
         lines.push(
-          `  - 案件「${clip(k.title, 40)}」${k.closed ? '已結案' : `（${k.status}）`}，交接單 ${k.handoffs} 份${done}`,
+          `  - 案件「${clip(k.title, 40)}」${k.closed ? '已結案' : `（${CASE_STATUS_TEXT[k.status] ?? k.status}）`}，晚上的交接單 ${k.handoffs} 份${done}`,
         )
         for (const m of k.recent) lines.push(`    ${m}`)
       }
@@ -229,7 +237,11 @@ export function formatMorningReport(
       lines.push(`・${w.companyName}／${clip(w.caseTitle, 30)}｜${what}`)
       lines.push(`  ${w.url}`)
     }
-    lines.push('（每一項接著會各發一則訊息，可以直接按按鈕或回覆）')
+    lines.push(
+      r.telegram.status === 'disabled'
+        ? '（到網頁的案件頁回答；Telegram 沒開）'
+        : '（每一項接著會各發一則訊息，可以直接按按鈕或回覆）',
+    )
   } else {
     lines.push('沒有等你處理的事。')
   }

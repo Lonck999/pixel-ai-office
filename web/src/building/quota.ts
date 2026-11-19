@@ -34,6 +34,8 @@ export interface QuotaBar {
   triggered: boolean
   /** SDK 回報的狀態說明（快到上限／已達上限）；沒有是 null */
   statusText: string | null
+  /** 條下面的暫停線說明（「20% 以下全部暫停」；夜間 5 小時額度是「夜間：用完才停」） */
+  lineText: string
 }
 
 /** 5 小時、每週以外的額度（真的額度才有，例如每週 Opus／Sonnet 額度） */
@@ -93,13 +95,21 @@ export function quotaBars(quota: QuotaStatus | null): QuotaBar[] {
     const w = quota?.snapshot?.[key] ?? null
     const remaining = w ? round1(w.remainingPercent) : null
     const rejected = w?.status === 'rejected'
+    // 夜間規則（docs/12）：5 小時額度沒有暫停線，用完才停
+    const night = key === 'fiveHour' && quota?.nightRules === true
+    const line = night ? 0 : pauseAt
     return {
       key,
       label: quotaWindowLabel(key),
       remaining,
       fill: remaining ?? 0,
-      line: pauseAt,
-      level: rejected ? 'low' : quotaLevel(remaining, pauseAt),
+      line,
+      lineText: night ? '夜間：用完才停（沒有暫停線）' : `${pauseAt}% 以下全部暫停`,
+      level: rejected
+        ? 'low'
+        : night && remaining !== null && remaining > 0
+          ? quotaLevel(remaining, 0)
+          : quotaLevel(remaining, pauseAt),
       text: rejected ? '已達上限' : remaining === null ? '不知道' : `剩 ${remaining}%`,
       resetsText: formatTaipeiTime(w?.resetsAt),
       triggered: triggered.has(key),
@@ -181,8 +191,27 @@ export function quotaPauseText(quota: QuotaStatus | null): string | null {
       '重置後按「恢復」才會繼續。'
     )
   }
+  if (nightFiveHourPause(quota)) {
+    return `5 小時額度已用完（夜間規則：沒有 ${quota?.pauseAtPercent ?? 20}% 暫停線），所有 agent 已暫停。夜間會在重置後自動恢復（時間見「夜間自動」）；額度回來後也可以自己按「恢復」。`
+  }
   const names = p.windows.map((w) => (w === 'fiveHour' ? '5 小時' : '每週')).join('、')
   return `${names || ''}額度剩 ${quota?.pauseAtPercent ?? 20}% 以下，所有 agent 已暫停。額度回升後按「恢復」才會繼續。`
+}
+
+/** 夜間因 5 小時額度用完的暫停（docs/12）：會在重置後自動恢復 */
+export function nightFiveHourPause(quota: QuotaStatus | null): boolean {
+  const p = quota?.paused
+  if (!p || quota?.nightRules !== true) return false
+  return (
+    p.windows.every((w) => w === 'fiveHour') && (p.hardLimit ?? []).every((id) => id === 'fiveHour')
+  )
+}
+
+/** 暫停橫幅的標題 */
+export function quotaPauseTitle(quota: QuotaStatus | null): string {
+  if (quota?.paused?.hardLimit?.length) return '額度已達上限，已全部暫停'
+  if (nightFiveHourPause(quota)) return '5 小時額度已用完，已全部暫停'
+  return '額度不足，已全部暫停'
 }
 
 /**
