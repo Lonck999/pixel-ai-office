@@ -2,6 +2,7 @@ import { ref } from 'vue'
 import { defineStore } from 'pinia'
 import type { CompanyAction, CompanyRecord, CreateCompanyRequest } from '@pixel-ai-office/shared'
 import * as api from '@/api/companies'
+import { setPriority } from '@/api/building'
 
 export const useCompaniesStore = defineStore('companies', () => {
   const companies = ref<CompanyRecord[]>([])
@@ -55,5 +56,19 @@ export const useCompaniesStore = defineStore('companies', () => {
     }
   }
 
-  return { companies, includeArchived, loading, busyId, error, load, create, act }
+  /** 設定／取消優先公司（大樓總覽 #67） */
+  async function prioritize(id: string, priority: boolean): Promise<void> {
+    busyId.value = id
+    error.value = null
+    try {
+      await setPriority(id, priority)
+      await load()
+    } catch (err) {
+      fail(err)
+    } finally {
+      busyId.value = null
+    }
+  }
+
+  return { companies, includeArchived, loading, busyId, error, load, create, act, prioritize }
 })

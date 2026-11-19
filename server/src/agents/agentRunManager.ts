@@ -540,6 +540,13 @@ export class AgentRunManager {
     await this.waitWithTimeout(waits, this.o.settings.cancelGraceMs + 2000)
   }
 
+  /** 公司資料改了（例如優先設定）：重讀公司清單、重算排隊位置並通知畫面，有空名額就開始下一件 */
+  async companiesChanged(): Promise<void> {
+    await this.refreshCompanies()
+    this.emitStatuses()
+    await this.pump()
+  }
+
   async resumeCompany(companyId: string): Promise<void> {
     this.companyOverride.delete(companyId)
     await this.refreshCompanies()

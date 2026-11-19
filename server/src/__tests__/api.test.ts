@@ -229,6 +229,84 @@ describe('REST API', () => {
     expect(res.json()).toMatchObject({ error: { code: 'NOT_FOUND' } })
   })
 
+  it('PUT /api/companies/:id/priority：設定／取消優先（#67），格式錯 400、封存後 409', async () => {
+    await setup()
+    const c = await create({ name: '甲公司', id: 'acme' })
+    let res = await app.inject({
+      method: 'PUT',
+      url: '/api/companies/acme/priority',
+      payload: { priority: true },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.json<{ company: CompanyRecord }>().company).toMatchObject({
+      id: 'acme',
+      priority: true,
+      status: 'active',
+      container: { state: 'running' },
+    })
+    expect((await store.get('acme'))?.priority).toBe(true)
+    // 不動容器：沒有停止或刪除容器
+    expect(fake.calls.filter((a) => a.includes('stop') || a.includes('rm'))).toHaveLength(0)
+
+    res = await app.inject({
+      method: 'PUT',
+      url: '/api/companies/acme/priority',
+      payload: { priority: false },
+    })
+    expect(res.json<{ company: CompanyRecord }>().company.priority).toBe(false)
+
+    res = await app.inject({
+      method: 'PUT',
+      url: '/api/companies/acme/priority',
+      payload: { priority: 'yes' },
+    })
+    expect(res.statusCode).toBe(400)
+    expect(res.json()).toMatchObject({ error: { code: 'INVALID_REQUEST' } })
+
+    res = await app.inject({
+      method: 'PUT',
+      url: '/api/companies/nope/priority',
+      payload: { priority: true },
+    })
+    expect(res.statusCode).toBe(404)
+
+    await app.inject({ method: 'POST', url: `/api/companies/${c.id}/archive` })
+    res = await app.inject({
+      method: 'PUT',
+      url: '/api/companies/acme/priority',
+      payload: { priority: true },
+    })
+    expect(res.statusCode).toBe(409)
+    expect(res.json()).toMatchObject({ error: { code: 'COMPANY_ARCHIVED' } })
+  })
+
+  it('改優先後通知 agent 執行層重排隊伍（沒變就不通知）', async () => {
+    const calls: string[] = []
+    const service = new CompanyService({
+      store: new CompanyStore(join(tmp, 'data2')),
+      docker: new DockerManager(
+        {
+          enabled: false,
+          bin: 'docker',
+          image: 'x',
+          namePrefix: 'pao',
+          credentialsFile: null,
+          containerHome: '/home/node',
+          containerWorkspace: '/workspace',
+        },
+        fake.runner,
+      ),
+      template: await loadCompanyConfigDir(templateDir),
+      templateDir,
+      hooks: { afterPriorityChange: async (id) => void calls.push(id) },
+    })
+    app = buildApp({ service, version: 't', dockerEnabled: false })
+    await create({ name: '甲公司', id: 'acme' })
+    await service.setPriority('acme', { priority: true })
+    await service.setPriority('acme', { priority: true })
+    expect(calls).toEqual(['acme'])
+  })
+
   it('GET /api/companies/:id/office：回傳這家公司的格局與部門（#66）', async () => {
     await setup()
     const c = await create({ name: '辦公室測試' })
