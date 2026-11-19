@@ -103,13 +103,16 @@ export async function runFake(
       })
     }
     turn += 1
+    // 像真的 Claude Code 一次工作的用量（#69 用量頁用）：系統提示與工作說明大多走快取，
+    // 每次工具來回多一些輸入與輸出；只是看起來合理的數字，不是真的用量
+    const jitterTokens = (n: number) => Math.round(n * (0.85 + random() * 0.3))
     out.emit({
       type: 'usage',
-      inputTokens: 1200 * script.steps,
-      outputTokens: 300 * script.steps,
-      cacheReadTokens: 0,
-      cacheCreationTokens: 0,
-      // 假 agent 不花錢
+      inputTokens: jitterTokens(1800 + 900 * script.steps),
+      outputTokens: jitterTokens(400 + 350 * script.steps),
+      cacheReadTokens: jitterTokens(12_000 + 6_000 * script.steps),
+      cacheCreationTokens: jitterTokens(4_000),
+      // 假 agent 不花錢（費用由平台依價格表估算）
       costUsd: 0,
     })
     out.emit({ type: 'turn.finished', turn })

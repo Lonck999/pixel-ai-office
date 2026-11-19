@@ -675,6 +675,8 @@ describe('流程引擎：照設定，不寫死部門', () => {
             receivesAllDeliverables: false,
             canMerge: false,
             maintainsRequirements: false,
+            reviewsSkills: false,
+            verifiesSkills: false,
           },
           deliverableFormat: 'review-notes',
         })

@@ -10,6 +10,10 @@ import { RouterLink, RouterView } from 'vue-router'
       <RouterLink to="/companies">公司清單</RouterLink>
       <RouterLink to="/agents">agent 狀態（除錯）</RouterLink>
       <RouterLink to="/cases">案件（除錯）</RouterLink>
+      <RouterLink to="/skills">技能庫</RouterLink>
+      <RouterLink to="/docs">文件</RouterLink>
+      <RouterLink to="/records">工作紀錄</RouterLink>
+      <RouterLink to="/usage">用量與費用</RouterLink>
     </nav>
   </header>
   <RouterView />

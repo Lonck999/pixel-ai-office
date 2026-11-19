@@ -25,6 +25,11 @@ export interface DockerSettings {
   containerHome: string
   /** 容器裡的工作區位置 */
   containerWorkspace: string
+  /**
+   * 共用技能庫（#69）：skills/published 以唯讀方式掛到容器的 target（預設 /opt/skills）；
+   * null = 不掛（PAO_SKILLS_MOUNT=false）
+   */
+  skills?: { dir: string; root: string; target: string } | null
 }
 
 /**
@@ -75,6 +80,36 @@ export interface FlowSettings {
   tickMs: number
 }
 
+/** 技能庫、文件、紀錄、用量（#69）的設定 */
+export interface LibrarySettings {
+  /** 工作紀錄保留天數的初始值（null = 全部保留）；之後以平台設定檔為準 */
+  logRetentionDays: number | null
+  /** 計費方式初始值：subscription（只看用量）或 api（看估算金額） */
+  billingMode: 'subscription' | 'api'
+  /** 用量「每天」以哪個時區算 */
+  timeZone: string
+}
+
+/**
+ * Telegram 機器人（#68）。token 是機密：只放在 .env，不寫進紀錄、錯誤訊息（token 是網址的一部分，一律遮掉）。
+ * enabled=false 時平台跟以前一樣跑，完全不連 Telegram。
+ */
+export interface TelegramSettings {
+  enabled: boolean
+  /** BotFather 給的 bot token；enabled=false 時是 null */
+  token: string | null
+  /** 只接受這些 Telegram 使用者 id（使用者本人） */
+  allowedUserIds: number[]
+  /** 訊息發到哪個聊天室；不設就是第一個允許的使用者（私訊的 chat id 跟使用者 id 相同） */
+  chatId: number | null
+  /** Bot API 位址（測試指向本機假伺服器）；預設 https://api.telegram.org */
+  apiBase: string
+  /** 訊息裡的網頁連結開頭（例如 http://127.0.0.1:5180） */
+  webBaseUrl: string
+  /** getUpdates 長輪詢等幾秒 */
+  pollTimeoutSec: number
+}
+
 export interface ServerConfig {
   host: string
   port: number
@@ -88,6 +123,8 @@ export interface ServerConfig {
   docker: DockerSettings
   agents: AgentSettings
   flow: FlowSettings
+  library: LibrarySettings
+  telegram: TelegramSettings
 }
 
 /** 專案根目錄：server/src 或 server/dist 的上兩層 */
@@ -181,7 +218,83 @@ export const DEFAULTS = {
   flowStuckMinutes: PLATFORM_RULES.stuckMinutesBeforeEscalate,
   flowReminderHours: 24,
   flowTickMs: 60_000,
+  skillsMountTarget: '/opt/skills',
+  telegramApiBase: 'https://api.telegram.org',
+  telegramPollTimeoutSec: 30,
+  webPort: 5180,
 } as const
+
+/** 讀 Telegram 設定；token 有問題時錯誤訊息不帶 token 的值 */
+export function loadTelegramSettings(env: NodeJS.ProcessEnv): TelegramSettings {
+  const token = env.PAO_TELEGRAM_BOT_TOKEN?.trim() || null
+  const enabled = parseBool(env.PAO_TELEGRAM_ENABLED, false, 'PAO_TELEGRAM_ENABLED')
+  const idsRaw = [env.PAO_TELEGRAM_ALLOWED_USER_IDS, env.PAO_TELEGRAM_ALLOWED_USER_ID]
+    .filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+    .join(',')
+  const allowedUserIds: number[] = []
+  for (const part of idsRaw.split(/[,\s]+/).filter(Boolean)) {
+    if (!/^\d{1,15}$/.test(part)) {
+      throw new ConfigError(
+        `PAO_TELEGRAM_ALLOWED_USER_IDS 要是 Telegram 使用者 id（數字，多個用逗號分開），目前有「${part}」`,
+      )
+    }
+    if (!allowedUserIds.includes(Number(part))) allowedUserIds.push(Number(part))
+  }
+  const chatRaw = env.PAO_TELEGRAM_CHAT_ID?.trim()
+  if (chatRaw && !/^-?\d{1,20}$/.test(chatRaw)) {
+    throw new ConfigError(`PAO_TELEGRAM_CHAT_ID 要是數字，目前是「${chatRaw}」`)
+  }
+  const apiBase = (env.PAO_TELEGRAM_API_BASE?.trim() || DEFAULTS.telegramApiBase).replace(
+    /\/+$/,
+    '',
+  )
+  if (!/^https?:\/\/[^\s]+$/.test(apiBase)) {
+    throw new ConfigError(`PAO_TELEGRAM_API_BASE 要是 http(s) 網址，目前是「${apiBase}」`)
+  }
+  const webPort = parseIntIn(env.PAO_WEB_PORT, DEFAULTS.webPort, 'PAO_WEB_PORT', 1, 65535)
+  const webBaseUrl = (env.PAO_WEB_URL?.trim() || `http://127.0.0.1:${webPort}`).replace(/\/+$/, '')
+  const pollTimeoutSec = parseIntIn(
+    env.PAO_TELEGRAM_POLL_TIMEOUT_SEC,
+    DEFAULTS.telegramPollTimeoutSec,
+    'PAO_TELEGRAM_POLL_TIMEOUT_SEC',
+    0,
+    50,
+  )
+  if (!enabled) {
+    return {
+      enabled: false,
+      token: null,
+      allowedUserIds,
+      chatId: null,
+      apiBase,
+      webBaseUrl,
+      pollTimeoutSec,
+    }
+  }
+  if (!token) {
+    throw new ConfigError(
+      'PAO_TELEGRAM_ENABLED=true 但沒有設 PAO_TELEGRAM_BOT_TOKEN（向 BotFather 申請，放在 .env，不要貼在對話）',
+    )
+  }
+  // token 格式：數字:英數字（不在錯誤訊息裡印出 token）
+  if (!/^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(token)) {
+    throw new ConfigError('PAO_TELEGRAM_BOT_TOKEN 格式不對（應該像「123456789:ABC…」，值不顯示）')
+  }
+  if (allowedUserIds.length === 0) {
+    throw new ConfigError(
+      'PAO_TELEGRAM_ENABLED=true 時一定要設 PAO_TELEGRAM_ALLOWED_USER_IDS（只接受你本人的 Telegram 使用者 id）',
+    )
+  }
+  return {
+    enabled: true,
+    token,
+    allowedUserIds,
+    chatId: chatRaw ? Number(chatRaw) : (allowedUserIds[0] as number),
+    apiBase,
+    webBaseUrl,
+    pollTimeoutSec,
+  }
+}
 
 export function loadServerConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -212,6 +325,19 @@ export function loadServerConfig(
       'PAO_CLAUDE_AUTH=credentials-file-ro 時，PAO_CLAUDE_CREDENTIALS_FILE 不能是 none',
     )
   }
+  const dataDir = expandPath(env.PAO_DATA_DIR?.trim() || DEFAULTS.dataDir, home)
+  const skillsTarget = env.PAO_SKILLS_MOUNT_TARGET?.trim() || DEFAULTS.skillsMountTarget
+  if (!/^\/[a-z0-9/_-]+$/.test(skillsTarget) || skillsTarget.includes('..')) {
+    throw new ConfigError(`PAO_SKILLS_MOUNT_TARGET 要是容器裡的絕對路徑，目前是「${skillsTarget}」`)
+  }
+  const skills = parseBool(env.PAO_SKILLS_MOUNT, true, 'PAO_SKILLS_MOUNT')
+    ? {
+        root: resolve(dataDir, 'skills'),
+        dir: resolve(dataDir, 'skills', 'published'),
+        target: skillsTarget,
+      }
+    : null
+  const retention = env.PAO_LOG_RETENTION_DAYS?.trim()
   const namePrefix = env.PAO_DOCKER_NAME_PREFIX?.trim() || DEFAULTS.dockerNamePrefix
   if (!/^[a-z][a-z0-9-]{0,20}$/.test(namePrefix)) {
     throw new ConfigError(
@@ -221,7 +347,7 @@ export function loadServerConfig(
   return {
     host,
     port: parsePort(env.PAO_PORT, DEFAULTS.port),
-    dataDir: expandPath(env.PAO_DATA_DIR?.trim() || DEFAULTS.dataDir, home),
+    dataDir,
     configDir: expandPath(env.PAO_CONFIG_DIR?.trim() || DEFAULTS.configDir, home),
     templateName: env.PAO_TEMPLATE?.trim() || DEFAULTS.templateName,
     logLevel: env.PAO_LOG_LEVEL?.trim() || DEFAULTS.logLevel,
@@ -233,6 +359,7 @@ export function loadServerConfig(
       credentialsFile,
       containerHome: env.PAO_CONTAINER_HOME?.trim() || DEFAULTS.containerHome,
       containerWorkspace: env.PAO_CONTAINER_WORKSPACE?.trim() || DEFAULTS.containerWorkspace,
+      skills,
     },
     agents: {
       defaultMode: parseEnum(
@@ -321,5 +448,19 @@ export function loadServerConfig(
         3_600_000,
       ),
     },
+    library: {
+      logRetentionDays:
+        retention === undefined || retention === '' || retention === '0'
+          ? null
+          : parseIntIn(retention, 0, 'PAO_LOG_RETENTION_DAYS', 1, 3650),
+      billingMode: parseEnum(
+        env.PAO_BILLING_MODE,
+        ['subscription', 'api'] as const,
+        'subscription',
+        'PAO_BILLING_MODE',
+      ),
+      timeZone: env.PAO_TIMEZONE?.trim() || 'Asia/Taipei',
+    },
+    telegram: loadTelegramSettings(env),
   }
 }

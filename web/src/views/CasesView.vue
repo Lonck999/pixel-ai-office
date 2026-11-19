@@ -12,7 +12,8 @@ import type {
   RequirementVersion,
 } from '@pixel-ai-office/shared'
 import * as api from '@/api/cases'
-import { useRoute } from 'vue-router'
+import * as libApi from '@/api/library'
+import { RouterLink, useRoute } from 'vue-router'
 import { useCompaniesStore } from '@/stores/companies'
 
 // 案件除錯頁（#64）：開案、即時看時間軸、回答問題、確認規劃、點頭結案。沒有像素畫面
@@ -99,6 +100,7 @@ function party(p: Handoff['from']): string {
 
 function gateLabel(g: CaseGate): string {
   if (g.kind === 'change') return '需求變更等你決定（看過影響評估才改）'
+  if (g.kind === 'skill') return `外來技能「${g.skillId ?? ''}」等你點頭才放進共用技能庫`
   return g.kind === 'plan' ? '規劃書等你確認' : '完成報告等你點頭結案'
 }
 
@@ -251,6 +253,27 @@ onUnmounted(() => {
             >
               不同意，維持原本的需求
             </button>
+          </div>
+        </template>
+        <template v-else-if="g.kind === 'skill'">
+          <pre class="detail" data-test="skill-detail">{{ g.detail }}</pre>
+          <div class="row">
+            <button
+              type="button"
+              data-test="approve-skill"
+              @click="act(() => libApi.approveSkill(g.skillId ?? '', comments[g.id] ?? ''))"
+            >
+              同意，放進技能庫
+            </button>
+            <input v-model="comments[g.id]" size="30" placeholder="意見（可不寫）" />
+            <button
+              type="button"
+              data-test="reject-skill"
+              @click="act(() => libApi.rejectSkill(g.skillId ?? '', comments[g.id] ?? ''))"
+            >
+              不同意
+            </button>
+            <RouterLink to="/skills">到技能庫看</RouterLink>
           </div>
         </template>
         <div v-else class="row">
