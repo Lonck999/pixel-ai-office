@@ -1346,7 +1346,8 @@ export class FlowEngine {
     const req = step.kind === 'request' ? step : c.steps.find((s) => s.id === step.parentStepId)
     if (!req) return this.onFailure(c, cfg, step, run, '找不到這個技能修改對應的技能需求單')
     const details = parseDetails('skill', d.details)
-    if (!details) return this.onFailure(c, cfg, step, run, '技能部門交出的技能內容（details）格式不對')
+    if (!details)
+      return this.onFailure(c, cfg, step, run, '技能部門交出的技能內容（details）格式不對')
     const name = this.deptName(cfg, step.departmentId)
     // 技能庫已經有（已放進技能庫的同一個技能）：直接交給提出的部門用，不用再審
     const existing = lib.get(details.skillId)
@@ -1357,10 +1358,15 @@ export class FlowEngine {
     ) {
       req.skillId = existing.id
       req.skillVersion = existing.publishedVersion
-      this.note(c, 'skill.reused', `「${name}」在共用技能庫找到技能「${existing.name}」v${existing.publishedVersion}，直接交給提出的部門`, {
-        stepId: step.id,
-        runId: run.id,
-      })
+      this.note(
+        c,
+        'skill.reused',
+        `「${name}」在共用技能庫找到技能「${existing.name}」v${existing.publishedVersion}，直接交給提出的部門`,
+        {
+          stepId: step.id,
+          runId: run.id,
+        },
+      )
       return this.finishSkillRequest(c, cfg, req, { published: true, reason: null, reused: true })
     }
     let created
@@ -1394,7 +1400,11 @@ export class FlowEngine {
       runId: run.id,
       attachments: [
         this.runAttachment(run),
-        { kind: 'file', ref: `skills/library/${skill.id}/versions/${version.version}/SKILL.md`, label: '技能草稿（共用技能庫）' },
+        {
+          kind: 'file',
+          ref: `skills/library/${skill.id}/versions/${version.version}/SKILL.md`,
+          label: '技能草稿（共用技能庫）',
+        },
       ],
     })
     version.createdBy.handoffId = h.id
@@ -1483,15 +1493,23 @@ export class FlowEngine {
       approval.handoffId = h.id
       this.copyToDocs(c, cfg, h)
       const reason = d.rejectReason ?? `${stageName}沒過`
-      lib.advance(skillId, version, 'rejected', { approval, rejectedReason: `${stageName}不過：${reason}` })
+      lib.advance(skillId, version, 'rejected', {
+        approval,
+        rejectedReason: `${stageName}不過：${reason}`,
+      })
       const key = `skill:${skillId}`
       const n = (c.rejectCounts[key] ?? 0) + 1
       c.rejectCounts[key] = n
-      this.note(c, 'skill.rejected', `「${name}」${stageName}技能「${skill.name}」v${version} 不過：${reason}（第 ${n} 次）`, {
-        handoffId: h.id,
-        stepId: step.id,
-        runId: run.id,
-      })
+      this.note(
+        c,
+        'skill.rejected',
+        `「${name}」${stageName}技能「${skill.name}」v${version} 不過：${reason}（第 ${n} 次）`,
+        {
+          handoffId: h.id,
+          stepId: step.id,
+          runId: run.id,
+        },
+      )
       if (n >= this.o.settings.maxRejects) {
         c.rejectCounts[key] = 0
         return this.finishSkillRequest(c, cfg, req, {
@@ -1539,11 +1557,16 @@ export class FlowEngine {
         })
       }
       lib.advance(skillId, version, 'verifying', { approval })
-      this.note(c, 'skill.reviewed', `「${name}」審查技能「${skill.name}」v${version} 通過，送「${verifier.name}」實際用一次`, {
-        handoffId: h.id,
-        stepId: step.id,
-        runId: run.id,
-      })
+      this.note(
+        c,
+        'skill.reviewed',
+        `「${name}」審查技能「${skill.name}」v${version} 通過，送「${verifier.name}」實際用一次`,
+        {
+          handoffId: h.id,
+          stepId: step.id,
+          runId: run.id,
+        },
+      )
       const draft = step.inputHandoffIds[0]
       const vs = this.createStep(c, {
         kind: 'skill-verify',
@@ -1574,17 +1597,25 @@ export class FlowEngine {
     this.copyToDocs(c, cfg, h)
     if (skill.origin === 'internal') {
       lib.advance(skillId, version, 'published', { approval })
-      this.note(c, 'skill.published', `技能「${skill.name}」v${version} 通過審查與驗證，放進共用技能庫`, {
-        handoffId: h.id,
-        stepId: step.id,
-        runId: run.id,
-      })
+      this.note(
+        c,
+        'skill.published',
+        `技能「${skill.name}」v${version} 通過審查與驗證，放進共用技能庫`,
+        {
+          handoffId: h.id,
+          stepId: step.id,
+          runId: run.id,
+        },
+      )
       return this.finishSkillRequest(c, cfg, req, { published: true, reason: null })
     }
     const v = lib.advance(skillId, version, 'awaiting_approval', { approval })
     const sd = parseDetails('skill', v.details)
     const reviews = v.approvals
-      .map((a) => `- ${a.stage === 'review' ? '審查' : a.stage === 'verification' ? '驗證' : '使用者'}：${a.decision === 'pass' ? '通過' : '不過'}${a.comment ? `（${a.comment.slice(0, 200)}）` : ''}`)
+      .map(
+        (a) =>
+          `- ${a.stage === 'review' ? '審查' : a.stage === 'verification' ? '驗證' : '使用者'}：${a.decision === 'pass' ? '通過' : '不過'}${a.comment ? `（${a.comment.slice(0, 200)}）` : ''}`,
+      )
       .join('\n')
     const detail = [
       `外來技能「${skill.name}」（${skill.id}）v${version}，已通過審查與驗證，等你點頭才放進共用技能庫`,
@@ -1643,16 +1674,30 @@ export class FlowEngine {
     const lib = this.o.skills!
     const parent = c.steps.find((s) => s.id === req.parentStepId)
     const skill = req.skillId ? lib.get(req.skillId) : undefined
-    const ver = skill && req.skillVersion ? skill.versions.find((v) => v.version === req.skillVersion) : undefined
+    const ver =
+      skill && req.skillVersion
+        ? skill.versions.find((v) => v.version === req.skillVersion)
+        : undefined
     const path = skill ? `${lib.mountTarget}/${skill.id}/SKILL.md` : null
     const details = ver
       ? {
           ...ver.details,
-          review: ver.approvals.some((a) => a.stage === 'review' && a.decision === 'pass') ? 'passed' : outcome.published ? 'passed' : 'failed',
-          verification: ver.approvals.some((a) => a.stage === 'verification' && a.decision === 'pass') ? 'passed' : outcome.published ? 'passed' : 'failed',
+          review: ver.approvals.some((a) => a.stage === 'review' && a.decision === 'pass')
+            ? 'passed'
+            : outcome.published
+              ? 'passed'
+              : 'failed',
+          verification: ver.approvals.some(
+            (a) => a.stage === 'verification' && a.decision === 'pass',
+          )
+            ? 'passed'
+            : outcome.published
+              ? 'passed'
+              : 'failed',
           userApproval:
             skill?.origin === 'external'
-              ? ver.approvals.some((a) => a.stage === 'user' && a.decision === 'pass') || outcome.reused
+              ? ver.approvals.some((a) => a.stage === 'user' && a.decision === 'pass') ||
+                outcome.reused
                 ? 'approved'
                 : 'rejected'
               : 'not-needed',
@@ -1674,7 +1719,8 @@ export class FlowEngine {
         : '',
       details,
       workItemId: req.workItemId,
-      attachments: path && outcome.published ? [{ kind: 'file', ref: path, label: '技能（唯讀）' }] : [],
+      attachments:
+        path && outcome.published ? [{ kind: 'file', ref: path, label: '技能（唯讀）' }] : [],
     })
     req.status = 'done'
     req.waitingForStepIds = []
@@ -1692,9 +1738,14 @@ export class FlowEngine {
     parent.updatedAt = this.iso()
     if (parent.waitingForStepIds.length === 0 && parent.status === 'waiting_handoff') {
       parent.status = 'pending'
-      this.note(c, 'step.resumed', `「${this.deptName(cfg, parent.departmentId)}」收到交回，用新的對話繼續`, {
-        stepId: parent.id,
-      })
+      this.note(
+        c,
+        'step.resumed',
+        `「${this.deptName(cfg, parent.departmentId)}」收到交回，用新的對話繼續`,
+        {
+          stepId: parent.id,
+        },
+      )
     }
   }
 
@@ -1709,7 +1760,11 @@ export class FlowEngine {
   }
 
   private decideSkill(skillId: string, body: unknown, approve: boolean): Promise<FlowCase> {
-    const req = parseBody(skillDecisionRequestSchema, body, approve ? '同意外來技能' : '不同意外來技能')
+    const req = parseBody(
+      skillDecisionRequestSchema,
+      body,
+      approve ? '同意外來技能' : '不同意外來技能',
+    )
     return this.serial(async () => {
       const lib = this.o.skills
       if (!lib) throw new ServiceError(404, 'NOT_FOUND', '平台沒有開共用技能庫')
@@ -1736,7 +1791,11 @@ export class FlowEngine {
       g.comment = req.comment ?? null
       g.resolvedAt = time
       const reqStep = c.steps.find(
-        (s) => s.kind === 'request' && s.skillId === skillId && s.skillVersion === version && s.status === 'waiting_handoff',
+        (s) =>
+          s.kind === 'request' &&
+          s.skillId === skillId &&
+          s.skillVersion === version &&
+          s.status === 'waiting_handoff',
       )
       const h = this.addHandoff(c, {
         kind: 'gate',
@@ -1763,7 +1822,9 @@ export class FlowEngine {
       try {
         lib.advance(skillId, version, approve ? 'published' : 'rejected', {
           approval,
-          ...(approve ? {} : { rejectedReason: `使用者不同意${req.comment ? `：${req.comment}` : ''}` }),
+          ...(approve
+            ? {}
+            : { rejectedReason: `使用者不同意${req.comment ? `：${req.comment}` : ''}` }),
         })
       } catch (err) {
         if (err instanceof SkillLibraryError) throw new ServiceError(409, err.code, err.message)
@@ -3334,7 +3395,10 @@ export class FlowEngine {
                   `- ${r.ref}（公司「${r.companyName}」，${r.kind === 'tech' ? '技術報告' : '產品比較'}，報告日期 ${r.reportDate}，到期 ${r.expiresAt}${r.expired ? '，**已過期：引用前要重新查證**' : ''}）：${r.title.slice(0, 200)}`,
                   ...r.questions
                     .slice(0, 5)
-                    .map((q) => `  - 問：${q.question.slice(0, 200)}／答（${q.status === 'answered' ? '有答案' : '查不到'}）：${q.answer.slice(0, 300)}`),
+                    .map(
+                      (q) =>
+                        `  - 問：${q.question.slice(0, 200)}／答（${q.status === 'answered' ? '有答案' : '查不到'}）：${q.answer.slice(0, 300)}`,
+                    ),
                 ].join('\n'),
               )),
         ].join('\n'),
@@ -3367,7 +3431,10 @@ export class FlowEngine {
       return `照專案經理的判斷修正文件「${m?.document ?? ''}」：文件寫「${m?.says ?? ''}」，實際是「${m?.reality ?? ''}」`
     }
     if (s.kind === 'skill-review' || s.kind === 'skill-verify' || s.kind === 'skill-revise') {
-      const v = s.skillId && s.skillVersion ? this.o.skills?.get(s.skillId)?.versions.find((x) => x.version === s.skillVersion) : undefined
+      const v =
+        s.skillId && s.skillVersion
+          ? this.o.skills?.get(s.skillId)?.versions.find((x) => x.version === s.skillVersion)
+          : undefined
       const head = `技能「${s.skillId ?? '?'}」v${s.skillVersion ?? '?'}`
       const body = v ? `\n\n技能內容（SKILL.md）：\n${v.contentMd.slice(0, 6000)}` : ''
       if (s.kind === 'skill-review')

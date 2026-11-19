@@ -67,6 +67,8 @@ const gate: CaseGate & { companyName: string; caseTitle: string } = {
   comment: null,
   auto: false,
   changeRequestId: null,
+  skillId: null,
+  skillVersion: null,
   detail: null,
   createdAt: T,
   resolvedAt: null,

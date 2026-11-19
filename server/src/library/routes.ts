@@ -45,11 +45,15 @@ export function registerLibraryRoutes(app: FastifyInstance, o: LibraryRoutesOpti
     mount: { target: o.skills.mountTarget, readonly: true, enabled: o.skillsMounted },
   }))
 
-  app.get<{ Params: { id: string } }>('/api/skills/:id', async (request): Promise<SkillResponse> => {
-    const skill = o.skills.get(request.params.id)
-    if (!skill) throw new ServiceError(404, 'SKILL_NOT_FOUND', `找不到技能「${request.params.id}」`)
-    return { skill, summary: summarizeSkill(skill, o.skills.mountTarget) }
-  })
+  app.get<{ Params: { id: string } }>(
+    '/api/skills/:id',
+    async (request): Promise<SkillResponse> => {
+      const skill = o.skills.get(request.params.id)
+      if (!skill)
+        throw new ServiceError(404, 'SKILL_NOT_FOUND', `找不到技能「${request.params.id}」`)
+      return { skill, summary: summarizeSkill(skill, o.skills.mountTarget) }
+    },
+  )
 
   app.get<{ Params: { id: string; version: string } }>(
     '/api/skills/:id/versions/:version',
@@ -94,7 +98,8 @@ export function registerLibraryRoutes(app: FastifyInstance, o: LibraryRoutesOpti
     '/api/research/reports/:id',
     async (request): Promise<{ report: ResearchReportView }> => {
       const e = o.research.get(request.params.id)
-      if (!e) throw new ServiceError(404, 'REPORT_NOT_FOUND', `找不到研究報告「${request.params.id}」`)
+      if (!e)
+        throw new ServiceError(404, 'REPORT_NOT_FOUND', `找不到研究報告「${request.params.id}」`)
       return { report: o.research.view(e, true) }
     },
   )
@@ -127,9 +132,8 @@ export function registerLibraryRoutes(app: FastifyInstance, o: LibraryRoutesOpti
   app.post('/api/records/retention/apply', async () => o.records.applyRetention())
 
   /* ───── 用量與費用（估算） ───── */
-  app.get<{ Querystring: UsageQuery }>(
-    '/api/usage',
-    async (request): Promise<UsageResponse> => o.usage.query(request.query),
+  app.get<{ Querystring: UsageQuery }>('/api/usage', async (request): Promise<UsageResponse> =>
+    o.usage.query(request.query),
   )
 
   /* ───── 平台設定（保留天數、計費方式、價格表） ───── */

@@ -82,12 +82,18 @@ export function priceFor(pricing: PlatformSettings['pricing'], model: string | n
     .filter((k) => m.startsWith(k))
     .sort((a, b) => b.length - a.length)[0]
   const k = key ?? pricing.defaultModel
-  return { model: k, price: pricing.models[k] ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }
+  return {
+    model: k,
+    price: pricing.models[k] ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }
 }
 
 export function estimateCostUsd(
   pricing: PlatformSettings['pricing'],
-  e: Pick<UsageEntry, 'model' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreationTokens'>,
+  e: Pick<
+    UsageEntry,
+    'model' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreationTokens'
+  >,
 ): number {
   const { price } = priceFor(pricing, e.model)
   return (

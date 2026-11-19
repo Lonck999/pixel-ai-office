@@ -394,7 +394,8 @@ export function composeFakeDetails(
         d.skillId = sk.id
         d.name = sk.name ?? sk.id
         d.origin = sk.origin
-        d.sourceUrl = sk.sourceUrl ?? (sk.origin === 'external' ? 'https://example.com/skills' : null)
+        d.sourceUrl =
+          sk.sourceUrl ?? (sk.origin === 'external' ? 'https://example.com/skills' : null)
         d.license = sk.license ?? null
         d.version = sk.version ?? '1.0.0'
         if (sk.whenToUse) d.whenToUse = sk.whenToUse

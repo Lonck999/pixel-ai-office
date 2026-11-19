@@ -46,7 +46,10 @@ function cell(s: string): string {
   return s.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|')
 }
 
-export function renderHandoverMd(r: Omit<DocumentRecord, 'handoverMd' | 'summaryMd'>, deptName: string) {
+export function renderHandoverMd(
+  r: Omit<DocumentRecord, 'handoverMd' | 'summaryMd'>,
+  deptName: string,
+) {
   const a = r.agentDoc
   return [
     `# 交接文件：${cell(r.caseTitle)}`,
@@ -71,7 +74,9 @@ export function renderHandoverMd(r: Omit<DocumentRecord, 'handoverMd' | 'summary
       ? [
           '| 日期 | 誰 | 決定 | 為什麼 |',
           '| --- | --- | --- | --- |',
-          ...a.decisions.map((d) => `| ${cell(d.date)} | ${cell(d.who)} | ${cell(d.what)} | ${cell(d.why)} |`),
+          ...a.decisions.map(
+            (d) => `| ${cell(d.date)} | ${cell(d.who)} | ${cell(d.what)} | ${cell(d.why)} |`,
+          ),
         ]
       : ['（沒有）']),
     '',
@@ -81,12 +86,16 @@ export function renderHandoverMd(r: Omit<DocumentRecord, 'handoverMd' | 'summary
     '',
     '## 根據的交付（交接單）',
     '',
-    ...(r.sourceHandoffIds.length > 0 ? r.sourceHandoffIds.map((h) => `- \`${h}\``) : ['- （沒有）']),
+    ...(r.sourceHandoffIds.length > 0
+      ? r.sourceHandoffIds.map((h) => `- \`${h}\``)
+      : ['- （沒有）']),
     '',
   ].join('\n')
 }
 
-export function renderSummaryMd(r: Pick<DocumentRecord, 'caseTitle' | 'userSummary' | 'version' | 'createdAt'>) {
+export function renderSummaryMd(
+  r: Pick<DocumentRecord, 'caseTitle' | 'userSummary' | 'version' | 'createdAt'>,
+) {
   return [
     `# 白話摘要：${cell(r.caseTitle)}`,
     '',
@@ -123,21 +132,24 @@ export class DocumentStore {
   }
 
   async init(): Promise<void> {
-    let companies: string[] = []
+    let companies: string[]
     try {
       companies = await readdir(this.companiesDir)
     } catch {
       return
     }
     for (const companyId of companies.filter((c) => ID_PATTERN.test(c))) {
-      let files: string[] = []
+      let files: string[]
       try {
         files = await readdir(join(this.companiesDir, companyId, 'documents'))
       } catch {
         continue
       }
       for (const f of files.filter((x) => x.endsWith('.json'))) {
-        const raw = await readJsonFile(join(this.companiesDir, companyId, 'documents', f), this.onWarn)
+        const raw = await readJsonFile(
+          join(this.companiesDir, companyId, 'documents', f),
+          this.onWarn,
+        )
         const parsed = fileSchema.safeParse(raw)
         if (!parsed.success) continue
         const caseId = f.slice(0, -'.json'.length)

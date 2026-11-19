@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { FlowCase } from '@pixel-ai-office/shared'
-import { DockerManager, MountSecurityError, assertSafeSkillsMounts } from '../docker/dockerManager.ts'
+import {
+  DockerManager,
+  MountSecurityError,
+  assertSafeSkillsMounts,
+} from '../docker/dockerManager.ts'
 import type { DockerSettings } from '../config.ts'
 import { DocumentStore } from '../library/documentStore.ts'
 import { renderMarkdownSafe } from '../library/markdown.ts'
@@ -35,7 +39,11 @@ async function setup(): Promise<Harness> {
 }
 
 async function open(company: string, rules: RuleInput[], title = '報表工具'): Promise<FlowCase> {
-  const c = await h!.engine.createCase(company, { title, idea: '做一個報表工具', fake: script(rules) })
+  const c = await h!.engine.createCase(company, {
+    title,
+    idea: '做一個報表工具',
+    fake: script(rules),
+  })
   return settle(h!, c.id)
 }
 
@@ -58,12 +66,21 @@ describe('技能庫掛進容器：只能唯讀掛 skills/published 到 /opt/skil
 
   it('建立容器的參數有唯讀的技能庫掛載', () => {
     const dm = new DockerManager(base, async () => ({ code: 0, stdout: '', stderr: '' }))
-    const args = dm.buildCreateArgs({ companyId: 'alpha', workspaceDir: resolve(tmpdir(), 'pao-data', 'ws') })
+    const args = dm.buildCreateArgs({
+      companyId: 'alpha',
+      workspaceDir: resolve(tmpdir(), 'pao-data', 'ws'),
+    })
     const m = args[args.indexOf(`type=bind,source=${skills.dir},target=/opt/skills,readonly`)]
     expect(m).toBeDefined()
     // 關掉時沒有掛
-    const off = new DockerManager({ ...base, skills: null }, async () => ({ code: 0, stdout: '', stderr: '' }))
-    expect(off.buildCreateArgs({ companyId: 'a', workspaceDir: resolve(tmpdir(), 'w') }).join(' ')).not.toContain('/opt/skills')
+    const off = new DockerManager({ ...base, skills: null }, async () => ({
+      code: 0,
+      stdout: '',
+      stderr: '',
+    }))
+    expect(
+      off.buildCreateArgs({ companyId: 'a', workspaceDir: resolve(tmpdir(), 'w') }).join(' '),
+    ).not.toContain('/opt/skills')
   })
 
   it('擋下：可寫、掛整個技能庫、掛上層資料夾、掛到 /opt/skills 底下、掛兩次、沒開技能庫卻掛', () => {
@@ -80,12 +97,16 @@ describe('技能庫掛進容器：只能唯讀掛 skills/published 到 /opt/skil
       `type=bind,source=${skills.dir},target=/workspace/skills,readonly`,
       `type=volume,source=skills,target=/opt/skills`,
     ]
-    for (const b of bad) expect(() => assertSafeSkillsMounts(mount(b), skills), b).toThrow(MountSecurityError)
+    for (const b of bad)
+      expect(() => assertSafeSkillsMounts(mount(b), skills), b).toThrow(MountSecurityError)
     expect(() => assertSafeSkillsMounts([...mount(ok), ...mount(ok)], skills)).toThrow('只能掛一次')
     expect(() => assertSafeSkillsMounts(mount(ok), null)).toThrow(MountSecurityError)
     // 其他不相干的掛載照常
     expect(() =>
-      assertSafeSkillsMounts(mount(`type=bind,source=${resolve(tmpdir(), 'ws')},target=/workspace`), skills),
+      assertSafeSkillsMounts(
+        mount(`type=bind,source=${resolve(tmpdir(), 'ws')},target=/workspace`),
+        skills,
+      ),
     ).not.toThrow()
   })
 })
@@ -95,7 +116,9 @@ describe('技能庫掛進容器：只能唯讀掛 skills/published 到 /opt/skil
 const RESEARCH_QUERY: RuleInput = {
   department: 'requirements',
   nth: 1,
-  requests: [{ kind: 'query', to: 'research', agent: 'requirement-research', ask: '找類似產品比較' }],
+  requests: [
+    { kind: 'query', to: 'research', agent: 'requirement-research', ask: '找類似產品比較' },
+  ],
 }
 const TECH_QUERY: RuleInput = {
   department: 'planning',
@@ -120,8 +143,7 @@ describe('共用研究報告索引', () => {
     ])
     // 派給 B 的資料蒐集的提示裡有 A 的報告（唯讀）
     const prompt = h!.launcher.launched.find(
-      (l) =>
-        l.companyId === 'beta' && h!.manager.peekRun(l.job.runId)?.departmentId === 'research',
+      (l) => l.companyId === 'beta' && h!.manager.peekRun(l.job.runId)?.departmentId === 'research',
     )!.job.prompt
     expect(prompt).toContain('其他公司的研究報告')
     expect(prompt).toContain(a[0]!.ref)
@@ -145,11 +167,21 @@ describe('共用研究報告索引', () => {
     h!.clock.advance(86_400_000)
     expect(idx.view(idx.get(rep.id)!).expired).toBe(true)
     const today = h!.clock.now().toISOString().slice(0, 10)
-    const base = { companyId: 'alpha', ref: rep.ref, kind: 'tech' as const, reportDate: rep.reportDate, usedAt: today }
+    const base = {
+      companyId: 'alpha',
+      ref: rep.ref,
+      kind: 'tech' as const,
+      reportDate: rep.reportDate,
+      usedAt: today,
+    }
     expect(idx.validateReuse([{ ...base, rechecked: false }]).join()).toContain('超過 30 天')
     expect(idx.validateReuse([{ ...base, rechecked: true }])).toEqual([])
-    expect(idx.validateReuse([{ ...base, rechecked: true, reportDate: '2020-01-01' }]).join()).toContain('報告日期')
-    expect(idx.validateReuse([{ ...base, rechecked: true, companyId: 'beta' }]).join()).toContain('不是「beta」')
+    expect(
+      idx.validateReuse([{ ...base, rechecked: true, reportDate: '2020-01-01' }]).join(),
+    ).toContain('報告日期')
+    expect(idx.validateReuse([{ ...base, rechecked: true, companyId: 'beta' }]).join()).toContain(
+      '不是「beta」',
+    )
 
     // 走流程：B 的技術資料蒐集引用過期報告、把 usedAt 寫成報告當天（交付格式本身檢查不出來）、沒重新查證
     // → 平台用今天的日期照索引檢查，擋下：工作沒完成、專案經理找使用者
@@ -166,7 +198,9 @@ describe('共用研究報告索引', () => {
     expect(q.kind).toBe('failure')
     expect(q.text).toContain('超過 30 天')
     // 不存在的報告也擋
-    expect(idx.validateReuse([{ ...base, ref: 'research:nope', rechecked: true }]).join()).toContain('沒有這份報告')
+    expect(
+      idx.validateReuse([{ ...base, ref: 'research:nope', rechecked: true }]).join(),
+    ).toContain('沒有這份報告')
   })
 
   it('索引重新啟動後還在（含引用紀錄）', async () => {
@@ -220,7 +254,9 @@ describe('文件部門的文件', () => {
     expect(html).not.toMatch(/href="javascript:/i)
     expect(html).not.toMatch(/href="data:/i)
     expect(html).toContain('&lt;script&gt;')
-    expect(html).toContain('href="https://example.com" rel="noopener noreferrer nofollow" target="_blank"')
+    expect(html).toContain(
+      'href="https://example.com" rel="noopener noreferrer nofollow" target="_blank"',
+    )
     expect(html).toContain('href="docs/a.md"')
     expect(html).toContain('<strong>粗體</strong>')
 
@@ -278,11 +314,13 @@ describe('工作紀錄查詢與保留天數', () => {
     const research = rec.query({ departmentId: 'research', type: 'run,handoff', limit: 500 })
     expect(research.records.length).toBeGreaterThan(0)
     expect(
-      research.records.every((r) => r.departmentId === 'research' || r.toDepartmentId === 'research'),
+      research.records.every(
+        (r) => r.departmentId === 'research' || r.toDepartmentId === 'research',
+      ),
     ).toBe(true)
     const agent = rec.query({ agentId: 'tech-research', type: 'run' })
     expect(agent.records.every((r) => r.agentId === 'tech-research')).toBe(true)
-    const text = rec.query({ q: '規劃書' , limit: 500})
+    const text = rec.query({ q: '規劃書', limit: 500 })
     expect(text.records.every((r) => `${r.title}${r.detail}`.includes('規劃書'))).toBe(true)
     const page = rec.query({ limit: 5, offset: 5 })
     expect(page.records).toHaveLength(5)
@@ -316,7 +354,9 @@ describe('工作紀錄查詢與保留天數', () => {
     expect(r.deleted).toBeGreaterThanOrEqual(1)
     await expect(readFile(old)).rejects.toThrow()
     expect(await readFile(fresh, 'utf8')).toBe('{}\n')
-    await expect(h!.library.settings.update({ logRetentionDays: 0 })).rejects.toMatchObject({ code: 'INVALID_REQUEST' })
+    await expect(h!.library.settings.update({ logRetentionDays: 0 })).rejects.toMatchObject({
+      code: 'INVALID_REQUEST',
+    })
     await h!.library.settings.update({ logRetentionDays: null })
     expect(h!.library.settings.get().logRetentionDays).toBeNull()
   })
@@ -349,7 +389,11 @@ describe('用量與估算費用', () => {
     expect(dept.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(alpha.inputTokens)
     const byCase = u.query({ groupBy: 'case', caseId: c.id })
     expect(byCase.rows).toHaveLength(1)
-    expect(byCase.rows[0]!).toMatchObject({ key: c.id, label: '報表工具', inputTokens: alpha.inputTokens })
+    expect(byCase.rows[0]!).toMatchObject({
+      key: c.id,
+      label: '報表工具',
+      inputTokens: alpha.inputTokens,
+    })
     expect(u.query({ groupBy: 'run', companyId: 'alpha' }).rows).toHaveLength(alpha.runs)
     expect(u.query({ groupBy: 'agent', companyId: 'alpha' }).rows.length).toBeGreaterThan(3)
     const day = u.query({ groupBy: 'day' })
@@ -401,7 +445,12 @@ describe('API', () => {
       {
         department: 'skills',
         stepKind: 'request',
-        skill: { id: 'xlsx', origin: 'external', sourceUrl: 'https://example.com/x', license: 'MIT' },
+        skill: {
+          id: 'xlsx',
+          origin: 'external',
+          sourceUrl: 'https://example.com/x',
+          license: 'MIT',
+        },
       },
     ])
     const hh = h!
@@ -426,42 +475,68 @@ describe('API', () => {
     }
     const list = await get('/api/skills')
     expect(list.status).toBe(200)
-    expect(list.body).toMatchObject({ mount: { target: '/opt/skills', readonly: true, enabled: true } })
-    expect((await get('/api/skills/xlsx')).body).toMatchObject({ summary: { status: 'awaiting_approval' } })
+    expect(list.body).toMatchObject({
+      mount: { target: '/opt/skills', readonly: true, enabled: true },
+    })
+    expect((await get('/api/skills/xlsx')).body).toMatchObject({
+      summary: { status: 'awaiting_approval' },
+    })
     expect((await get('/api/skills/xlsx/versions/1.0.0')).body.html).toContain('<h1>')
     expect((await get('/api/skills/none')).status).toBe(404)
-    const bad = await app.inject({ method: 'POST', url: '/api/skills/xlsx/approve', payload: { bogus: 1 } })
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/skills/xlsx/approve',
+      payload: { bogus: 1 },
+    })
     expect(bad.statusCode).toBe(400)
     const ok = await app.inject({ method: 'POST', url: '/api/skills/xlsx/approve', payload: {} })
     expect(ok.statusCode).toBe(200)
     const again = await app.inject({ method: 'POST', url: '/api/skills/xlsx/reject', payload: {} })
     expect(again.statusCode).toBe(409)
     await settle(hh, c.id)
-    expect((await get('/api/skills/xlsx')).body).toMatchObject({ summary: { status: 'published', containerPath: '/opt/skills/xlsx/SKILL.md' } })
+    expect((await get('/api/skills/xlsx')).body).toMatchObject({
+      summary: { status: 'published', containerPath: '/opt/skills/xlsx/SKILL.md' },
+    })
 
     const reports = await get('/api/research/reports?excludeCompanyId=beta')
     const rs = reports.body.reports as Array<{ id: string }>
     expect(rs.length).toBe(1)
-    expect((await get(`/api/research/reports/${rs[0]!.id}`)).body).toMatchObject({ report: { details: { queryKind: 'tech' } } })
+    expect((await get(`/api/research/reports/${rs[0]!.id}`)).body).toMatchObject({
+      report: { details: { queryKind: 'tech' } },
+    })
     expect((await get('/api/research/reports?kind=bogus')).status).toBe(400)
     // 研究報告只能讀：沒有修改的 API
-    expect((await app.inject({ method: 'PUT', url: `/api/research/reports/${rs[0]!.id}`, payload: {} })).statusCode).toBe(404)
-    expect((await app.inject({ method: 'DELETE', url: `/api/research/reports/${rs[0]!.id}` })).statusCode).toBe(404)
+    expect(
+      (await app.inject({ method: 'PUT', url: `/api/research/reports/${rs[0]!.id}`, payload: {} }))
+        .statusCode,
+    ).toBe(404)
+    expect(
+      (await app.inject({ method: 'DELETE', url: `/api/research/reports/${rs[0]!.id}` }))
+        .statusCode,
+    ).toBe(404)
 
     const docs = await get('/api/companies/alpha/docs')
     expect((docs.body.cases as unknown[]).length).toBe(1)
     const cd = await get(`/api/companies/alpha/docs/${c.id}`)
-    expect((cd.body.documents as Array<{ handoverHtml: string }>)[0]!.handoverHtml).toContain('<h2>')
+    expect((cd.body.documents as Array<{ handoverHtml: string }>)[0]!.handoverHtml).toContain(
+      '<h2>',
+    )
     expect((await get('/api/companies/alpha/docs/..%2Fx')).status).toBe(400)
 
     const recs = await get(`/api/records?companyId=alpha&type=run&limit=3`)
     expect(recs.body).toMatchObject({ limit: 3, retention: { days: null } })
     const runId = (recs.body.records as Array<{ runId: string }>)[0]!.runId
-    expect(((await get(`/api/records/runs/${runId}`)).body.events as unknown[]).length).toBeGreaterThan(0)
+    expect(
+      ((await get(`/api/records/runs/${runId}`)).body.events as unknown[]).length,
+    ).toBeGreaterThan(0)
     expect((await get('/api/records?type=nope')).status).toBe(400)
 
     const usage = await get('/api/usage?groupBy=department&companyId=alpha')
-    expect(usage.body).toMatchObject({ groupBy: 'department', estimated: true, billingMode: 'subscription' })
+    expect(usage.body).toMatchObject({
+      groupBy: 'department',
+      estimated: true,
+      billingMode: 'subscription',
+    })
     expect((await get('/api/usage?groupBy=x')).status).toBe(400)
 
     const put = await app.inject({
@@ -470,7 +545,9 @@ describe('API', () => {
       payload: { billingMode: 'api', logRetentionDays: 30 },
     })
     expect(put.statusCode).toBe(200)
-    expect((await get('/api/settings/platform')).body).toMatchObject({ settings: { billingMode: 'api', logRetentionDays: 30 } })
+    expect((await get('/api/settings/platform')).body).toMatchObject({
+      settings: { billingMode: 'api', logRetentionDays: 30 },
+    })
     const badPut = await app.inject({
       method: 'PUT',
       url: '/api/settings/platform',

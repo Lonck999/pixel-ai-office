@@ -315,24 +315,50 @@ describe('#69 假 agent：技能草稿與引用其他公司的報告', () => {
     })
     const internal = composeFakeDeliverable(spec({}))
     expect(checkDeliverableDetails(internal)).toEqual([])
-    expect(internal.details).toMatchObject({ origin: 'internal', userApproval: 'not-needed', inLibrary: false })
+    expect(internal.details).toMatchObject({
+      origin: 'internal',
+      userApproval: 'not-needed',
+      inLibrary: false,
+    })
   })
 
   it('reusedReports 照劇本放進研究報告；過期沒重新查證，交付格式本身就擋', () => {
-    const r = spec({ formatId: 'research-report', departmentName: '資料蒐集', agentSkill: 'tech-research' })
+    const r = spec({
+      formatId: 'research-report',
+      departmentName: '資料蒐集',
+      agentSkill: 'tech-research',
+    })
     const ok = composeFakeDeliverable({
       ...r,
       reusedReports: [
-        { companyId: 'alpha', ref: 'research:alpha-0001', kind: 'tech', reportDate: '2026-11-01', usedAt: '2026-11-19', rechecked: false },
+        {
+          companyId: 'alpha',
+          ref: 'research:alpha-0001',
+          kind: 'tech',
+          reportDate: '2026-11-01',
+          usedAt: '2026-11-19',
+          rechecked: false,
+        },
       ],
     })
     expect(checkDeliverableDetails(ok)).toEqual([])
     const old = composeFakeDeliverable({
       ...r,
       reusedReports: [
-        { companyId: 'alpha', ref: 'research:alpha-0001', kind: 'tech', reportDate: '2026-10-01', usedAt: '2026-11-19', rechecked: false },
+        {
+          companyId: 'alpha',
+          ref: 'research:alpha-0001',
+          kind: 'tech',
+          reportDate: '2026-10-01',
+          usedAt: '2026-11-19',
+          rechecked: false,
+        },
       ],
     })
-    expect(checkDeliverableDetails(old).map((i) => i.message).join()).toContain('30 天')
+    expect(
+      checkDeliverableDetails(old)
+        .map((i) => i.message)
+        .join(),
+    ).toContain('30 天')
   })
 })

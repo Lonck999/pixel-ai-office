@@ -37,7 +37,6 @@ const KIND_NAMES: Record<Handoff['kind'], string> = {
   mismatch: '文件與實際對不上',
 }
 
-
 function party(p: Handoff['from'], deptName: (id: string) => string): string {
   if (p.kind === 'user') return '使用者'
   if (p.kind === 'platform') return '平台'

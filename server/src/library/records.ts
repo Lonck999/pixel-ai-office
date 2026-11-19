@@ -153,7 +153,10 @@ export class RecordsService {
 
   query(q: RecordsQuery = {}): RecordsResponse {
     const types = q.type
-      ? q.type.split(',').map((t) => t.trim()).filter(Boolean)
+      ? q.type
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean)
       : [...RECORD_TYPES]
     for (const t of types) {
       if (!(RECORD_TYPES as readonly string[]).includes(t))
@@ -186,15 +189,16 @@ export class RecordsService {
   }
 
   /** 一件工作的完整事件（執行層清單沒有了，也從案件找公司、直接讀事件檔） */
-  async runDetail(runId: string): Promise<{ run: AgentRun | null; companyId: string; events: AgentEvent[] }> {
+  async runDetail(
+    runId: string,
+  ): Promise<{ run: AgentRun | null; companyId: string; events: AgentEvent[] }> {
     if (!/^[a-z0-9-]{1,100}$/.test(runId))
       throw new ServiceError(400, 'INVALID_REQUEST', 'run id 格式不對')
     const run = this.o.runs().find((r) => r.id === runId) ?? null
     let companyId = run?.companyId ?? null
     if (!companyId) {
       companyId =
-        this.o.cases().find((c) => c.steps.some((s) => s.runIds.includes(runId)))?.companyId ??
-        null
+        this.o.cases().find((c) => c.steps.some((s) => s.runIds.includes(runId)))?.companyId ?? null
     }
     if (!companyId) throw new ServiceError(404, 'RUN_NOT_FOUND', `找不到工作「${runId}」`)
     return { run, companyId, events: await this.o.readEvents({ companyId, id: runId }) }
@@ -213,14 +217,14 @@ export class RecordsService {
     )
     const root = join(this.o.dataDir, 'companies')
     let deleted = 0
-    let companies: string[] = []
+    let companies: string[]
     try {
       companies = await readdir(root)
     } catch {
       return { deleted, days }
     }
     for (const c of companies.filter((x) => ID_PATTERN.test(x))) {
-      let files: string[] = []
+      let files: string[]
       try {
         files = await readdir(join(root, c, 'runs'))
       } catch {

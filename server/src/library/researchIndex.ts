@@ -97,9 +97,14 @@ export class ResearchIndex {
   }
 
   /** 收進一份報告（同一份交接單只收一次） */
-  add(input: Omit<ResearchIndexEntry, 'id' | 'reportDate' | 'createdAt' | 'questions' | 'kind' | 'reusedBy'> & {
-    details: FormatDetails<'research-report'>
-  }): ResearchIndexEntry {
+  add(
+    input: Omit<
+      ResearchIndexEntry,
+      'id' | 'reportDate' | 'createdAt' | 'questions' | 'kind' | 'reusedBy'
+    > & {
+      details: FormatDetails<'research-report'>
+    },
+  ): ResearchIndexEntry {
     const dup = input.handoffId
       ? this.reports.find((r) => r.handoffId === input.handoffId && r.companyId === input.companyId)
       : undefined

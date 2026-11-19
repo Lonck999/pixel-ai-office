@@ -72,7 +72,10 @@ const NEXT: Record<SkillStatus, readonly SkillStatus[]> = {
 const VERSION_SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/
 
 function safeVersion(v: string): string {
-  const cleaned = v.trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '')
+  const cleaned = v
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[^A-Za-z0-9]+/, '')
   return (cleaned || '1').slice(0, 50)
 }
 
@@ -154,7 +157,7 @@ export class SkillLibrary {
   async init(): Promise<void> {
     await mkdir(this.libraryDir, { recursive: true })
     await mkdir(this.publishedDir, { recursive: true })
-    let dirs: string[] = []
+    let dirs: string[]
     try {
       dirs = await readdir(this.libraryDir)
     } catch {
@@ -374,7 +377,10 @@ export class SkillLibrary {
             sourceUrl: skill.sourceUrl,
             license: skill.license,
             publishedAt: version.publishedAt,
-            createdBy: { companyId: version.createdBy.companyId, departmentId: version.createdBy.departmentId },
+            createdBy: {
+              companyId: version.createdBy.companyId,
+              departmentId: version.createdBy.departmentId,
+            },
           },
           null,
           2,

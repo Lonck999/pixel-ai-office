@@ -50,7 +50,11 @@ export function createLibrary(o: {
         at: ch.at,
       }),
   })
-  const research = new ResearchIndex({ dataDir: o.dataDir, ...(o.now ? { now: o.now } : {}), onWarn })
+  const research = new ResearchIndex({
+    dataDir: o.dataDir,
+    ...(o.now ? { now: o.now } : {}),
+    onWarn,
+  })
   const documents = new DocumentStore({
     dataDir: o.dataDir,
     workspaceDirOf: o.workspaceDirOf,
