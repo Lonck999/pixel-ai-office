@@ -59,7 +59,7 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 | `notice` | `message` | 不改變狀態的通知（SDK 的 Notification hook） |
 | `turn.finished` | `turn` | 一輪結束 |
 | `usage` | `inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheCreationTokens`、`costUsd` | 用量（假 agent 的 costUsd 固定 0） |
-| `rate_limit` | `status`、`window`、`utilization`、`resetsAt` | SDK 回報的訂閱額度狀況（只記錄，未用來判斷） |
+| `rate_limit` | `status`、`window`、`utilization`、`resetsAt` | SDK 回報的訂閱額度狀況；claude 模式的這個事件餵給真的額度來源 `claude-events`（見「真的額度」） |
 | `error` | `message`、`fatal` | 錯誤；`fatal=true` 表示這次工作因此失敗 |
 | `session.finished` | `outcome`（ok／failed／cancelled）、`summary`、`durationMs` | 這次工作結束 |
 
@@ -108,13 +108,13 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 
 ## 額度
 
-- `QuotaProvider` 介面：`get()` 回傳 5 小時與每週兩個額度的「剩下幾 %」。目前只有 `FakeQuotaProvider`（開發用，`PUT /api/dev/quota` 設定）
+- `QuotaProvider` 介面：`get()` 回傳 5 小時與每週兩個額度的「剩下幾 %」。兩種：`FakeQuotaProvider`（開發用，`PUT /api/dev/quota` 設定）與 `ClaudeEventsQuotaProvider`（真的額度，見下面「真的額度」）
 - 每 `PAO_QUOTA_POLL_MS`（預設 10 秒）查一次，**每次要開始新工作前也先查**
-- **任一額度剩 ≤ `PAO_QUOTA_PAUSE_PERCENT`（預設 20%）**：不再開始任何工作；正在跑的優雅取消並標成 `paused`／`quota`；記下原因、哪個額度、當時數字、被中斷的工作；發 `quota.paused` 事件（之後 Telegram 通知 #69 聽這個）
+- **任一額度剩 ≤ `PAO_QUOTA_PAUSE_PERCENT`（預設 20%），或任何額度 SDK 回報 `rejected`（已達上限）**：不再開始任何工作；正在跑的優雅取消並標成 `paused`／`quota`；記下原因、哪個額度、當時數字、被中斷的工作；發 `quota.paused` 事件（之後 Telegram 通知 #69 聽這個）
 - **只有使用者按「恢復」（`POST /api/quota/resume`）才繼續**；額度還在暫停線以下時恢復會被拒絕（`409 QUOTA_STILL_LOW`）。額度自己回升也不會自動恢復
 - 恢復後，被中斷的工作回到排隊（原本排得早，所以排在前面），從頭開新對話
 
-### 之後怎麼讀真的額度（只查證，沒有實作）
+### 怎麼讀真的額度（查證；第 3 點已實作，見「真的額度」）
 
 都是 2026-11-18 查的官方文件與套件：
 
@@ -123,7 +123,47 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 3. **SDK 串流裡的 `rate_limit_event`**（`@anthropic-ai/claude-agent-sdk` 0.3.327 的 `sdk.d.ts` 型別，與 https://code.claude.com/docs/en/agent-sdk/typescript ，2026-11-18 讀）：`rate_limit_info` 有 `status`（allowed／allowed_warning／rejected）、`rateLimitType`（five_hour、seven_day…）、`utilization`、`resetsAt`。只在對話進行中、碰到限制或警告時才有，適合「跑到一半發現快沒了」；runner 已經把它轉成 `rate_limit` 事件記錄下來，平台還沒拿來判斷
 4. **SDK 的 `/usage` 報告**（同上 TypeScript 文件，`SDKUsageReport`，SDK 0.3.273 起，**標示為實驗性、格式可能改**）：送 `/usage` 指令，回來的 `rate_limits.limits` 每列有 `kind`、`percent`、`resets_at`。可以主動查，但要開一個 session、需要 OAuth token 有 `user:profile` 範圍，否則是 null
 
-建議（等登入後實測再決定）：先試第 4 點做「開工前查一次」，第 3 點做「執行中警告」；第 1、2 點要互動介面才有，容器裡不一定可用。實作時只要新增一個 `QuotaProvider`，平台其他部分不用改。
+~~建議（等登入後實測再決定）：先試第 4 點做「開工前查一次」，第 3 點做「執行中警告」~~ **2026-11-19 決定**：實測確認第 3 點每件工作都會收到，已做成 `claude-events`；第 4 點不做（理由見「真的額度」的「為什麼不做開工前查詢」）；第 1、2 點要互動介面才有，容器裡不一定可用。
+
+### 真的額度（`claude-events`，分支 `feat/real-quota`，2026-11-19）
+
+來源：claude 模式的工作在對話中收到的 SDK `rate_limit_event`（runner 轉成 `rate_limit` 事件）。2026-11-19 第一次實測時**每件工作都有**：`status=allowed_warning`、`window=seven_day`、`utilization=0.88`、`resetsAt=1795082400`。
+
+SDK 0.3.327 的型別（`node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts` 的 `SDKRateLimitInfo`）：
+
+| 欄位 | 值 | 平台怎麼用 |
+| --- | --- | --- |
+| `status` | `allowed`／`allowed_warning`／`rejected` | `rejected` = 已達上限（硬上限），**不管 % 馬上暫停** |
+| `rateLimitType` | `five_hour`、`seven_day`、`seven_day_opus`、`seven_day_sonnet`、`seven_day_overage_included`、`overage`（可能沒有） | `five_hour` → 5 小時額度、`seven_day` → 每週額度；其他列在「其他額度」；沒有 → `unspecified` |
+| `utilization` | 0～1，已用比例（可能沒有） | 剩下 % = (1 − utilization) × 100，四捨五入到 0.1 |
+| `resetsAt` | Unix 秒（可能沒有） | 過了這個時間，這個額度變成「不知道」 |
+| `overageStatus`、`overageResetsAt`、`isUsingOverage`、`surpassedThreshold`、`errorCode` 等 | 額外用量相關 | 目前不用（runner 也沒轉） |
+
+規則：
+
+- **每個額度記最後一次的狀態**（狀態、使用比例、重置時間、更新時間），存到 `<資料目錄>/agent-runtime/quota-claude.json`（先寫暫存檔再改名；壞檔改名備份後從「還沒有資料」開始），平台重開還在
+- 事件沒帶 `utilization`：同一個重置週期（`resetsAt` 沒變或沒給）沿用上次的比例；換了週期就是不知道
+- **過了 `resetsAt`**：那個額度拿掉（畫面「不知道」），不會一直拿舊資料暫停；**沒有 `resetsAt` 的資料 5 小時後**也拿掉
+- **暫停**：5 小時或每週剩 ≤ 20%，或任何額度 `status=rejected` → 跟假額度一樣全部暫停、發 `quota.paused`（Telegram 照舊通知）。暫停紀錄多了 `hardLimit`（已達上限的額度 id）。其他額度（Opus／Sonnet…）的 % 只顯示、不拿來暫停
+- **恢復**：仍然只能手動；任一額度還 ≤ 20% 或還是 `rejected` → `409 QUOTA_STILL_LOW`（「額度已達上限（…），重置前不能恢復」）。過了重置時間資料變成不知道後才能恢復（額度回升也不會自動恢復）
+- **還沒有任何資料**（第一次跑 claude 之前）：照常開工、不暫停；畫面顯示「還沒有額度資料（跑過一次才會知道）」，來源標「未知」
+- **只有 claude 模式的事件算數**：fake 模式的工作送 `rate_limit` 事件不會改真的額度
+- 收到事件就馬上檢查（不用等輪詢）；同一件工作裡收到 12% 的事件，這件工作本身也會被暫停
+- 限制：數字是「上一次 claude 工作回報的」，不是即時查詢；平台外（例如使用者自己的 Claude Code）用掉的額度要等下一次 claude 工作回報才會反映。暫停後才收到的 `rejected` 不會改寫暫停原因（畫面的額度條會顯示「已達上限」）
+
+設定 `PAO_QUOTA_PROVIDER`：`auto`（**預設**）＝ `PAO_AGENT_MODE=claude` 用 `claude-events`、其他用 `fake`；也可以明確設 `claude-events` 或 `fake`。啟動紀錄寫 `quotaProvider: "claude-events（設定 auto）"`。
+
+開發用：`POST /api/dev/quota/rate-limit`，body 跟 runner 的 `rate_limit` 事件一樣 `{ status, window?, utilization?(0～1), resetsAt?(Unix 秒) }`，只有額度來源是 `claude-events` 時有（`fake` 時 404；反過來 `claude-events` 時 `PUT /api/dev/quota` 也是 404）。`/agents` 頁在 `claude-events` 時有「送合成 rate_limit 事件」表單。**不會呼叫 Claude**。
+
+#### 為什麼不做「開工前查詢」（`/usage`）
+
+查了 2026-11-19 的官方文件與 SDK 型別：
+
+- SDK 有 `Query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors })`（`sdk.d.ts`），回傳 `/usage` 的資料（含 5 小時、7 天、各模型的使用比例）。從說明看是讀 claude.ai 的 usage 端點、不呼叫模型，但：①名稱與說明都寫明**實驗性、隨時會改或拿掉、不要依賴** ②要先開一個 Claude Code 程序（session）才能呼叫
+- https://code.claude.com/docs/en/agent-sdk/typescript （2026-11-19 讀，`usage_report` 段落）：`/usage` 的結構化資料只有在 claude.ai 登入、**憑證有 `user:profile` 範圍**時才有；**「`claude setup-token` 產生、放在 `CLAUDE_CODE_OAUTH_TOKEN` 的 token 預設不符合，因為只有 `user:inference` 範圍」**。我們用的正是 `oauth-token-env`（setup-token），所以拿到的會是 null
+- https://code.claude.com/docs/en/costs （2026-11-19 讀）：`/usage` 對訂閱帳號顯示方案用量條，但沒有不開 session 就能查的公開 API
+- https://code.claude.com/docs/en/statusline （2026-11-19 讀）：`rate_limits.five_hour／seven_day.used_percentage` 只給互動的 status line 指令，SDK 無頭對話用不到
+- 結論：目前沒有「確定不花模型額度、又在我們的登入方式下拿得到資料」的查詢方式，而且這個任務不能實際呼叫 Claude 驗證，所以**不實作**；之後若改用有 `user:profile` 的登入方式或 API 穩定了再評估
 
 ## 登入方式（`PAO_CLAUDE_AUTH`）
 
@@ -153,7 +193,8 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 | `POST /api/runs/:runId/cancel` | 取消（排隊中、暫停中、等使用者 → 直接取消；執行中 → 優雅取消） |
 | `GET /api/quota`、`POST /api/quota/resume` | 額度狀態、額度暫停後恢復 |
 | `GET /api/agents/stream` | SSE 即時事件：`ready`、`agent.status`、`run.updated`、`run.event`、`slots.updated`、`quota.updated`、`quota.paused`、`quota.resumed`；每 15 秒心跳 |
-| `PUT /api/dev/quota` | 開發用：設假額度 `{ fiveHourRemainingPercent, weeklyRemainingPercent }`，設完馬上檢查 |
+| `PUT /api/dev/quota` | 開發用：設假額度 `{ fiveHourRemainingPercent, weeklyRemainingPercent }`，設完馬上檢查（只有 fake） |
+| `POST /api/dev/quota/rate-limit` | 開發用：送合成的 `rate_limit` 事件 `{ status, window?, utilization?, resetsAt? }`，收完馬上檢查（只有 claude-events） |
 | `POST /api/dev/companies/:id/departments/:d/agents/:a/waiting-handoff`、`.../idle` | 開發用：設定等交付／閒置（#64 之前） |
 
 新的錯誤代碼：`AGENT_BUSY`、`DEPARTMENT_NOT_FOUND`、`AGENT_NOT_FOUND`、`RUN_NOT_FOUND`、`RUN_FINISHED`、`CLAUDE_NOT_LOGGED_IN`、`CLAUDE_NEEDS_DOCKER`、`QUOTA_NOT_PAUSED`、`QUOTA_STILL_LOW`。
@@ -171,7 +212,7 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 | `PAO_MAX_CONCURRENT_AGENTS` | `3` | 全平台名額 |
 | `PAO_QUOTA_PAUSE_PERCENT` | `20` | 剩幾 % 以下暫停 |
 | `PAO_QUOTA_POLL_MS` | `10000` | 查額度間隔 |
-| `PAO_QUOTA_PROVIDER` | `fake` | 目前只有 fake |
+| `PAO_QUOTA_PROVIDER` | `auto` | `auto`（claude 模式用 `claude-events`、其他用 `fake`）／`claude-events`／`fake`，見「真的額度」 |
 | `PAO_FAKE_QUOTA_5H`／`PAO_FAKE_QUOTA_WEEKLY` | `100`／`100` | 假額度初始值 |
 | `PAO_AGENT_LAUNCHER` | `auto` | `docker`／`local`／`auto`（Docker 開著就用 docker） |
 | `PAO_CONTAINER_RUNNER_PATH`／`PAO_LOCAL_RUNNER_PATH` | `/opt/agent-runner/dist/main.js`／`agent-runner/dist/main.js` | runner 位置 |
@@ -181,6 +222,7 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 ## 存檔
 
 - `<資料目錄>/agent-runtime/state.json`：排隊序號、所有進行中的工作、最近 500 件結束的工作、每個 agent 的等使用者／等交付／最後結果、額度暫停（先寫暫存檔再改名；壞檔改名備份後從空的開始）
+- `<資料目錄>/agent-runtime/quota-claude.json`：真的額度（`claude-events`）每個額度最後一次的狀態
 - `<資料目錄>/companies/<id>/runs/<runId>.ndjson`：這件工作的每個事件（工作紀錄）；`.log`：runner 的 stderr 與看不懂的輸出
 - 平台重新啟動時，上次還在 `running` 的工作重新排隊（runner 已因 stdin 關閉自行取消，下次是新對話）
 
@@ -211,7 +253,7 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 
 - Claude Agent SDK 模式（`agent-runner/src/claude.ts`）整條路：真的登入、hooks 實際觸發時機與欄位、AskUserQuestion 攔截、`NEEDS_USER_INPUT` 標記是否被遵守、取消（AbortController）、用量與費用欄位、`rate_limit_event`
 - `oauth-token-env` 與 `credentials-file-ro` 兩種登入方式在容器裡是否真的能登入；唯讀憑證檔下權杖更新
-- 真的額度讀取（見上面查證，沒有實作）
+- ~~真的額度讀取（見上面查證，沒有實作）~~ 2026-11-19 已做 `claude-events`（見「真的額度」）
 - Claude Code 的 postinstall 沒有執行（npm 11 預設不跑）；`claude --version` 正常，但真的對話是否需要 postinstall 產生的檔案要實測
 
 ## 還沒做（之後的項目）
@@ -242,3 +284,19 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 - 機密檢查：伺服器紀錄、每件工作的 `.ndjson`／`.log`、資料目錄、測試輸出、這個分支的 git 歷史、`docker inspect`（含 `Config.Env`）、容器裡 `/home/node`、`/workspace`、`/tmp`、PID 1 的環境變數，搜尋 token 開頭字樣都是 0 筆；啟動紀錄只寫 `docker exec -i --workdir /workspace --env CLAUDE_CODE_OAUTH_TOKEN …（以環境變數傳入，值不記錄）`
 - 修正（同分支）：①新增 `PAO_CLAUDE_MAX_TURNS`（預設 30）、`PAO_CLAUDE_MODEL`，以前 `maxTurns` 固定 50 且沒辦法設 ②`NEEDS_USER_INPUT:` 的問題只取到空白行或 ``` 區塊前 ③交付通過時 `session.finished.summary` 用交付的 `done`（以前是整段回覆＋JSON）
 - 還沒實測：AskUserQuestion 攔截、`credentials-file-ro` 登入、SDK `disallowedTools` 單獨的效果（都被 hook 先擋）、完整案件、Notification hook、`maxTurns` 用完時的行為
+
+## 真的額度驗證結果（2026-11-19，分支 `feat/real-quota`，**沒有呼叫 Claude**）
+
+- `npm install`、`npm run typecheck`、`npm run lint`、`npm test`、`npm run build` 全部通過；測試 396 個（shared 50、agent-runner 38、server 197、web 111）。新增 `server/src/__tests__/realQuota.test.ts`（用實測錄下的事件與合成事件：對應、存檔與重開、壞檔、過重置時間、沒有重置時間 5 小時過期、rejected、沒有資料、fake 事件不算、暫停與拒絕恢復、`auto` 選擇、開發用 API、Telegram 文字）、`web/src/__tests__/QuotaPanel.spec.ts`、`AgentsView.spec.ts` 加真的額度的畫面
+- 實際平台（`node server/dist/index.js`，埠 3263、資料目錄在 scratch、容器前綴 `paoq`、`PAO_DOCKER_ENABLED=false` 本機 launcher、`PAO_QUOTA_PROVIDER=claude-events`；前端用 build 好的 `web/dist` 加一個只轉 `/api` 的小程式服務在 5263，**沒有用 vite，因為 vite 會讀專案根目錄 `.env`**）：
+  - 一開始 `GET /api/quota` → `provider: claude-events`、兩個額度 null、`lastEventAt: null`；畫面來源「未知」＋「還沒有額度資料（跑過一次才會知道），不會因此暫停。」
+  - 派 4 件長的 fake 工作 → 3 件 running、1 件 queued
+  - 送合成事件 seven_day 已用 70% → 每週剩 30%，不暫停
+  - 送實測那筆（`allowed_warning`、`seven_day`、0.88、1795082400）→ 回應就帶暫停：「額度不足（每週額度剩 12%，暫停線 20%），全部暫停，等使用者恢復」，3 件 `paused`／`quota`、名額 0、排隊的不開始；按恢復 → `409 QUOTA_STILL_LOW`；SSE 收到 `quota.paused` 1 次
+  - 大樓總覽：來源「實際」、最後更新 11/19 12:16、暫停橫幅、每週額度「（快到上限）剩 12%」、「11/19 18:00 重置（台灣時間）」；`/agents` 頁同樣顯示並有合成事件表單
+  - 停掉後端再開：`quota-claude.json` 還在，每週仍是 12%、暫停狀態保留、3 件仍 `paused`
+  - 再送 five_hour `rejected`（只用 30%）→ 5 小時額度顯示「已達上限」；恢復 → `409`「額度已達上限（5 小時額度），重置前不能恢復」
+  - 修正一個問題：還沒有資料時 snapshot 的 `updatedAt` 每次都是現在時間，導致每次查額度都發 `quota.updated`（8 秒 50 次）；改成固定值後 8 秒 1 次
+  - 截圖：`quota-real-1-nodata.png`、`quota-real-2-paused-overview.png`、`quota-real-2-paused-agents.png`、`quota-real-3-restart-hardlimit.png`（在 hermes scratch）
+  - 測完停掉自己開的後端與前端服務，刪除測試資料目錄與 Chrome 設定檔目錄；伺服器紀錄沒有 token／credential 字樣
+- 沒驗：真的 claude 工作送來的事件走完整條路（runner 對照已有單元測試，平台這邊用同一個入口；這次不能呼叫 Claude）；過了真的重置時間（18:00）之後的畫面（用單元測試的假時鐘驗）
