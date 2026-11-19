@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Fastify from 'fastify'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { claudeJobOptionsSchema } from '@pixel-ai-office/shared'
+import { claudeJobOptionsSchema, quotaPauseSchema } from '@pixel-ai-office/shared'
 import type { AgentKey, PlatformEvent, QuotaResponse, QuotaSnapshot } from '@pixel-ai-office/shared'
 import { AgentRunManager } from '../agents/agentRunManager.ts'
 import type { CompanyDirectory } from '../agents/agentRunManager.ts'
@@ -362,6 +362,65 @@ describe('agent 執行層＋真的額度（假 launcher，不連網）', () => {
     })
   })
 
+  it('先因每週剩 12% 暫停、之後才收到 rejected：暫停紀錄改成已達上限（含台灣時間重置時間），原本的原因留在 history', async () => {
+    for (const k of KEYS) await manager.startRun(k, { prompt: 'x' })
+    await settle()
+    launcher.handle('r-1').emit({ type: 'rate_limit', ...RECORDED })
+    await waitFor(() => expect(manager.quotaStatus().paused).not.toBeNull())
+    await settle()
+    const first = manager.quotaStatus().paused!
+    expect(first.reason).toMatch(/^額度不足/)
+    expect(first.hardLimit).toEqual([])
+    clock = new Date(T0.getTime() + 60_000)
+    // 開發用入口（跟 claude 工作的 rate_limit 事件同一條路）
+    await manager.observeRateLimit({ ...RECORDED, status: 'rejected', utilization: 0.9 })
+    const st = manager.quotaStatus().paused!
+    expect(st.hardLimit).toEqual(['weekly'])
+    expect(st.windows).toEqual(['weekly'])
+    expect(st.reason).toMatch(/^額度已達上限（每週額度）/)
+    expect(st.reason).toContain('每週額度 11/19 18:00（台灣時間）重置')
+    expect(st.at).toBe(first.at)
+    expect(st.updatedAt).toBe(clock.toISOString())
+    expect(st.interruptedRunIds).toEqual(first.interruptedRunIds)
+    expect(st.history).toEqual([
+      { at: first.at, reason: first.reason, windows: ['weekly'], hardLimit: [] },
+    ])
+    expect(st.snapshot.weekly?.status).toBe('rejected')
+    expect(quotaPauseSchema.safeParse(st).success).toBe(true)
+    // 畫面與 Telegram 會再收到一次 quota.paused（已達上限）
+    const paused = events.filter((e) => e.type === 'quota.paused')
+    expect(paused).toHaveLength(2)
+    expect(paused[1]).toMatchObject({ pause: { hardLimit: ['weekly'] } })
+    // 同樣的 rejected 再來一次：不再改、不再發
+    await manager.observeRateLimit({ ...RECORDED, status: 'rejected', utilization: 0.9 })
+    expect(events.filter((e) => e.type === 'quota.paused')).toHaveLength(2)
+    // 存檔：重開後還是已達上限＋history
+    await manager.close()
+    const m2 = new AgentRunManager({
+      directory: new FakeDirectory(),
+      launcher: new FakeLauncher(),
+      quota,
+      store: new RuntimeStore(join(tmp, 'data')),
+      bus: new EventBus(),
+      settings: {
+        maxConcurrent: 3,
+        quotaPausePercent: 20,
+        quotaPollMs: 60_000,
+        cancelGraceMs: 200,
+        defaultMode: 'claude',
+        auth: 'oauth-token-env',
+        containerWorkspace: '/workspace',
+      },
+      now,
+    })
+    await m2.init({ startPolling: false })
+    expect(m2.quotaStatus().paused).toMatchObject({
+      hardLimit: ['weekly'],
+      history: [{ reason: first.reason }],
+    })
+    await m2.close()
+  })
+
   it('fake 模式的工作送 rate_limit 事件不會改真的額度', async () => {
     await manager.startRun(KEYS[0]!, { prompt: 'x', mode: 'fake' })
     await settle()
@@ -460,5 +519,71 @@ describe('Telegram 額度暫停通知（真的額度）', () => {
     )
     expect(text).toContain('已達上限：每週 Opus 額度')
     expect(text).toContain('每週額度剩 12%')
+    expect(text.split('\n')[0]).toBe('⏸ 額度已達上限，所有 agent 已暫停')
+    expect(text).not.toContain('額度不足')
+  })
+
+  it('已達上限：標題寫「已達上限」、重置時間用台灣時間；% 暫停才寫「額度不足」', () => {
+    const resets = new Date(RECORDED.resetsAt * 1000).toISOString()
+    const snapshot: QuotaSnapshot = {
+      source: 'claude-events',
+      fiveHour: null,
+      weekly: { remainingPercent: 10, resetsAt: resets, status: 'rejected' },
+      updatedAt: T0.toISOString(),
+    }
+    const base = {
+      reason: 'x',
+      windows: ['weekly' as const],
+      at: T0.toISOString(),
+      snapshot,
+      interruptedRunIds: [],
+    }
+    const hard = formatQuotaPaused({ ...base, hardLimit: ['weekly'] }, 'http://x')
+    expect(hard).toContain('⏸ 額度已達上限，所有 agent 已暫停')
+    expect(hard).toContain('重置時間：每週額度 11/19 18:00（台灣時間）')
+    expect(hard).toContain('重置後也不會自動繼續')
+    expect(hard).not.toContain('額度不足')
+    const low = formatQuotaPaused(
+      {
+        ...base,
+        hardLimit: [],
+        snapshot: { ...snapshot, weekly: { remainingPercent: 12, resetsAt: resets } },
+      },
+      'http://x',
+    )
+    expect(low.split('\n')[0]).toBe('⏸ 額度不足，所有 agent 已暫停')
+    expect(low).not.toContain('重置時間')
+  })
+
+  it('暫停原因更新成已達上限：標成「暫停原因更新」並寫出原本的原因', () => {
+    const resets = new Date(RECORDED.resetsAt * 1000).toISOString()
+    const text = formatQuotaPaused(
+      {
+        reason: '額度已達上限（每週額度），全部暫停',
+        windows: ['weekly'],
+        hardLimit: ['weekly'],
+        at: T0.toISOString(),
+        updatedAt: T0.toISOString(),
+        snapshot: {
+          source: 'claude-events',
+          fiveHour: null,
+          weekly: { remainingPercent: 10, resetsAt: resets, status: 'rejected' },
+          updatedAt: T0.toISOString(),
+        },
+        interruptedRunIds: ['r-1'],
+        history: [
+          {
+            at: T0.toISOString(),
+            reason: '額度不足（每週額度剩 12%，暫停線 20%），全部暫停，等使用者恢復',
+            windows: ['weekly'],
+            hardLimit: [],
+          },
+        ],
+      },
+      'http://x',
+    )
+    expect(text.split('\n')[0]).toBe('⏸ 額度已達上限（暫停原因更新），所有 agent 仍暫停中')
+    expect(text).toContain('重置時間：每週額度 11/19 18:00（台灣時間）')
+    expect(text).toContain('原本的暫停原因：額度不足（每週額度剩 12%')
   })
 })

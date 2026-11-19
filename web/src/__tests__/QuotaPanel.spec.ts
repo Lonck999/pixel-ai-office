@@ -193,5 +193,48 @@ describe('QuotaPanel（大樓總覽的額度條）', () => {
     const banner = w.find('[data-testid="quota-banner"]').text()
     expect(banner).toContain('額度已達上限，已全部暫停')
     expect(banner).toContain('每週額度已達上限')
+    // 重置時間用台灣時間
+    expect(banner).toContain('重置時間：每週額度 11/19 18:00（台灣時間）')
+    expect(banner).not.toContain('額度不足')
+  })
+
+  it('先因 % 暫停、之後收到已達上限（暫停紀錄被更新）：橫幅改成「已達上限」＋重置時間，寫出原本的原因', () => {
+    const snap = real().snapshot!
+    const rejectedSnap = { ...snap, weekly: { ...snap.weekly!, status: 'rejected' as const } }
+    const before = real({
+      paused: {
+        reason: '額度不足（每週額度剩 12%，暫停線 20%），全部暫停，等使用者恢復',
+        windows: ['weekly'],
+        hardLimit: [],
+        at: AT,
+        snapshot: snap,
+        interruptedRunIds: ['r-1'],
+      },
+    })
+    const props = { slots: null, resuming: false, resumeError: null }
+    const w = mount(QuotaPanel, { props: { quota: before, ...props } })
+    expect(w.find('[data-testid="quota-banner"] strong').text()).toBe('額度不足，已全部暫停')
+    const after = real({
+      snapshot: rejectedSnap,
+      paused: {
+        reason:
+          '額度已達上限（每週額度），全部暫停，每週額度 11/19 18:00（台灣時間）重置，等使用者恢復',
+        windows: ['weekly'],
+        hardLimit: ['weekly'],
+        at: AT,
+        updatedAt: '2026-11-19T05:00:00.000Z',
+        snapshot: rejectedSnap,
+        interruptedRunIds: ['r-1'],
+        history: [{ at: AT, reason: before.paused!.reason, windows: ['weekly'], hardLimit: [] }],
+      },
+    })
+    return w.setProps({ quota: after, ...props }).then(() => {
+      const banner = w.find('[data-testid="quota-banner"]')
+      expect(banner.find('strong').text()).toBe('額度已達上限，已全部暫停')
+      expect(banner.text()).toContain('每週額度已達上限')
+      expect(banner.text()).toContain('一開始是每週額度剩 20% 以下暫停，之後收到已達上限')
+      expect(banner.text()).toContain('重置時間：每週額度 11/19 18:00（台灣時間）')
+      expect(banner.text()).not.toContain('額度不足')
+    })
   })
 })

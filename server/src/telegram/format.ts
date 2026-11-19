@@ -1,4 +1,4 @@
-import { quotaWindowLabel } from '@pixel-ai-office/shared'
+import { quotaResetsText, quotaWindowLabel } from '@pixel-ai-office/shared'
 import type { CaseGate, CaseQuestion, QuotaPause, QuestionKind } from '@pixel-ai-office/shared'
 import type { InlineKeyboardButton, InlineKeyboardMarkup } from './botApi.ts'
 
@@ -211,11 +211,23 @@ export function formatQuotaPaused(pause: QuotaPause, webBaseUrl: string): string
       return `${quotaWindowLabel(w)}剩 ${win ? Math.round(win.remainingPercent) : '?'}%`
     })
   if (hard.length > 0) parts.unshift(`已達上限：${hard.map(quotaWindowLabel).join('、')}`)
+  // 暫停中才收到已達上限（原本是 % 暫停）：標成「原因更新」，並寫出原本的原因
+  const upgraded = hard.length > 0 && (pause.history?.length ?? 0) > 0
+  const first = pause.history?.[0]
+  const resets = hard.length > 0 ? quotaResetsText(pause) : null
   const lines = [
-    '⏸ 額度不足，所有 agent 已暫停',
+    hard.length > 0
+      ? upgraded
+        ? '⏸ 額度已達上限（暫停原因更新），所有 agent 仍暫停中'
+        : '⏸ 額度已達上限，所有 agent 已暫停'
+      : '⏸ 額度不足，所有 agent 已暫停',
     `原因：${parts.join('、') || cleanText(pause.reason)}`,
+    ...(resets ? [`重置時間：${resets}`] : []),
+    ...(upgraded && first ? [`原本的暫停原因：${cleanText(first.reason)}`] : []),
     `被中斷的工作：${pause.interruptedRunIds.length} 件（恢復後用新對話重做）`,
-    '額度回升後不會自動繼續，要你到網頁按「恢復」。',
+    hard.length > 0
+      ? '重置後也不會自動繼續，要你到網頁按「恢復」。'
+      : '額度回升後不會自動繼續，要你到網頁按「恢復」。',
     `網頁：${webBaseUrl}/`,
   ]
   return lines.join('\n')

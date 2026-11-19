@@ -1,4 +1,9 @@
-import { quotaWindowLabel } from '@pixel-ai-office/shared'
+import {
+  QUOTA_TIME_ZONE,
+  formatTaipeiTime,
+  quotaResetsText,
+  quotaWindowLabel,
+} from '@pixel-ai-office/shared'
 import type { QuotaLimitStatus, QuotaStatus } from '@pixel-ai-office/shared'
 
 /**
@@ -8,8 +13,8 @@ import type { QuotaLimitStatus, QuotaStatus } from '@pixel-ai-office/shared'
  */
 export type QuotaLevel = 'ok' | 'warn' | 'low' | 'unknown'
 
-/** 顯示用的時區 */
-export const QUOTA_TIME_ZONE = 'Asia/Taipei'
+/** 顯示用的時區（台灣時間；共用 shared 的設定） */
+export { QUOTA_TIME_ZONE, formatTaipeiTime }
 
 export interface QuotaBar {
   key: 'fiveHour' | 'weekly'
@@ -69,24 +74,6 @@ export function quotaLevel(remaining: number | null, pauseAt: number): QuotaLeve
   if (remaining <= pauseAt) return 'low'
   if (remaining <= pauseAt + WARN_MARGIN) return 'warn'
   return 'ok'
-}
-
-const timeFormat = new Intl.DateTimeFormat('en-US', {
-  timeZone: QUOTA_TIME_ZONE,
-  month: 'numeric',
-  day: 'numeric',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-})
-
-/** ISO → 台灣時間「M/D HH:mm」；不合法或沒有回 null */
-export function formatTaipeiTime(iso: string | null | undefined): string | null {
-  if (!iso) return null
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return null
-  const parts = Object.fromEntries(timeFormat.formatToParts(d).map((p) => [p.type, p.value]))
-  return `${parts.month}/${parts.day} ${parts.hour}:${parts.minute}`
 }
 
 function statusText(status: QuotaLimitStatus | null | undefined): string | null {
@@ -181,7 +168,18 @@ export function quotaPauseText(quota: QuotaStatus | null): string | null {
   if (!p) return null
   const hard = p.hardLimit ?? []
   if (hard.length > 0) {
-    return `${hard.map(quotaWindowLabel).join('、')}已達上限，所有 agent 已暫停。重置後按「恢復」才會繼續。`
+    const resets = quotaResetsText(p)
+    // 一開始是因為 % 暫停、之後才收到已達上限：說明一下原本的原因
+    const first = p.history?.[0]
+    const before =
+      first && first.hardLimit.length === 0
+        ? `（一開始是${first.windows.map((w) => (w === 'fiveHour' ? '5 小時' : '每週')).join('、')}額度剩 ${quota?.pauseAtPercent ?? 20}% 以下暫停，之後收到已達上限）`
+        : ''
+    return (
+      `${hard.map(quotaWindowLabel).join('、')}已達上限，所有 agent 已暫停${before}。` +
+      (resets ? `重置時間：${resets}。` : '') +
+      '重置後按「恢復」才會繼續。'
+    )
   }
   const names = p.windows.map((w) => (w === 'fiveHour' ? '5 小時' : '每週')).join('、')
   return `${names || ''}額度剩 ${quota?.pauseAtPercent ?? 20}% 以下，所有 agent 已暫停。額度回升後按「恢復」才會繼續。`

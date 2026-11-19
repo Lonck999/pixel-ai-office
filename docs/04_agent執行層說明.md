@@ -149,7 +149,9 @@ SDK 0.3.327 的型別（`node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts` �
 - **還沒有任何資料**（第一次跑 claude 之前）：照常開工、不暫停；畫面顯示「還沒有額度資料（跑過一次才會知道）」，來源標「未知」
 - **只有 claude 模式的事件算數**：fake 模式的工作送 `rate_limit` 事件不會改真的額度
 - 收到事件就馬上檢查（不用等輪詢）；同一件工作裡收到 12% 的事件，這件工作本身也會被暫停
-- 限制：數字是「上一次 claude 工作回報的」，不是即時查詢；平台外（例如使用者自己的 Claude Code）用掉的額度要等下一次 claude 工作回報才會反映。暫停後才收到的 `rejected` 不會改寫暫停原因（畫面的額度條會顯示「已達上限」）
+- 限制：數字是「上一次 claude 工作回報的」，不是即時查詢；平台外（例如使用者自己的 Claude Code）用掉的額度要等下一次 claude 工作回報才會反映。~~暫停後才收到的 `rejected` 不會改寫暫停原因~~（已改，見下一點）
+- **暫停中才收到 `rejected`**（分支 `fix/live-company-quota-audit`）：例如先因每週剩 12% 暫停（「額度不足」），之後 SDK 回報 `rejected` → 暫停紀錄改成「額度已達上限（…），全部暫停，每週額度 11/19 18:00（台灣時間）重置，等使用者恢復」：`hardLimit`、`windows` 合併、`snapshot` 換新、多了 `updatedAt`；**原本的原因放進 `history`**（`{ at, reason, windows, hardLimit }`，舊的在前）；`at`（開始暫停的時間）與 `interruptedRunIds` 不變；再發一次 `quota.paused`（畫面橫幅與 Telegram 換成「已達上限」）。同樣的 `rejected` 再來不會再改、不會再發。存在 `state.json`，重開還在
+- **用詞**：暫停原因有已達上限的額度（`hardLimit` 不是空的）時，暫停原因、大樓總覽橫幅（標題「額度已達上限，已全部暫停」＋「重置時間：每週額度 11/19 18:00（台灣時間）」）、Telegram（「⏸ 額度已達上限，所有 agent 已暫停」＋重置時間；原因更新時是「⏸ 額度已達上限（暫停原因更新），所有 agent 仍暫停中」＋原本的原因）都寫「已達上限」；只有因 % 暫停才寫「額度不足」。重置時間從暫停時的額度快照取（`quotaPauseResets`／`quotaResetsText`，shared），不知道就不寫
 
 設定 `PAO_QUOTA_PROVIDER`：`auto`（**預設**）＝ `PAO_AGENT_MODE=claude` 用 `claude-events`、其他用 `fake`；也可以明確設 `claude-events` 或 `fake`。啟動紀錄寫 `quotaProvider: "claude-events（設定 auto）"`。
 
