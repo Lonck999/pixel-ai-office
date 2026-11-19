@@ -3,7 +3,7 @@ import type { PlatformEvent } from '@pixel-ai-office/shared'
 import * as api from '@/api/office'
 import { AGENT_STREAM_URL } from '@/api/agents'
 import { CASE_EVENT_TYPES } from '@/api/cases'
-import { applySnapshot, emptyFeed, hasUnknownRuns, reduceFeed } from './officeFeed'
+import { applySnapshot, emptyFeed, hasUnknownRuns, reduceFeed, unknownRuns } from './officeFeed'
 import type { OfficeFeedState } from './officeFeed'
 
 /** 辦公室畫面聽的 SSE 事件 */
@@ -23,6 +23,8 @@ export function useOfficeFeed(companyId: string) {
   const error = ref<string | null>(null)
   let source: EventSource | null = null
   let caseTimer: ReturnType<typeof setTimeout> | null = null
+  /** 查過案件仍對不上的 run（直接派的工作不屬於任何案件），不再為它重抓 */
+  const checkedRuns = new Set<string>()
 
   async function snapshot(): Promise<void> {
     try {
@@ -48,7 +50,11 @@ export function useOfficeFeed(companyId: string) {
     caseTimer = setTimeout(async () => {
       caseTimer = null
       try {
-        state.value = applySnapshot(state.value, { cases: await api.listLiveCases(companyId) })
+        // 先等資料回來再讀 state.value（否則等待期間收到的事件會被舊狀態蓋掉）
+        const pending = unknownRuns(state.value, checkedRuns)
+        const cases = await api.listLiveCases(companyId)
+        state.value = applySnapshot(state.value, { cases })
+        for (const r of pending) if (!state.value.runs[r]) checkedRuns.add(r)
       } catch {
         // 下次再試
       }
@@ -57,7 +63,10 @@ export function useOfficeFeed(companyId: string) {
 
   function apply(e: PlatformEvent): void {
     state.value = reduceFeed(state.value, e)
-    if ((e.type === 'agent.status' || e.type === 'case.updated') && hasUnknownRuns(state.value)) {
+    if (
+      (e.type === 'agent.status' || e.type === 'case.updated') &&
+      hasUnknownRuns(state.value, checkedRuns)
+    ) {
       scheduleCases()
     }
   }

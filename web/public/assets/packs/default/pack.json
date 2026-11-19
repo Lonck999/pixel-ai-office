@@ -8,12 +8,12 @@
     "body": "metrocity/character-model.png",
     "shadow": "metrocity/shadow.png",
     "hairs": "metrocity/hairs.png",
-    "outfit1": "metrocity/outfit1.png",
     "outfit2": "metrocity/outfit2.png",
-    "outfit3": "metrocity/outfit3.png",
     "outfit4": "metrocity/outfit4.png",
     "outfit5": "metrocity/outfit5.png",
     "outfit6": "metrocity/outfit6.png",
+    "suit": "metrocity/suit.png",
+    "suit1": "metrocity/suit1.png",
     "kenney": "kenney/roguelike-indoor.png",
     "tiles": "original/tiles.png",
     "monitor": "original/monitor.png",
@@ -99,12 +99,16 @@
       {
         "id": "outfit",
         "variants": [
-          { "image": "outfit1", "row": 0 },
-          { "image": "outfit2", "row": 0 },
-          { "image": "outfit3", "row": 0 },
+          { "image": "suit", "row": 2 },
+          { "image": "suit1", "row": 0 },
+          { "image": "suit1", "row": 2 },
           { "image": "outfit4", "row": 0 },
+          { "image": "suit1", "row": 1 },
           { "image": "outfit5", "row": 0 },
-          { "image": "outfit6", "row": 0 }
+          { "image": "suit1", "row": 3 },
+          { "image": "outfit6", "row": 0 },
+          { "image": "suit1", "row": 4 },
+          { "image": "outfit2", "row": 0 }
         ]
       },
       {

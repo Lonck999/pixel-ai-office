@@ -226,7 +226,16 @@ export function openQuestionsFor(state: OfficeFeedState, agentId: string): CaseQ
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
 }
 
-/** run 是否還沒對應到案件（要不要重抓案件） */
-export function hasUnknownRuns(state: OfficeFeedState): boolean {
-  return Object.values(state.agents).some((a) => a.runId && !state.runs[a.runId])
+/** 還沒對應到案件的 run（要不要重抓案件）；checked 是已經查過、確定不屬於任何案件的 */
+export function unknownRuns(
+  state: OfficeFeedState,
+  checked: ReadonlySet<string> = new Set(),
+): string[] {
+  return Object.values(state.agents)
+    .map((a) => a.runId)
+    .filter((r): r is string => !!r && !state.runs[r] && !checked.has(r))
+}
+
+export function hasUnknownRuns(state: OfficeFeedState, checked?: ReadonlySet<string>): boolean {
+  return unknownRuns(state, checked).length > 0
 }

@@ -146,6 +146,7 @@ describe('officeFeed reducer', () => {
   it('從案件快照與時間軸知道 agent 在做哪個案件、哪個工作項目', () => {
     let s = reduceFeed(emptyFeed('acme'), statusEv(agent({ state: 'running', runId: 'run-9' })))
     expect(hasUnknownRuns(s)).toBe(true)
+    expect(hasUnknownRuns(s, new Set(['run-9']))).toBe(false)
     s = applySnapshot(s, {
       cases: [
         {

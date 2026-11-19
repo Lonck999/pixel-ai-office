@@ -206,13 +206,11 @@ defineExpose({ world: () => world })
   min-height: 200px;
   overflow: auto;
   background: #23252f;
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
 }
+/* 置中用 margin:auto（不用 flex 置中：畫面比容器寬時左邊會被切掉、捲不到） */
 canvas {
   display: block;
+  margin: 0 auto;
   image-rendering: pixelated;
-  flex: none;
 }
 </style>

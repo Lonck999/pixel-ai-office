@@ -108,8 +108,9 @@ watch(selectedId, async (id) => {
   try {
     const events = await officeApi.runEvents(runId)
     feed.state.value = mergeRunEvents(feed.state.value, id, runId, events)
-  } catch {
+  } catch (err) {
     // 抓不到就只顯示即時收到的
+    console.warn('補抓事件失敗', err)
   }
 })
 
