@@ -281,3 +281,58 @@ describe('部門設定：工具權限與工作說明（#65）', () => {
     expect(messages(r).join()).toContain('工具權限設定 id「pm」重複')
   })
 })
+
+describe('#69 假 agent：技能草稿與引用其他公司的報告', () => {
+  const spec = (over: Partial<FakeResultSpec>): FakeResultSpec => ({
+    decision: 'pass',
+    departmentName: '技能',
+    formatId: 'skill',
+    formatName: '技能',
+    sections: [],
+    ...over,
+  })
+
+  it('技能部門交出的是草稿（審查、驗證 pending，不在技能庫），外來的要等使用者點頭', () => {
+    const d = composeFakeDeliverable(
+      spec({
+        skill: {
+          id: 'excel-export',
+          origin: 'external',
+          sourceUrl: 'https://example.com/x',
+          license: 'MIT',
+        },
+      }),
+    )
+    expect(checkDeliverableDetails(d)).toEqual([])
+    expect(d.details).toMatchObject({
+      skillId: 'excel-export',
+      origin: 'external',
+      license: 'MIT',
+      review: 'pending',
+      verification: 'pending',
+      userApproval: 'pending',
+      inLibrary: false,
+    })
+    const internal = composeFakeDeliverable(spec({}))
+    expect(checkDeliverableDetails(internal)).toEqual([])
+    expect(internal.details).toMatchObject({ origin: 'internal', userApproval: 'not-needed', inLibrary: false })
+  })
+
+  it('reusedReports 照劇本放進研究報告；過期沒重新查證，交付格式本身就擋', () => {
+    const r = spec({ formatId: 'research-report', departmentName: '資料蒐集', agentSkill: 'tech-research' })
+    const ok = composeFakeDeliverable({
+      ...r,
+      reusedReports: [
+        { companyId: 'alpha', ref: 'research:alpha-0001', kind: 'tech', reportDate: '2026-11-01', usedAt: '2026-11-19', rechecked: false },
+      ],
+    })
+    expect(checkDeliverableDetails(ok)).toEqual([])
+    const old = composeFakeDeliverable({
+      ...r,
+      reusedReports: [
+        { companyId: 'alpha', ref: 'research:alpha-0001', kind: 'tech', reportDate: '2026-10-01', usedAt: '2026-11-19', rechecked: false },
+      ],
+    })
+    expect(checkDeliverableDetails(old).map((i) => i.message).join()).toContain('30 天')
+  })
+})
