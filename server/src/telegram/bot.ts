@@ -55,6 +55,8 @@ export type TelegramFlowActions = Pick<
   | 'returnClose'
   | 'approveChange'
   | 'declineChange'
+  | 'approveSkill'
+  | 'rejectSkill'
 >
 
 export type TelegramLog = (level: 'info' | 'warn' | 'error', message: string, data?: object) => void
@@ -569,6 +571,15 @@ export class TelegramBot {
           else await this.o.engine.declineChange(item.changeRequestId, {})
           return this.answerCallback(cq, action === 'ca' ? '已同意變更' : '已不同意變更')
         }
+        case 'sa':
+        case 'sj': {
+          const g = c.gates.find((x) => x.id === item.id)
+          if (!g || g.kind !== 'skill' || !g.skillId) return this.answerCallback(cq, '找不到技能')
+          const body = g.skillVersion ? { version: g.skillVersion } : {}
+          if (action === 'sa') await this.o.engine.approveSkill(g.skillId, body)
+          else await this.o.engine.rejectSkill(g.skillId, body)
+          return this.answerCallback(cq, action === 'sa' ? '已同意技能' : '已不同意技能')
+        }
         case 'ce':
           await this.o.engine.approveClose(c.id)
           return this.answerCallback(cq, '已結案')
@@ -778,6 +789,7 @@ const GATE_LABEL: Record<string, string> = {
   plan: '規劃書確認',
   close: '結案確認',
   change: '需求變更確認',
+  skill: '外來技能確認',
 }
 
 function questionResult(q: CaseQuestion): string {
@@ -799,6 +811,10 @@ function gateResult(g: CaseGate, c: FlowCase | null): string {
   if (g.kind === 'change') {
     if (g.status === 'approved') return '已同意需求變更'
     if (g.status === 'returned') return '不同意需求變更，維持原本的需求'
+  }
+  if (g.kind === 'skill') {
+    if (g.status === 'approved') return '已同意，放進技能庫'
+    if (g.status === 'returned') return '不同意，不放進技能庫'
   }
   if (g.kind === 'close') {
     if (g.status === 'approved') return c?.status === 'closed' ? '已結案' : '已點頭結案'

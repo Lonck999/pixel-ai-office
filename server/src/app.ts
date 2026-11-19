@@ -15,6 +15,8 @@ import { registerAgentRoutes } from './agents/routes.ts'
 import type { AgentRoutesOptions } from './agents/routes.ts'
 import { registerFlowRoutes } from './flow/routes.ts'
 import type { FlowRoutesOptions } from './flow/routes.ts'
+import { registerLibraryRoutes } from './library/routes.ts'
+import type { LibraryRoutesOptions } from './library/routes.ts'
 
 export interface AppOptions {
   service: CompanyService
@@ -25,6 +27,8 @@ export interface AppOptions {
   agents?: AgentRoutesOptions
   /** 流程引擎（#64）；不給就不註冊案件相關 API */
   flow?: FlowRoutesOptions
+  /** 技能庫、研究報告、文件、工作紀錄、用量（#69）；不給就不註冊 */
+  library?: LibraryRoutesOptions
   /** Telegram 機器人（#68）狀態；不給就不註冊 */
   telegram?: { status: () => object }
 }
@@ -118,6 +122,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
 
   if (options.agents) registerAgentRoutes(app, options.agents)
   if (options.flow) registerFlowRoutes(app, options.flow)
+  if (options.library) registerLibraryRoutes(app, options.library)
   if (options.telegram) {
     const tg = options.telegram
     // 機器人狀態（有沒有開、最後一次收訊息、最後的錯誤；不含 token）

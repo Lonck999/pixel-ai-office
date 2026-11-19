@@ -91,6 +91,8 @@ describe('Telegram 訊息格式', () => {
       comment: null,
       auto: false,
       changeRequestId: null,
+      skillId: null,
+      skillVersion: null,
       detail: null,
       createdAt: '2026-11-26T01:00:00.000Z',
       resolvedAt: null,
@@ -112,6 +114,15 @@ describe('Telegram 訊息格式', () => {
     const close = formatGate({ ...base, kind: 'close', options: [] }, ctx)
     expect(close.keyboard!.inline_keyboard.flat().map((b) => b.text)).toEqual(['結案', '還不結案'])
     expect(close.text).toContain('網頁：http://127.0.0.1:5999/cases')
+    const skill = formatGate(
+      { ...base, kind: 'skill', options: [], skillId: 'excel-export', skillVersion: '1.0.0' },
+      ctx,
+    )
+    expect(skill.text).toContain('外來技能等你點頭')
+    expect(skill.keyboard!.inline_keyboard.flat().map((b) => b.callback_data)).toEqual([
+      'sa:7',
+      'sj:7',
+    ])
   })
 
   it('超過 4096 字照行切（單行太長硬切，不切斷 emoji）；處理結果加在最後也不超過上限', () => {

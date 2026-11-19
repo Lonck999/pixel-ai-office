@@ -272,10 +272,14 @@ export const designDetailsSchema = z
 export const skillDetailsSchema = z
   .object({
     skillId: idSchema,
+    /** 技能名稱（給人看；沒寫就用 skillId） */
+    name: z.string().trim().min(1).max(200).optional(),
     /** internal = 自己寫的；external = 從外面找來的（要使用者點頭） */
     origin: z.enum(['internal', 'external']),
     /** 外來技能的來源網址 */
     sourceUrl: httpUrl.nullable().default(null),
+    /** 授權（外來技能要寫；查不到寫 null，使用者點頭時會看到「授權不明」） */
+    license: z.string().trim().min(1).max(200).nullable().default(null),
     version: nonEmpty(50),
     updatedAt: day,
     whenToUse: nonEmpty(),
@@ -722,8 +726,10 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
   },
   skill: {
     skillId: 'pixel-animation',
+    name: '像素角色走路動畫',
     origin: 'internal',
     sourceUrl: null,
+    license: null,
     version: '1.0.0',
     updatedAt: '2026-11-18',
     whenToUse: '要做像素角色走路動畫時',

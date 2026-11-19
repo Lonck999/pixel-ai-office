@@ -1,5 +1,5 @@
 import { mkdir, stat } from 'node:fs/promises'
-import { basename, resolve } from 'node:path'
+import { basename, posix, relative, resolve, isAbsolute } from 'node:path'
 import type { ContainerState } from '@pixel-ai-office/shared'
 import { CONTAINER_STATES } from '@pixel-ai-office/shared'
 import type { DockerSettings } from '../config.ts'
@@ -57,6 +57,73 @@ export function parseMountArg(value: string): MountSpec {
 
 function hasClaudeSegment(p: string): boolean {
   return p.split(/[\\/]+/).some((seg) => seg.toLowerCase() === '.claude')
+}
+
+/** 共用技能庫的掛載設定（#69）：只能把「已放進技能庫」的資料夾唯讀掛到固定位置 */
+export interface SkillsMount {
+  /** 主機上的 skills/published（只有已放進技能庫的版本） */
+  dir: string
+  /** 主機上整個技能庫資料夾 skills/（草稿也在這裡，絕對不能掛進容器） */
+  root: string
+  /** 容器裡的位置（例如 /opt/skills） */
+  target: string
+}
+
+function samePath(a: string, b: string): boolean {
+  const x = resolve(a)
+  const y = resolve(b)
+  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y
+}
+
+/** child 是不是 parent 本身或在它裡面（主機路徑） */
+function isInside(child: string, parent: string): boolean {
+  const rel = relative(resolve(parent), resolve(child))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+function posixTarget(t: string): string {
+  return posix.normalize(t.replace(/\\/g, '/')).replace(/\/+$/, '') || '/'
+}
+
+/**
+ * 共用技能庫掛載的規則（#69，跟 .claude 的規則一起檢查）：
+ * - 容器裡 /opt/skills（或它底下）只能有一個掛載：bind、唯讀、來源剛好是 skills/published
+ * - 任何 bind 掛載的來源都不能是技能庫資料夾 skills/ 本身或裡面的其他地方（草稿、紀錄）、
+ *   也不能是包含它的上層資料夾（例如整個平台資料目錄）——那樣容器就寫得到技能庫
+ */
+export function assertSafeSkillsMounts(args: readonly string[], skills: SkillsMount | null): void {
+  let count = 0
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i] ?? ''
+    let value: string | undefined
+    if (flag === '--mount') value = args[i + 1]
+    else if (flag.startsWith('--mount=')) value = flag.slice('--mount='.length)
+    if (value === undefined) continue
+    const m = parseMountArg(value)
+    const target = posixTarget(m.target)
+    const skillsTarget = skills ? posixTarget(skills.target) : '/opt/skills'
+    const touchesTarget = target === skillsTarget || target.startsWith(`${skillsTarget}/`)
+    const bind = m.type === 'bind'
+    const touchesSource =
+      bind &&
+      skills !== null &&
+      m.source !== '' &&
+      (isInside(m.source, skills.root) || isInside(skills.root, m.source))
+    if (!touchesTarget && !touchesSource) continue
+    const ok =
+      skills !== null &&
+      bind &&
+      m.readonly &&
+      samePath(m.source, skills.dir) &&
+      target === skillsTarget
+    if (!ok) {
+      throw new MountSecurityError(
+        `不允許的掛載「${value}」：共用技能庫只能把 skills/published 以唯讀方式掛到 ${skillsTarget}，不能掛整個技能庫或可寫`,
+      )
+    }
+    count++
+    if (count > 1) throw new MountSecurityError('共用技能庫只能掛一次')
+  }
 }
 
 /**
@@ -181,8 +248,17 @@ export class DockerManager {
         `type=bind,source=${resolve(s.credentialsFile)},target=${s.containerHome}/.claude/${CREDENTIALS_FILENAME},readonly`,
       )
     }
+    if (s.skills) {
+      // 共用技能庫（#69）：只有已放進技能庫的版本，唯讀
+      assertSafeHostPath(s.skills.dir, '技能庫')
+      args.push(
+        '--mount',
+        `type=bind,source=${resolve(s.skills.dir)},target=${s.skills.target},readonly`,
+      )
+    }
     args.push('--workdir', s.containerWorkspace, '--init', s.image)
     assertSafeMounts(args, s.credentialsFile)
+    assertSafeSkillsMounts(args, s.skills ?? null)
     return args
   }
 
@@ -224,6 +300,7 @@ export class DockerManager {
     const args = this.buildCreateArgs(target)
     await this.checkCredentialsFile()
     await mkdir(target.workspaceDir, { recursive: true })
+    if (this.settings.skills) await mkdir(this.settings.skills.dir, { recursive: true })
     await this.exec('檢查映像檔', ['image', 'inspect', '--format', '{{.Id}}', this.settings.image])
     await this.exec('建立 volume', [
       'volume',

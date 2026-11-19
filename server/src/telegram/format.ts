@@ -174,6 +174,17 @@ export function formatGate(
     lines.push('')
     lines.push('同意就照新版需求重做受影響的部分；不同意就維持原本的需求。')
     rows.push([button('同意', `ca:${ctx.ref}`), button('不同意', `cd:${ctx.ref}`)])
+  } else if (g.kind === 'skill') {
+    lines.push(`🧩 外來技能等你點頭【#${ctx.ref}】`)
+    header(lines, ctx, dept)
+    lines.push('')
+    lines.push(
+      `技能：${cleanText(g.skillId ?? '?')}${g.skillVersion ? `（${cleanText(g.skillVersion)}）` : ''}`,
+    )
+    if (g.detail) lines.push(cleanText(g.detail))
+    lines.push('')
+    lines.push('同意就放進全大樓共用技能庫；不同意就不放。來源與授權請到網頁的技能頁看。')
+    rows.push([button('同意', `sa:${ctx.ref}`), button('不同意', `sj:${ctx.ref}`)])
   } else {
     lines.push(`✅ 完成報告等你點頭結案【#${ctx.ref}】`)
     header(lines, ctx, dept)

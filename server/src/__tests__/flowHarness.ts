@@ -29,6 +29,8 @@ import { CaseStore } from '../flow/caseStore.ts'
 import type { FlowCompanyConfig, FlowDirectory } from '../flow/flowDirectory.ts'
 import { FlowEngine } from '../flow/flowEngine.ts'
 import type { FlowEngineSettings } from '../flow/flowEngine.ts'
+import { attachLibrary, createLibrary } from '../library/index.ts'
+import type { LibraryAttached, LibraryCore } from '../library/index.ts'
 import { FakeLauncher } from './fakeAgents.ts'
 import type { FakeHandle } from './fakeAgents.ts'
 
@@ -65,6 +67,14 @@ export function play(h: FakeHandle, spec: LaunchSpec): void {
   const fake = spec.job.fake
   h.emit({ type: 'tool.started', toolUseId: 't1', tool: 'Read', kind: 'reading', detail: '交接單' })
   h.emit({ type: 'tool.finished', toolUseId: 't1', tool: 'Read', ok: true, durationMs: 1 })
+  h.emit({
+    type: 'usage',
+    inputTokens: 1000,
+    outputTokens: 200,
+    cacheReadTokens: 5000,
+    cacheCreationTokens: 100,
+    costUsd: 0,
+  })
   const d = fake?.result ? composeFakeDeliverable(fake.result) : null
   if (d) h.emit({ type: 'deliverable', deliverable: d })
   if (d?.decision === 'question' || fake?.outcome === 'needs-user-input') {
@@ -167,6 +177,9 @@ export interface Harness {
   manager: AgentRunManager
   engine: FlowEngine
   events: PlatformEvent[]
+  /** #69：技能庫、研究索引、文件、平台設定（createHarness 的 library: true 才有） */
+  library: LibraryCore
+  attached: LibraryAttached
   /** 重新開一次 manager＋engine（模擬平台重新啟動），資料目錄不變 */
   restart(launcher?: ScriptedLauncher): Promise<void>
   close(): Promise<void>
@@ -175,6 +188,7 @@ export interface Harness {
 export async function createHarness(
   settings: Partial<FlowEngineSettings> = {},
   tmpDir?: string,
+  opts: { library?: boolean } = {},
 ): Promise<Harness> {
   const tmp = tmpDir ?? (await mkdtemp(join(tmpdir(), 'pao-flow-')))
   const clock = new Clock()
@@ -206,6 +220,16 @@ export async function createHarness(
       },
       now: clock.now,
     })
+    const library = opts.library
+      ? createLibrary({
+          dataDir: tmp,
+          bus,
+          workspaceDirOf: (id) => join(tmp, 'companies', id, 'workspace'),
+          now: clock.now,
+          onWarn: (m) => console.warn(`[library] ${m}`),
+        })
+      : null
+    if (library) await library.init()
     // 跟 index.ts 一樣：先建立流程引擎（聽事件），再啟動 agent 執行層，最後載入案件
     const engine = new FlowEngine({
       manager,
@@ -214,21 +238,46 @@ export async function createHarness(
       store: new CaseStore(tmp, (m) => console.warn(`[cases] ${m}`)),
       settings: { ...DEFAULT_FLOW_SETTINGS, ...settings },
       now: clock.now,
+      ...(library
+        ? { skills: library.skills, research: library.research, documents: library.documents }
+        : {}),
     })
+    const runtime = new RuntimeStore(tmp, (m) => console.warn(`[runtime] ${m}`))
+    const attached = library
+      ? attachLibrary(library, {
+          dataDir: tmp,
+          bus,
+          engine,
+          manager,
+          runtime,
+          companyName: (id) => companies.configs.get(id)?.company.name ?? null,
+          now: clock.now,
+        })
+      : null
+    if (attached) await attached.usage.init()
     await manager.init({ startPolling: false })
     await engine.init()
-    Object.assign(h, { bus, launcher, manager, engine })
+    Object.assign(h, { bus, launcher, manager, engine, library, attached })
   }
 
   await start(new ScriptedLauncher())
+  const closeLibrary = async () => {
+    if (h.library) await h.library.flush()
+    if (h.attached) {
+      h.attached.unsubscribe()
+      await h.attached.usage.flush()
+    }
+  }
   h.restart = async (launcher = new ScriptedLauncher()) => {
     await h.engine.close()
     await h.manager.close()
+    await closeLibrary()
     await start(launcher)
   }
   h.close = async () => {
     await h.engine.close()
     await h.manager.close()
+    await closeLibrary()
     if (!process.env.PAO_KEEP_TMP) await rm(tmp, { recursive: true, force: true })
   }
   return h
