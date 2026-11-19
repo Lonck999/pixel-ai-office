@@ -132,7 +132,10 @@ onMounted(async () => {
         </div>
         <template v-if="current()">
           <p class="sub">
-            工作區檔案：<code v-for="f in current()!.workspaceFiles" :key="f">{{ f }} </code>
+            工作區檔案：
+            <span v-for="(f, i) in current()!.workspaceFiles" :key="f"
+              ><span v-if="i > 0">、</span><code>{{ f }}</code></span
+            >
           </p>
           <!-- eslint-disable-next-line vue/no-v-html -- 後端轉好並跳脫、前端再用 DOMPurify 過濾 -->
           <article

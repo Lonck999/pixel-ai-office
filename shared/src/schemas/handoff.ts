@@ -193,6 +193,7 @@ export const fakeSkillSpecSchema = z
     version: z.string().trim().min(1).max(50).optional(),
     whenToUse: z.string().trim().min(1).max(4000).optional(),
     steps: z.array(z.string().trim().min(1).max(4000)).min(1).max(50).optional(),
+    cautions: z.array(z.string().trim().min(1).max(4000)).max(50).optional(),
   })
   .strict()
 export type FakeSkillSpec = z.infer<typeof fakeSkillSpecSchema>
@@ -400,6 +401,7 @@ export function composeFakeDetails(
         d.version = sk.version ?? '1.0.0'
         if (sk.whenToUse) d.whenToUse = sk.whenToUse
         if (sk.steps) d.steps = sk.steps
+        d.cautions = sk.cautions ?? ['照來源文件標示的版本與授權使用（假 agent 範例）']
       }
       d.review = 'pending'
       d.verification = 'pending'
@@ -448,6 +450,7 @@ export function composeFakeDetails(
     case 'handover-doc': {
       const d = ex('handover-doc')
       for (const x of d.agentDoc.decisions) x.date = today
+      d.agentDoc.status = `（假 agent 範例）${item}：收到的交付已整理進交接文件`
       d.userSummary = `（假 agent）${item}已經更新到文件。`
       return d
     }

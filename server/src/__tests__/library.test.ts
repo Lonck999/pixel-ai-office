@@ -259,6 +259,12 @@ describe('文件部門的文件', () => {
     )
     expect(html).toContain('href="docs/a.md"')
     expect(html).toContain('<strong>粗體</strong>')
+    // SKILL.md 開頭的 front matter 顯示成程式碼區塊，不是標題
+    const fm = renderMarkdownSafe('---\nname: x\ntitle: "<b>t</b>"\n---\n\n# 技能')
+    expect(fm).toContain('<pre><code class="language-yaml">name: x')
+    expect(fm).not.toContain('<hr>')
+    expect(fm).not.toContain('<b>')
+    expect(fm).toContain('<h1>技能</h1>')
 
     const tmp = await mkdtemp(join(tmpdir(), 'pao-docs-'))
     tmps.push(tmp)

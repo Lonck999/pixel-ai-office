@@ -24,6 +24,8 @@ function fail(err: unknown): void {
 }
 
 async function load(): Promise<void> {
+  // 版本內容在放進技能庫時會加上審查紀錄：重新整理就重新抓
+  versionHtml.value = {}
   try {
     const r = await api.listSkills()
     skills.value = r.skills

@@ -40,6 +40,13 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   return defaultLinkOpen(tokens, idx, options, env, self)
 }
 
+/** 開頭的 front matter（--- … ---，例如 SKILL.md）顯示成 yaml 程式碼區塊，不要被當成標題 */
+function fenceFrontMatter(source: string): string {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(source)
+  if (!m) return source
+  return `\`\`\`yaml\n${m[1]}\n\`\`\`\n${source.slice(m[0].length)}`
+}
+
 export function renderMarkdownSafe(source: string): string {
-  return md.render(source)
+  return md.render(fenceFrontMatter(source))
 }
