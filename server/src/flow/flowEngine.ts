@@ -75,6 +75,7 @@ import type { DocumentStore } from '../library/documentStore.ts'
 import type { ResearchIndex } from '../library/researchIndex.ts'
 import { SkillLibraryError } from '../library/skillLibrary.ts'
 import type { SkillLibrary } from '../library/skillLibrary.ts'
+import type { WorkspaceGitApi } from './workspaceGit.ts'
 
 /**
  * 流程引擎（#64）：照各公司的 flows.json＋departments.json 推動案件。
@@ -117,6 +118,11 @@ export interface FlowEngineOptions {
   research?: ResearchIndex
   /** 文件部門的文件（#69）：交接文件＋白話摘要存檔、寫進公司工作區 docs/ */
   documents?: DocumentStore
+  /**
+   * 公司工作區的 git（#70 第二次試跑）：有給才①每個開發工作項目一個 git worktree、
+   * ②交付後把 docs/、verification/ commit 起來、③審查通過前確認工作分支真的合併進 main
+   */
+  git?: WorkspaceGitApi
 }
 
 const TERMINAL_RUN = new Set<AgentRun['status']>([
@@ -633,6 +639,7 @@ export class FlowEngine {
       }
       this.o.bus.publish({ type: 'gate.resolved', gate: { ...gate } })
       this.note(c, 'case.closed', '你點頭了，案件結案', { gateId: gate.id, handoffId: h.id })
+      for (const w of c.workItems) this.releaseWorktree(c, w, '案件結案')
       return c
     })
   }
@@ -742,6 +749,7 @@ export class FlowEngine {
       c.status = 'cancelled'
       c.closedAt = this.iso()
       this.note(c, 'case.cancelled', '案件已取消')
+      for (const w of c.workItems) this.releaseWorktree(c, w, '案件取消')
       return c
     })
   }
@@ -1082,6 +1090,7 @@ export class FlowEngine {
     if (run.status === 'waiting_user') return this.onQuestion(c, cfg, step, run, d)
     if (run.status === 'succeeded') {
       if (!d) {
+        if (this.retryFormat(c, cfg, step, run)) return
         return this.onFailure(
           c,
           cfg,
@@ -1090,7 +1099,7 @@ export class FlowEngine {
           `沒有交出規定格式的交付內容${run.summary?.startsWith('沒有有效的交付') ? `（${run.summary}）` : ''}`,
         )
       }
-      return this.onDeliverable(c, cfg, step, run, d)
+      return await this.onDeliverable(c, cfg, step, run, d)
     }
     return this.onFailure(
       c,
@@ -1195,13 +1204,44 @@ export class FlowEngine {
     })
   }
 
-  private onDeliverable(
+  /**
+   * 交付格式不對（runner 回報「沒有有效的交付」）：第一次由平台帶著錯誤原因自動重做（全新對話），
+   * 不用使用者回答「請照規定重做」；同一步第二次還不對才問使用者（#70 第二次試跑）
+   */
+  private retryFormat(c: FlowCase, cfg: FlowCompanyConfig, step: FlowStep, run: AgentRun): boolean {
+    const summary = run.summary ?? ''
+    if (!isOpen(c) || !summary.startsWith('沒有有效的交付') || step.formatRetries >= 1) return false
+    step.formatRetries += 1
+    const h = this.addHandoff(c, {
+      kind: 'reject',
+      from: PLATFORM,
+      to: this.stepParty(step),
+      decision: 'reject',
+      done: '平台檢查你上一次的交付格式，不合格；請照錯誤原因修正，重新交出（只要改交付內容，已經做好的工作不用重做）',
+      rejectReason: summary.slice(0, 4000),
+      workItemId: step.workItemId,
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    step.inputHandoffIds.push(h.id)
+    step.status = 'pending'
+    step.updatedAt = this.iso()
+    this.note(
+      c,
+      'step.format-retry',
+      `「${this.deptName(cfg, step.departmentId)}」的交付格式不對，平台自動請它重做一次：${summary.slice(0, 300)}`,
+      { stepId: step.id, runId: run.id, handoffId: h.id },
+    )
+    return true
+  }
+
+  private async onDeliverable(
     c: FlowCase,
     cfg: FlowCompanyConfig,
     step: FlowStep,
     run: AgentRun,
     d: Deliverable,
-  ): void {
+  ): Promise<void> {
     // 引用其他公司的研究報告：要對得上共用研究索引（#69），對不上就當成沒有交出合格的交付
     if (d.decision !== 'question' && d.formatId === 'research-report' && this.o.research) {
       const r = parseDetails('research-report', d.details)
@@ -1216,8 +1256,224 @@ export class FlowEngine {
         )
       }
     }
+    // 審查通過：平台確認工作分支真的合併進 main，沒有就退回審查重做（算一次退件）
+    if (await this.rejectUnmerged(c, cfg, step, run, d)) return
+    // 文件與驗證結果進版控：這次工作目錄裡的 docs/、verification/ 由平台 commit
+    await this.commitOutputs(c, cfg, step, run, d)
     this.handleDeliverable(c, cfg, step, run, d)
     this.afterDeliverable(c, cfg, step, run, d)
+  }
+
+  /* ───────── 公司工作區的 git（#70 第二次試跑） ───────── */
+
+  /** 這一步要不要在工作項目自己的 worktree 做：圖 2 主線上有工作項目、不是負責合併的部門 */
+  private usesWorktree(dept: DepartmentConfig, s: FlowStep): boolean {
+    return !!this.o.git && s.kind === 'main' && !!s.workItemId && !dept.permissions.canMerge
+  }
+
+  /** 這一步是不是「審查通過要合併」：負責合併的部門在圖 2 主線上交出 pass，工作項目有 worktree */
+  private mergeTarget(
+    c: FlowCase,
+    dept: DepartmentConfig | undefined,
+    s: FlowStep,
+  ): WorkItem | undefined {
+    if (!this.o.git || !dept?.permissions.canMerge || s.kind !== 'main' || !s.workItemId) return
+    const item = c.workItems.find((w) => w.id === s.workItemId)
+    return item?.worktree ? item : undefined
+  }
+
+  private async rejectUnmerged(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): Promise<boolean> {
+    if (d.decision !== 'pass') return false
+    const dept = findDepartment(cfg.departments, step.departmentId)
+    const item = this.mergeTarget(c, dept, step)
+    if (!item?.worktree || !this.o.git) return false
+    const flow = step.flowId ? findFlow(cfg.flows, step.flowId) : undefined
+    const node = flow && step.nodeId ? findNode(flow, step.nodeId) : undefined
+    const check = await this.o.git.checkMerged(c.companyId, item.worktree)
+    if (check.merged) {
+      item.mergedCommit = check.commit
+      item.updatedAt = this.iso()
+      this.note(
+        c,
+        'work-item.merged',
+        `平台確認工作項目「${item.title}」的分支已合併進 main：${check.reason}`,
+        { stepId: step.id, runId: run.id },
+      )
+      return false
+    }
+    if (!flow || node?.type !== 'department') return false
+    const branch = item.worktree.branch
+    const reason = `審查交了「通過」，但${check.reason}。請在主線工作樹（${this.o.git.pathOf(null)}，一直在 main 上）執行 git merge --no-ff ${branch}，再交一次；合併有衝突就 decision=reject 退回開發`
+    const h = this.addHandoff(c, {
+      kind: 'reject',
+      from: PLATFORM,
+      to: this.nodeParty(node),
+      decision: 'reject',
+      done: '平台檢查審查通過的工作分支有沒有合併進 main：沒有',
+      rejectReason: reason,
+      workItemId: step.workItemId,
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    step.status = 'done'
+    this.note(c, 'merge.missing', `「${this.deptName(cfg, step.departmentId)}」${reason}`, {
+      stepId: step.id,
+      runId: run.id,
+      handoffId: h.id,
+    })
+    const again = this.sendBack(c, cfg, flow, node, step.workItemId, h, reason)
+    // 重做的審查也要看到原本收到的交接單（驗證報告等）
+    again.inputHandoffIds = [
+      ...step.inputHandoffIds.filter((id) => id !== h.id),
+      ...again.inputHandoffIds,
+    ]
+    return true
+  }
+
+  private async commitOutputs(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): Promise<void> {
+    const git = this.o.git
+    if (!git || d.decision === 'question') return
+    const dept = findDepartment(cfg.departments, step.departmentId)
+    const profile = cfg.departments.toolProfiles.find((p) => p.id === dept?.toolProfile)
+    if (!profile || profile.writePaths.length === 0) return
+    // 平台替文件部門寫的交接文件（documents）也在 docs/ 裡：先等它寫完
+    await this.o.documents?.flush()
+    const item = step.workItemId ? c.workItems.find((w) => w.id === step.workItemId) : undefined
+    const where = run.workdir ? (item?.worktree?.branch ?? run.workdir) : 'main'
+    const decision = d.decision === 'reject' ? '退件' : '通過'
+    const message = `文件：「${this.deptName(cfg, step.departmentId)}」交出的文件與驗證結果（${decision}）進版控（案件 ${c.id}「${c.title.slice(0, 60)}」，步驟 ${step.id}${item ? `，工作項目 ${item.id}` : ''}）`
+    let r
+    try {
+      r = await git.commitOutputs(c.companyId, run.workdir, message)
+    } catch (err) {
+      r = { committed: false, commit: null, error: String(err) }
+    }
+    if (r.committed) {
+      this.note(
+        c,
+        'outputs.committed',
+        `平台把「${this.deptName(cfg, step.departmentId)}」寫的 docs／verification commit 進 ${where}（${(r.commit ?? '').slice(0, 7)}）`,
+        { stepId: step.id, runId: run.id },
+      )
+    } else if (r.error) {
+      this.note(
+        c,
+        'outputs.commit-failed',
+        `docs／verification 沒有 commit 進 ${where}：${r.error}`,
+        {
+          stepId: step.id,
+          runId: run.id,
+        },
+      )
+    }
+  }
+
+  /** 工作項目做完（合併了）或取消、案件結束：移除它的 worktree（分支保留） */
+  private releaseWorktree(c: FlowCase, item: WorkItem, why: string): void {
+    const git = this.o.git
+    const wt = item.worktree
+    if (!git || !wt || wt.status !== 'active') return
+    void git
+      .removeWorktree(c.companyId, wt)
+      .catch((err: unknown) => String(err))
+      .then((err: string | null) =>
+        this.serial(async () => {
+          if (item.worktree !== wt) return
+          wt.status = err ? 'failed' : 'removed'
+          wt.error = err ?? null
+          item.updatedAt = this.iso()
+          this.note(
+            c,
+            err ? 'worktree.remove-failed' : 'worktree.removed',
+            err
+              ? `工作項目「${item.title}」的 worktree（${wt.path}）沒有移除：${err}`
+              : `工作項目「${item.title}」${why}，平台移除它的 worktree（${wt.path}；分支 ${wt.branch} 保留）`,
+          )
+        }),
+      )
+      .catch(() => undefined)
+  }
+
+  /** 派工作前：這一步要用工作項目的 worktree 就先建好；回傳工作目錄（null = 主線工作樹），失敗回 false */
+  private async prepareWorkdir(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    dept: DepartmentConfig,
+    s: FlowStep,
+  ): Promise<string | null | false> {
+    const git = this.o.git
+    if (!git || !this.usesWorktree(dept, s)) return null
+    const item = c.workItems.find((w) => w.id === s.workItemId)
+    if (!item) return null
+    if (item.worktree?.status === 'active') return item.worktree.path
+    const r = await git.ensureWorktree(c.companyId, item.id)
+    if (!r.ok) {
+      this.onFailure(
+        c,
+        cfg,
+        s,
+        null,
+        `建立工作項目「${item.title}」的 git worktree 失敗：${r.error}`,
+      )
+      this.touch(c)
+      return false
+    }
+    item.worktree = r.worktree
+    item.updatedAt = this.iso()
+    this.note(
+      c,
+      'worktree.created',
+      `平台替工作項目「${item.title}」建立 git worktree：${git.pathOf(r.worktree.path)}（分支 ${r.worktree.branch}，從 main 開）`,
+      { stepId: s.id },
+    )
+    this.touch(c)
+    return r.worktree.path
+  }
+
+  /** 提示裡的「工作目錄」段落：用 worktree 的部門、負責合併的部門各自的說明 */
+  private worktreeSection(
+    c: FlowCase,
+    dept: DepartmentConfig,
+    s: FlowStep,
+    workdir: string | null,
+  ): string[] {
+    const git = this.o.git
+    if (!git) return []
+    const item = s.workItemId ? c.workItems.find((w) => w.id === s.workItemId) : undefined
+    if (workdir && item?.worktree) {
+      return [
+        [
+          '## 工作目錄（這個工作項目自己的 git worktree）',
+          `- 你的工作目錄是 \`${git.pathOf(workdir)}\`，分支 \`${item.worktree.branch}\`（平台從 main 開好的）。所有改動都在這裡做、commit 到這個分支。`,
+          '- **不要切換分支**（不要 `git switch`／`git checkout`、不要 `git init`、不要開別的分支），也**不要動主線工作樹（/workspace）或其他工作項目的 worktree**：別的 agent 可能同時在用。',
+          '- 寫在 `docs/`、`verification/` 的檔案，平台會在你交出後自動 commit 到這個分支（審查合併時一起進 main）。',
+        ].join('\n'),
+      ]
+    }
+    if (!workdir && item?.worktree && dept.permissions.canMerge && s.kind === 'main') {
+      const b = item.worktree.branch
+      return [
+        [
+          '## 要合併的工作分支',
+          `- 工作項目 ${item.id} 的分支是 \`${b}\`；開發與驗證在 \`${git.pathOf(item.worktree.path)}\` 做（那裡的檔案可以讀）。看改動：\`git diff main...${b}\`、\`git log main..${b}\`。`,
+          `- 你的工作目錄 \`${git.pathOf(null)}\` 是主線工作樹，**一直停在 main**，不用也不要切分支。沒有「一定要改」：直接 \`git merge --no-ff ${b} -m "合併：${item.title.replace(/"/g, '')}"\`，再 \`git rev-parse HEAD\`，寫在 details.merge（merged=true、commit）。`,
+          `- **平台會檢查**：decision=pass 時 ${b} 一定要已經在 main 上（git merge-base --is-ancestor），沒合併會被退回重做。合併有衝突就不要自己解，decision=reject 退回開發。`,
+        ].join('\n'),
+      ]
+    }
+    return []
   }
 
   private handleDeliverable(
@@ -2658,7 +2914,7 @@ export class FlowEngine {
     workItemId: string | null,
     h: Handoff,
     reason: string,
-  ): void {
+  ): FlowStep {
     const key = workItemId ?? `flow:${flow.id}`
     const n = (c.rejectCounts[key] ?? 0) + 1
     c.rejectCounts[key] = n
@@ -2693,7 +2949,7 @@ export class FlowEngine {
           'reject',
           `${subject}被退件 ${n} 次（最後一次：${reason}）`,
         )
-        return
+        return s
       }
       s.status = 'held'
       this.openQuestion(c, cfg, {
@@ -2707,6 +2963,7 @@ export class FlowEngine {
         choices: this.escalationChoices(c, cfg, s),
       })
     }
+    return s
   }
 
   /* ───────── 改派（退件太多次、卡太久） ───────── */
@@ -2850,6 +3107,7 @@ export class FlowEngine {
     item.status = 'cancelled'
     item.updatedAt = this.iso()
     this.note(c, 'work-item.cancelled', `工作項目「${item.title}」取消：${reason}`)
+    this.releaseWorktree(c, item, '取消')
     const flow = findFlow(cfg.flows, c.flowId)
     const join = flow ? joinNode(flow) : undefined
     if (flow && join) this.maybeJoin(c, cfg, flow, join)
@@ -3057,6 +3315,7 @@ export class FlowEngine {
       item.status = 'done'
       item.updatedAt = this.iso()
       this.note(c, 'work-item.done', `工作項目「${item.title}」各關都過了`)
+      this.releaseWorktree(c, item, '各關都過了（已合併）')
       for (const m of c.mismatches) {
         if (m.workItemId === item.id && m.status === 'dev-fix') {
           this.resolveMismatch(c, m, `工作項目「${item.title}」修正完成（已驗證、審查）`, null)
@@ -3362,6 +3621,9 @@ export class FlowEngine {
     const key = keyOf(agentId)
     // 同一個 agent 一次只做一件；它還在忙就等下一次
     if (this.o.manager.hasActiveRun(key)) return
+    // 開發工作項目：在它自己的 git worktree 做（平台先建好）
+    const workdir = await this.prepareWorkdir(c, cfg, dept, s)
+    if (workdir === false) return
     const agent = dept.agents.find((a) => a.id === agentId)!
     const format = cfg.departments.deliverableFormats.find((f) => f.id === dept.deliverableFormat)
     const task = this.taskText(c, cfg, s, node)
@@ -3376,10 +3638,14 @@ export class FlowEngine {
       task,
       deptName: (id) => this.deptName(cfg, id),
       canContactUser: dept.permissions.canContactUser,
-      extraSections: this.librarySections(c, dept),
+      extraSections: [
+        ...this.worktreeSection(c, dept, s, workdir),
+        ...this.librarySections(c, dept),
+      ],
       allowedRequests: allowedRequests(cfg.departments, flow, s.nodeId),
     })
     const body: Record<string, unknown> = { prompt, mode: c.mode }
+    if (workdir) body.workdir = workdir
     let countKey: string | null = null
     if (c.mode === 'fake') {
       const f = this.fakeFor(c, s, dept, format, flow, node, agentId)
@@ -3978,6 +4244,8 @@ export class FlowEngine {
       fromUserReturn,
       source,
       redoCount: 0,
+      worktree: null,
+      mergedCommit: null,
       createdAt: time,
       updatedAt: time,
     }
@@ -4046,6 +4314,7 @@ export class FlowEngine {
       fullHistory: false,
       skillId: init.skillId ?? null,
       skillVersion: init.skillVersion ?? null,
+      formatRetries: 0,
       createdAt: time,
       updatedAt: time,
     }
