@@ -1,6 +1,11 @@
 import { readFile, stat } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
-import { FORMAT_DETAIL_EXAMPLES, isKnownFormat } from '@pixel-ai-office/shared'
+import {
+  FORMAT_DETAIL_EXAMPLES,
+  FORMAT_DETAIL_SCHEMAS,
+  describeEnumFields,
+  isKnownFormat,
+} from '@pixel-ai-office/shared'
 import type {
   AgentConfig,
   ClaudeJobOptions,
@@ -111,10 +116,25 @@ const COMMON_FIELDS = `deliverable 的欄位（都要有；不用的填 null 或
 - needsUi：需求部門判斷要不要畫面（true／false），其他部門 null
 - options：規劃書的方案 [{ "id", "title", "summary", "recommended" }]，其他部門 []
 - workItems：規劃書的工作項目 [{ "id", "title", "doneWhen" }]，其他部門 []
-- impact：專案經理評估需求變更時才填，否則 null
-- mismatches：文件部門發現文件與實際對不上時才填，否則 []
+- impact：專案經理評估需求變更時才填 { "summary", "affectedWorkItemIds": [工作項目 id], "redo": [字串], "extraHours": 數字, "extraCost": 數字, "currency": "TWD" }，否則 null
+- mismatches：文件部門發現文件與實際對不上時才填 [{ "document": 哪份文件, "says": 文件寫什麼, "reality": 實際是什麼, "evidence": 證據 }]（欄位名稱只能是這四個），否則 []
 - classification：專案經理判斷文件對不上時才填（"doc-wrong"｜"impl-wrong"｜"unclear"），否則 null
 - details：這個交付格式的結構化內容（見下面範例）`
+
+/**
+ * details 裡只能填固定值的欄位（整合試跑 #70：範例只示範一個值，agent 會自己編別的值被檢查擋下）。
+ * 沒有這種欄位或不認得的格式回 []。
+ */
+export function describeDetailEnums(formatId: string): string[] {
+  if (!isKnownFormat(formatId)) return []
+  const fields = describeEnumFields(FORMAT_DETAIL_SCHEMAS[formatId])
+  if (fields.length === 0) return []
+  return [
+    '',
+    'details 裡這些欄位只能填下面列的值（填別的值，平台檢查會擋下、整件要重做）：',
+    ...fields.map((f) => `- ${f.path}：${f.values.map((v) => `"${v}"`).join('｜')}`),
+  ]
+}
 
 /** 交付格式說明（JSON 契約），附 details 範例 */
 export function describeDeliverableContract(
@@ -133,6 +153,7 @@ export function describeDeliverableContract(
     example
       ? `details 範例（照這個結構填你的內容；decision=pass 時一定要有，平台會檢查）：\n\`\`\`text\n${JSON.stringify(example, null, 2)}\n\`\`\``
       : 'details：這個格式沒有固定結構，可以填 null 或一個物件。',
+    ...describeDetailEnums(formatId),
     '',
     '最後的回覆要以剛好一個 ```json 區塊結束，內容是整份 deliverable（不是只有 details）。',
   ].join('\n')

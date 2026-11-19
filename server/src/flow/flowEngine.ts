@@ -63,6 +63,7 @@ import {
   outEdges,
   ownerDepartmentId,
   requirementsDepartment,
+  allowedRequests,
   requirementsNode,
   resolveRequest,
   splitTarget,
@@ -3322,6 +3323,7 @@ export class FlowEngine {
       deptName: (id) => this.deptName(cfg, id),
       canContactUser: dept.permissions.canContactUser,
       extraSections: this.librarySections(c, dept),
+      allowedRequests: allowedRequests(cfg.departments, flow, s.nodeId),
     })
     const body: Record<string, unknown> = { prompt, mode: c.mode }
     let countKey: string | null = null

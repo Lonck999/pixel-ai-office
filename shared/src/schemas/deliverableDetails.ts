@@ -432,6 +432,47 @@ export function isKnownFormat(id: string): id is KnownFormatId {
   return Object.hasOwn(FORMAT_DETAIL_SCHEMAS, id)
 }
 
+/**
+ * 列出一個 schema 裡「只能填固定幾個值」的欄位（路徑 → 可用的值），給 agent 的交付說明用。
+ * 整合試跑（#70）發現：範例只示範一個值，agent 會自己編別的值（例如驗證報告的 source 寫 "workitem"），
+ * 平台檢查擋下後要整件重做。路徑寫法：`criteria[].source`。
+ */
+export function describeEnumFields(schema: z.ZodType): Array<{ path: string; values: string[] }> {
+  const out: Array<{ path: string; values: string[] }> = []
+  let json: unknown
+  try {
+    json = z.toJSONSchema(schema, { unrepresentable: 'any', io: 'input' })
+  } catch {
+    return out
+  }
+  const seen = new Set<string>()
+  const walk = (node: unknown, path: string): void => {
+    if (!node || typeof node !== 'object') return
+    const n = node as Record<string, unknown>
+    const values = Array.isArray(n.enum)
+      ? n.enum.filter((v): v is string => typeof v === 'string')
+      : typeof n.const === 'string'
+        ? [n.const]
+        : []
+    if (values.length > 0 && path && !seen.has(path)) {
+      seen.add(path)
+      out.push({ path, values })
+    }
+    if (n.properties && typeof n.properties === 'object') {
+      for (const [k, v] of Object.entries(n.properties as Record<string, unknown>)) {
+        walk(v, path ? `${path}.${k}` : k)
+      }
+    }
+    if (n.items) walk(n.items, `${path}[]`)
+    for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
+      const list = n[key]
+      if (Array.isArray(list)) for (const v of list) walk(v, path)
+    }
+  }
+  walk(json, '')
+  return out
+}
+
 /** 退件也一定要有 details 的格式（退件的證據） */
 const DETAILS_REQUIRED_ON_REJECT = new Set<string>(['verification-report', 'review-notes'])
 

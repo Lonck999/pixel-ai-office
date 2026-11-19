@@ -78,6 +78,36 @@ export interface PromptInput {
   canContactUser: boolean
   /** 平台另外附的段落（#69：共用技能庫清單、其他公司的研究報告），放在「規則」前面 */
   extraSections?: string[]
+  /** 這一步能發的請求（#70）；不給就用舊的一句話說明 */
+  allowedRequests?: ReadonlyArray<{ kind: string; departmentId: string; agentId: string | null }>
+}
+
+const REQUEST_KIND_NAMES: Record<string, string> = {
+  query: '查詢單',
+  discuss: '討論',
+  notify: '通知',
+  skill: '技能需求單',
+}
+
+/** 「能發哪些請求」的規則文字（#70）：列出 kind、to（部門 id）、agent，其他一律會被略過 */
+export function requestRules(
+  allowed: PromptInput['allowedRequests'],
+  deptName: (id: string) => string,
+): string[] {
+  if (!allowed) {
+    return [
+      '- 需要別的部門幫忙（查詢單、討論、技能需求單、通知）就寫在 requests；只能找流程圖上有連到你的部門，技能部門任何部門都能找',
+    ]
+  }
+  if (allowed.length === 0)
+    return ['- 這一步不能發任何 requests（填 []）；平台會自動把交付交給下一關與文件部門']
+  return [
+    '- 需要別的部門幫忙才寫 requests（不需要就填 []；交給下一關與給文件部門的副本是平台自動做的，不用發 notify）。這一步只能發下面這些，寫別的會被略過：',
+    ...allowed.map(
+      (r) =>
+        `  - kind="${r.kind}"（${REQUEST_KIND_NAMES[r.kind] ?? r.kind}），to="${r.departmentId}"（${deptName(r.departmentId)}）${r.agentId ? `，agent="${r.agentId}"` : ''}`,
+    ),
+  ]
 }
 
 export function buildPrompt(p: PromptInput): string {
@@ -108,7 +138,7 @@ export function buildPrompt(p: PromptInput): string {
     p.canContactUser
       ? '- 你可以直接問使用者，但一次只問一題；等回答時先做不用等答案的部分'
       : '- 你不能直接找使用者；有問題就把 decision 設成 question，平台會請專案經理轉給使用者',
-    '- 需要別的部門幫忙（查詢單、討論、技能需求單、通知）就寫在 requests；只能找流程圖上有連到你的部門，技能部門任何部門都能找',
+    ...requestRules(p.allowedRequests, p.deptName),
     '- 不過就 decision=reject 並寫 rejectReason（缺了什麼、哪裡不對）',
     '- 最後輸出一個 ```json 區塊，內容是 deliverable：decision、formatId、done、missing、notes、sections、rejectReason、question、requests、needsUi、options、workItems、impact（評估需求變更才填）、mismatches（文件部門發現文件與實際對不上才填）、classification（判斷文件對不上才填）、details（交付格式的結構化內容，格式見工作說明最後的「交付格式」）',
   ]
