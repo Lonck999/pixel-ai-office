@@ -2,6 +2,7 @@ import type {
   AgentListResponse,
   AgentRun,
   FakeOutcome,
+  InjectRateLimitRequest,
   QuotaResponse,
   QuotaStatus,
   RunResponse,
@@ -41,6 +42,11 @@ export async function setFakeQuota(fiveHour: number, weekly: number): Promise<Qu
       weeklyRemainingPercent: weekly,
     })
   ).quota
+}
+
+/** 開發用：送合成的 rate_limit 事件（只有後端額度來源是 claude-events 時能用；不會呼叫 Claude） */
+export async function injectRateLimit(body: InjectRateLimitRequest): Promise<QuotaStatus> {
+  return (await request<QuotaResponse>('POST', '/api/dev/quota/rate-limit', body)).quota
 }
 
 /** 即時事件（Server-Sent Events）網址 */

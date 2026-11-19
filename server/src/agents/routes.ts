@@ -1,5 +1,9 @@
 import type { FastifyInstance } from 'fastify'
-import { RUN_STATUSES, setFakeQuotaRequestSchema } from '@pixel-ai-office/shared'
+import {
+  RUN_STATUSES,
+  injectRateLimitRequestSchema,
+  setFakeQuotaRequestSchema,
+} from '@pixel-ai-office/shared'
 import type {
   AgentListResponse,
   AgentStatus,
@@ -148,6 +152,31 @@ export function registerAgentRoutes(app: FastifyInstance, options: AgentRoutesOp
       weekly: parsed.data.weeklyRemainingPercent,
     })
     return { quota: await manager.checkQuota() }
+  })
+
+  // 假裝收到 claude 模式的 rate_limit 事件（只有額度來源是 claude-events 時有）：
+  // 用來在不呼叫 Claude 的情況下驗證真的額度的暫停；收完馬上檢查
+  app.post('/api/dev/quota/rate-limit', async (request): Promise<QuotaResponse> => {
+    if (!manager.quotaProvider.observeRateLimit) {
+      throw new ServiceError(404, 'NOT_FOUND', '額度來源不是 claude-events，不能送 rate_limit 事件')
+    }
+    const parsed = injectRateLimitRequestSchema.safeParse(request.body ?? {})
+    if (!parsed.success) {
+      throw new ServiceError(
+        400,
+        'INVALID_REQUEST',
+        'rate_limit 事件格式不對（status、window、utilization 0～1、resetsAt Unix 秒）',
+        parsed.error.issues,
+      )
+    }
+    return {
+      quota: await manager.observeRateLimit({
+        status: parsed.data.status,
+        window: parsed.data.window ?? null,
+        utilization: parsed.data.utilization ?? null,
+        resetsAt: parsed.data.resetsAt ?? null,
+      }),
+    }
   })
 
   // 流程引擎（#64）之前先用這兩個手動設定「等別的部門交付」與「閒置」

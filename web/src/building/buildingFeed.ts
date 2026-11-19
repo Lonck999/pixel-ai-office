@@ -107,6 +107,7 @@ export function reduceBuilding(state: BuildingFeedState, e: PlatformEvent): Buil
       return {
         ...next,
         quota: {
+          ...next.quota,
           pauseAtPercent: next.quota?.pauseAtPercent ?? 20,
           paused: next.quota?.paused ?? null,
           snapshot: e.snapshot,
@@ -116,6 +117,7 @@ export function reduceBuilding(state: BuildingFeedState, e: PlatformEvent): Buil
       return {
         ...next,
         quota: {
+          ...next.quota,
           pauseAtPercent: next.quota?.pauseAtPercent ?? 20,
           snapshot: e.pause.snapshot,
           paused: e.pause,

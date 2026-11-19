@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { QuotaStatus, SlotsInfo } from '@pixel-ai-office/shared'
-import { quotaBars, quotaPauseText } from '@/building/quota'
+import { quotaBars, quotaExtraRows, quotaPauseText, quotaSourceInfo } from '@/building/quota'
 
-/** 額度條（5 小時、每週；20% 暫停線）、暫停橫幅＋恢復按鈕、全平台名額與排隊數 */
+/**
+ * 額度條（5 小時、每週；20% 暫停線；重置時間用台灣時間）、來源（實際／假／未知）與最後更新時間、
+ * 其他額度（真的額度才有）、暫停橫幅＋恢復按鈕、全平台名額與排隊數
+ */
 const props = defineProps<{
   quota: QuotaStatus | null
   slots: SlotsInfo | null
@@ -14,14 +17,21 @@ const emit = defineEmits<{ resume: [] }>()
 
 const bars = computed(() => quotaBars(props.quota))
 const pauseText = computed(() => quotaPauseText(props.quota))
-const source = computed(() => props.quota?.snapshot?.source ?? null)
+const extras = computed(() => quotaExtraRows(props.quota))
+const source = computed(() => quotaSourceInfo(props.quota))
 </script>
 
 <template>
   <section class="quota" aria-labelledby="quota-title">
     <h2 id="quota-title">額度與名額</h2>
+    <p class="source" data-testid="quota-source">
+      <span :class="['badge', source.kind]">{{ source.label }}</span>
+      <span v-if="source.updatedText" class="updated">最後更新 {{ source.updatedText }}</span>
+    </p>
     <div v-if="pauseText" class="banner" role="alert" data-testid="quota-banner">
-      <strong>額度不足，已全部暫停</strong>
+      <strong
+        >{{ quota?.paused?.hardLimit?.length ? '額度已達上限' : '額度不足' }}，已全部暫停</strong
+      >
       <p>{{ pauseText }}</p>
       <button type="button" :disabled="resuming" @click="emit('resume')">
         {{ resuming ? '恢復中…' : '恢復' }}
@@ -30,7 +40,10 @@ const source = computed(() => props.quota?.snapshot?.source ?? null)
     </div>
     <div v-for="b in bars" :key="b.key" class="bar-row" :data-quota="b.key">
       <div class="bar-label">
-        <span>{{ b.label }}</span>
+        <span>
+          {{ b.label }}
+          <span v-if="b.statusText" :class="['status', b.level]">（{{ b.statusText }}）</span>
+        </span>
         <span :class="['value', b.level]">{{ b.text }}</span>
       </div>
       <div
@@ -49,11 +62,17 @@ const source = computed(() => props.quota?.snapshot?.source ?? null)
       </div>
       <div class="bar-sub">
         <span>{{ b.line }}% 以下全部暫停</span>
-        <span v-if="b.resetsText">{{ b.resetsText }} 重置</span>
+        <span v-if="b.resetsText">{{ b.resetsText }} 重置（台灣時間）</span>
       </div>
     </div>
-    <p v-if="source === 'fake'" class="note">目前是假額度（開發用），還沒接真的 Claude 額度。</p>
-    <p v-else-if="!quota?.snapshot" class="note">讀不到額度（不會因此暫停）。</p>
+    <ul v-if="extras.length > 0" class="extras" data-testid="quota-extras">
+      <li v-for="x in extras" :key="x.id" :data-quota="x.id">
+        <span>{{ x.label }}</span>
+        <span :class="['value', x.level]">{{ x.text }}</span>
+        <span v-if="x.resetsText" class="sub">{{ x.resetsText }} 重置</span>
+      </li>
+    </ul>
+    <p v-if="source.note" class="note" data-testid="quota-note">{{ source.note }}</p>
     <dl class="slots" data-testid="slots">
       <dt>同時在跑</dt>
       <dd>{{ slots ? `${slots.used}／${slots.max}` : '—' }}</dd>
@@ -135,6 +154,52 @@ const source = computed(() => props.quota?.snapshot?.source ?? null)
 .slots dd {
   margin: 0;
   font-weight: bold;
+}
+.source {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0 0 6px;
+  font-size: 12px;
+}
+.badge {
+  border: 2px solid #4a4e69;
+  padding: 0 6px;
+  font-weight: bold;
+}
+.badge.real {
+  background: #d7f2e3;
+}
+.badge.fake {
+  background: #e8e4da;
+}
+.badge.unknown {
+  background: #fff1d6;
+}
+.updated {
+  color: #666;
+}
+.status {
+  font-size: 11px;
+}
+.status.low {
+  color: #c4202a;
+}
+.status.warn {
+  color: #9a6a00;
+}
+.extras {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+.extras li {
+  display: flex;
+  gap: 8px;
+}
+.extras .sub {
+  color: #666;
 }
 .note {
   font-size: 12px;
