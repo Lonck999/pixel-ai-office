@@ -74,7 +74,9 @@ export type PlanOption = z.infer<typeof planOptionSchema>
 /**
  * 規劃書／排程的工作項目（之後由專案經理變成工作單）。
  * #88 排程規劃師另外要填：role（交給哪種工程師）、dependsOn（依賴哪些工作項目，合併進 main 才開工）、
- * priority（必要／重要／加分）、estimateHours（估計工時）、dueAfterHours（預計開工後幾小時完成，專案經理追進度用）
+ * priority（必要／重要／加分）、estimateMinutes（估計幾分鐘，agent 的時間）、dueAfterMinutes（預計開工後第幾分鐘完成，
+ * 追進度用）。舊的 estimateHours／dueAfterHours 照樣讀（舊案件、舊設定）。
+ * scaffold：這一項是專案骨架（公司工作區還沒有專案時一定要有一個）；covers：這一項完成哪些驗收條件（ac-N）
  */
 export const workItemSpecSchema = z
   .object({
@@ -87,6 +89,10 @@ export const workItemSpecSchema = z
     priority: z.enum(WORK_ITEM_PRIORITIES).optional(),
     estimateHours: z.number().positive().max(10_000).optional(),
     dueAfterHours: z.number().positive().max(100_000).optional(),
+    estimateMinutes: z.number().positive().max(600_000).optional(),
+    dueAfterMinutes: z.number().positive().max(6_000_000).optional(),
+    scaffold: z.boolean().optional(),
+    covers: z.array(idSchema).max(300).optional(),
     /**
      * #92：role 是 optimization（優化工程師）時的目標：要達到什麼、範圍（效能／重構／拿掉套件）、
      * 跟畫面有沒有關係（有的話由畫面驗證員驗證）。不寫就用 title 當目標、範圍效能
@@ -294,6 +300,10 @@ export const fakeResultSpecSchema = z
     optimizationMetrics: z.enum(['ok', 'missing', 'not-improved']).optional(),
     /** #92 優化目標（優化工程師的報告用） */
     optimizationTarget: z.string().max(500).optional(),
+    /** 這次做的是專案骨架：程式改動說明要附專案的指令（commandsChanged） */
+    scaffold: z.boolean().optional(),
+    /** 假劇本：專案骨架故意不附指令（測平台會不會退回重交） */
+    omitCommands: z.boolean().optional(),
     /**
      * #94 整體驗收：平台給的驗收條件（編號＋原文）與假劇本要的結果
      * （fail = 哪幾項不過、交給哪個角色；notVerifiable = 哪幾項無法驗證；omit = 故意漏掉哪幾項）
@@ -486,7 +496,10 @@ export function composeFakeDetails(
         order.push(next!.id)
       }
       d.order = order
-      d.totalEstimateHours = items.reduce((s, w) => s + (w.estimateHours ?? 0), 0)
+      d.totalEstimateMinutes = items.reduce(
+        (s, w) => s + (w.estimateMinutes ?? (w.estimateHours ?? 0) * 60),
+        0,
+      )
       return d
     }
     case 'design-spec':
@@ -518,6 +531,15 @@ export function composeFakeDetails(
       const d = ex('change-note')
       d.branch = `work/${spec.workItems?.[0]?.id ?? 'item'}`
       d.tests.passed = !reject
+      if (spec.scaffold && !spec.omitCommands) {
+        d.commandsChanged = {
+          install: 'npm ci',
+          test: 'npm test',
+          build: 'npm run build',
+          start: 'npm start',
+          port: '讀環境變數 PORT',
+        }
+      }
       return d
     }
     case 'optimization-report': {

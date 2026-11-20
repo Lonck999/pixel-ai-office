@@ -3,8 +3,12 @@ import {
   FORMAT_DETAIL_EXAMPLES,
   SCHEDULE_WORK_ITEMS_EXAMPLE,
   checkArchitectureForGate,
+  applyCommandsPatch,
+  checkScheduleCoverage,
   checkScheduleRoles,
+  checkScheduleScaffold,
   composeFakeDeliverable,
+  parseDetails,
   deliverableSchema,
   findDependencyCycle,
 } from '../index.ts'
@@ -73,23 +77,125 @@ describe('排程的檢查（#88）', () => {
     ).toBe(true)
   })
 
-  it('每個工作項目都要有角色、優先程度、工時、預計完成時間', () => {
+  it('每個工作項目都要有角色、優先程度、估計時間、預計完成時間（分鐘）', () => {
     const p = problems(
       schedule((x) => {
         delete x.workItems[2].role
         delete x.workItems[2].priority
-        delete x.workItems[2].estimateHours
-        delete x.workItems[2].dueAfterHours
+        delete x.workItems[2].estimateMinutes
+        delete x.workItems[2].dueAfterMinutes
       }),
     )
     expect(p).toEqual(
       expect.arrayContaining([
         expect.stringContaining('workItems.2.role'),
         expect.stringContaining('workItems.2.priority'),
-        expect.stringContaining('workItems.2.estimateHours'),
-        expect.stringContaining('workItems.2.dueAfterHours'),
+        expect.stringContaining('workItems.2.estimateMinutes'),
+        expect.stringContaining('workItems.2.dueAfterMinutes'),
       ]),
     )
+  })
+
+  it('估計時間用分鐘：至少 5 分鐘、預計完成不能早於估計；全部加起來要寫', () => {
+    expect(
+      problems(
+        schedule((x) => {
+          x.workItems[0].estimateMinutes = 2
+        }),
+      ).some((m) => m.includes('至少 5 分鐘')),
+    ).toBe(true)
+    expect(
+      problems(
+        schedule((x) => {
+          x.workItems[0].estimateMinutes = 30
+          x.workItems[0].dueAfterMinutes = 10
+        }),
+      ).some((m) => m.includes('預計完成時間不能早於估計時間')),
+    ).toBe(true)
+    expect(
+      problems(
+        schedule((x) => {
+          delete x.details.totalEstimateMinutes
+        }),
+      ).some((m) => m.includes('totalEstimateMinutes')),
+    ).toBe(true)
+  })
+
+  it('舊的小時欄位照樣讀（舊案件、舊設定）：estimateHours／dueAfterHours／totalEstimateHours', () => {
+    const d = schedule((x) => {
+      for (const [i, w] of x.workItems.entries()) {
+        delete w.estimateMinutes
+        delete w.dueAfterMinutes
+        w.estimateHours = 2
+        w.dueAfterHours = 2 * (i + 1)
+      }
+      delete x.details.totalEstimateMinutes
+      x.details.totalEstimateHours = 6
+    })
+    expect(problems(d)).toEqual([])
+    // 新舊混用：都換成分鐘比（wi-2 用分鐘，比依賴的 wi-1（2 小時 = 120 分鐘）早就擋下）
+    const mixed = schedule((x) => {
+      delete x.workItems[0].estimateMinutes
+      delete x.workItems[0].dueAfterMinutes
+      x.workItems[0].estimateHours = 2
+      x.workItems[0].dueAfterHours = 2
+    })
+    expect(problems(mixed).some((m) => m.includes('預計完成時間早於它依賴的「wi-1」'))).toBe(true)
+  })
+
+  it('專案骨架：還沒有專案時要剛好一個 scaffold，其他要用到專案的都要（直接或間接）依賴它', () => {
+    const needsProject = (w: Loose) => w.role !== 'ui-ux'
+    const items = structuredClone(SCHEDULE_WORK_ITEMS_EXAMPLE) as unknown as Loose[]
+    expect(checkScheduleScaffold(items, { required: true, needsProject })).toEqual([])
+    // wi-3 只依賴 wi-2（wi-2 依賴骨架）：間接依賴也算
+    expect(items[2].dependsOn).toEqual(['wi-2'])
+    // 沒有骨架
+    const none = items.map((w) => ({ ...w, scaffold: false }))
+    expect(checkScheduleScaffold(none, { required: true, needsProject })[0]).toContain('還沒有專案')
+    // 已經有專案：不用排
+    expect(checkScheduleScaffold(none, { required: false, needsProject })).toEqual([])
+    // 兩個骨架
+    const two = items.map((w, i) => ({ ...w, scaffold: i < 2 }))
+    expect(checkScheduleScaffold(two, { required: false, needsProject })[0]).toContain('只能有一個')
+    // 有人沒依賴骨架
+    const loose = structuredClone(items)
+    loose[1].dependsOn = []
+    expect(checkScheduleScaffold(loose, { required: true, needsProject })[0]).toMatch(
+      /沒有（直接或間接）依賴專案骨架「wi-1」：wi-2、wi-3/,
+    )
+    // 設計的工作項目不用依賴骨架；骨架不能交給設計
+    const withDesign = [...items, { id: 'wi-4', role: 'ui-ux', dependsOn: [] }]
+    expect(checkScheduleScaffold(withDesign, { required: true, needsProject })).toEqual([])
+    const designScaffold = [{ id: 'wi-1', role: 'ui-ux', scaffold: true }]
+    expect(checkScheduleScaffold(designScaffold, { required: true, needsProject })[0]).toContain(
+      '要交給寫程式的角色',
+    )
+  })
+
+  it('驗收條件：每一項都要有不會被略過的工作項目涵蓋；不認得的編號擋下', () => {
+    const crit = [{ id: 'ac-1' }, { id: 'ac-2' }, { id: 'ac-3' }]
+    expect(checkScheduleCoverage(SCHEDULE_WORK_ITEMS_EXAMPLE, crit)).toEqual([])
+    const missing = checkScheduleCoverage(
+      [
+        { id: 'wi-1', covers: ['ac-1'] },
+        { id: 'wi-2', covers: ['ac-9'] },
+      ],
+      crit,
+    )
+    expect(missing).toEqual([
+      expect.stringContaining('「wi-2」的 covers 有平台沒有給的驗收條件編號：ac-9'),
+      expect.stringContaining('驗收條件 ac-2、ac-3 沒有任何工作項目涵蓋'),
+    ])
+    // 會被略過的工作項目（案件沒有畫面時的設計）不算
+    const skipped = checkScheduleCoverage(
+      [
+        { id: 'wi-1', role: 'backend', covers: ['ac-1', 'ac-2'] },
+        { id: 'wi-2', role: 'ui-ux', covers: ['ac-3'] },
+      ],
+      crit,
+      (w) => w.role === 'ui-ux',
+    )
+    expect(skipped).toEqual([expect.stringContaining('驗收條件 ac-3 沒有任何工作項目涵蓋')])
   })
 
   it('優先程度只能是 must／important／nice；功能要依優先程度排', () => {
@@ -103,7 +209,10 @@ describe('排程的檢查（#88）', () => {
     expect(
       problems(
         schedule((x) => {
-          x.details.features.reverse()
+          x.details.features = [
+            { id: 'f-a', name: '加分', priority: 'nice', workItemIds: ['wi-1'] },
+            { id: 'f-b', name: '必要', priority: 'must', workItemIds: ['wi-2', 'wi-3'] },
+          ]
         }),
       ).some((m) => m.includes('依優先程度排')),
     ).toBe(true)
@@ -127,10 +236,10 @@ describe('排程的檢查（#88）', () => {
     expect(
       problems(
         schedule((x) => {
-          x.workItems[1].dueAfterHours = 4
-          x.workItems[1].estimateHours = 1
-          x.workItems[0].dueAfterHours = 6
-          x.workItems[0].estimateHours = 1
+          x.workItems[1].dueAfterMinutes = 20
+          x.workItems[1].estimateMinutes = 10
+          x.workItems[0].dueAfterMinutes = 30
+          x.workItems[0].estimateMinutes = 10
         }),
       ).some((m) => m.includes('預計完成時間早於它依賴的「wi-1」')),
     ).toBe(true)
@@ -140,7 +249,7 @@ describe('排程的檢查（#88）', () => {
     expect(
       problems(
         schedule((x) => {
-          x.details.features[1].workItemIds = ['wi-2']
+          x.details.features[0].workItemIds = ['wi-1', 'wi-2']
         }),
       ).some((m) => m.includes('「wi-3」不屬於任何功能')),
     ).toBe(true)
@@ -201,6 +310,102 @@ describe('排程的檢查（#88）', () => {
     expect(problems(d)).toEqual([])
     expect((d.details as Loose).order).toEqual(['wi-2', 'wi-1'])
     expect((d.details as Loose).features.map((f: Loose) => f.priority)).toEqual(['must', 'nice'])
+  })
+})
+
+describe('架構文件：專案的指令、目錄配置、介面的內容', () => {
+  const arch = (mutate: (d: Loose) => void = () => {}): Loose => {
+    const d: Loose = {
+      decision: 'pass',
+      formatId: 'architecture-doc',
+      done: '寫好了',
+      missing: '沒有',
+      notes: '無',
+      details: structuredClone(FORMAT_DETAIL_EXAMPLES['architecture-doc']),
+    }
+    mutate(d)
+    return d
+  }
+
+  it('範例合格；沒寫 commands、layout 擋下', () => {
+    expect(problems(arch())).toEqual([])
+    const p = problems(
+      arch((x) => {
+        delete x.details.commands
+        delete x.details.layout
+      }),
+    )
+    expect(p).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('details.commands'),
+        expect.stringContaining('details.layout'),
+      ]),
+    )
+  })
+
+  it('kind=api 要有 method、path、input、output、errors；kind=cli 要有 usage、exitCodes；其他種類不用', () => {
+    const p = problems(
+      arch((x) => {
+        x.details.interfaces = [
+          { name: '列出支出', kind: 'api', description: '列出' },
+          { name: '匯出指令', kind: 'cli', description: '匯出 CSV' },
+          { name: '存檔完成', kind: 'event', description: '存檔後發出' },
+        ]
+      }),
+    )
+    for (const k of ['method', 'path', 'input', 'output', 'errors']) {
+      expect(p.some((m) => m.startsWith(`details.interfaces.0.${k}`))).toBe(true)
+    }
+    expect(p.some((m) => m.startsWith('details.interfaces.1.usage'))).toBe(true)
+    expect(p.some((m) => m.startsWith('details.interfaces.1.exitCodes'))).toBe(true)
+    expect(p.some((m) => m.startsWith('details.interfaces.2'))).toBe(false)
+    expect(
+      problems(
+        arch((x) => {
+          x.details.interfaces = [
+            {
+              name: '匯出指令',
+              kind: 'cli',
+              description: '匯出 CSV',
+              usage: 'node cli.js export <檔名>',
+              exitCodes: ['0：成功', '1：檔案寫不進去'],
+            },
+          ]
+        }),
+      ),
+    ).toEqual([])
+  })
+
+  it('舊的架構文件（沒有 commands、layout、介面細節）照樣讀得出來，新欄位是預設值', () => {
+    const old = structuredClone(FORMAT_DETAIL_EXAMPLES['architecture-doc']) as Loose
+    for (const k of ['commands', 'layout', 'criteriaModules', 'nonFunctional', 'testStrategy'])
+      delete old[k]
+    old.interfaces = [{ name: 'GET /api/expenses', kind: 'api', description: '列出支出' }]
+    const parsed = parseDetails('architecture-doc', old)
+    expect(parsed).not.toBeNull()
+    expect(parsed!.commands).toBeNull()
+    expect(parsed!.layout).toEqual([])
+  })
+
+  it('程式改動說明：howToRun、commandsChanged 可以不寫；改過的指令套到目前的指令上', () => {
+    const note = structuredClone(FORMAT_DETAIL_EXAMPLES['change-note']) as Loose
+    delete note.howToRun
+    delete note.commandsChanged
+    const parsed = parseDetails('change-note', note)
+    expect(parsed).toMatchObject({ howToRun: null, commandsChanged: null })
+    const base = { install: 'npm ci', test: 'npm test', build: null, start: null, port: '' }
+    expect(applyCommandsPatch(base, { start: 'node server.js', port: '讀 PORT' })).toEqual({
+      ...base,
+      start: 'node server.js',
+      port: '讀 PORT',
+    })
+    // 沒有原本的指令時，至少要有 install、test 才成立
+    expect(applyCommandsPatch(null, { start: 'npm start' })).toBeNull()
+    expect(applyCommandsPatch(null, { install: 'npm ci', test: 'npm test' })).toMatchObject({
+      install: 'npm ci',
+      build: null,
+    })
+    expect(applyCommandsPatch(base, null)).toEqual(base)
   })
 })
 

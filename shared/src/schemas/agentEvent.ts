@@ -356,6 +356,17 @@ export const runnerJobSchema = z
     cwd: z.string().min(1).max(500),
     fake: fakeScriptSchema.optional(),
     claude: claudeJobOptionsSchema.optional(),
+    /**
+     * 這次工作可以用的連接埠（平台分的，同時在跑的工作不會重疊）：base 起連續 count 個。
+     * 啟動 runner 時也放在環境變數 PAO_PORT_BASE、PAO_PORT_COUNT、PORT（= base）
+     */
+    ports: z
+      .object({
+        base: z.number().int().min(1024).max(65_000),
+        count: z.number().int().min(1).max(1000),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
 export type RunnerJob = z.infer<typeof runnerJobSchema>
