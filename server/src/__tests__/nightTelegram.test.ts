@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { AgentRun } from '@pixel-ai-office/shared'
 import { NightModeController } from '../nightMode/controller.ts'
+import { CriticalAlertMonitor } from '../nightMode/criticalAlerts.ts'
 import { TelegramBot } from '../telegram/bot.ts'
 import { MockBotApi } from '../telegram/mockBotApi.ts'
 import { createHarness, script, settle } from './flowHarness.ts'
@@ -138,5 +140,33 @@ describe('夜間通知與晨報（Telegram）', () => {
     expect(texts().some((x) => x.includes('白天的問題？'))).toBe(true)
     // 晨報只有一份
     expect(texts().filter((x) => x.includes('☀️ 晨報'))).toHaveLength(1)
+  })
+
+  it('重大失敗：夜間不排著，馬上送 Telegram（同一家公司同一種 60 分鐘一次），晨報的錯誤也列出', async () => {
+    const monitor = new CriticalAlertMonitor({
+      bus: h.bus,
+      isNight: () => night.isNightNow(),
+      sender: () => bot,
+      companyName: (id) => h.companies.configs.get(id)?.company.name ?? null,
+      timeZone: 'Asia/Taipei',
+      webBaseUrl: WEB,
+      now: h.clock.now,
+    })
+    const run = { id: 'r-x', companyId: 'acme' } as AgentRun
+    const down = { cause: 'launch' as const, exitCode: null, detail: '無法啟動 runner：容器沒在跑' }
+    monitor.runFailed(run, down)
+    monitor.runFailed({ ...run, id: 'r-y' }, down)
+    await monitor.idle()
+    await flush()
+    const texts = () => [...mock.sent.values()].map((m) => m.text)
+    expect(texts().filter((x) => x.includes('🚨 重大失敗'))).toHaveLength(1)
+    expect(texts().find((x) => x.includes('🚨'))).toContain('時間：11/26 23:30（台灣時間）')
+    // 晨報
+    h.clock.t = Date.parse('2026-11-27T01:00:00.000Z')
+    await night.tick()
+    await flush()
+    const report = texts().find((x) => x.includes('☀️ 晨報')) ?? ''
+    expect(report).toContain('錯誤（重大失敗 2、失敗的工作 0）：')
+    expect(report).toContain('60 分鐘內已通知過，這次沒送')
   })
 })

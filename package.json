@@ -24,6 +24,7 @@
     "dev:server": "npm run build:shared && npm run dev -w @pixel-ai-office/server",
     "dev:web": "npm run dev -w @pixel-ai-office/web",
     "start": "npm run start -w @pixel-ai-office/server",
+    "start:overnight": "node --env-file=.env server/dist/index.js",
     "docker:build-image": "npm run build:shared && npm run build:runner && docker build -f docker/company-base/Dockerfile -t pixel-ai-office/company-base:dev ."
   },
   "devDependencies": {

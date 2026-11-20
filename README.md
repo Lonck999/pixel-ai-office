@@ -14,7 +14,7 @@
 
 第一版開發項目 6「大樓總覽」（分支 `feat/building-overview`）：首頁 `/` 是像素大樓，一層一家公司，窗戶亮燈 = 有人在忙、冒「!」= 在等你，另有暫停與排隊標示；滑過看各層狀態、點一層進辦公室；旁邊是跨公司的「待你處理」清單（連到回答的地方）、5 小時與每週額度條（20% 暫停線、暫停橫幅與恢復）、名額 x／3；可在首頁開新公司、暫停／恢復、設為優先、結束公司（新增 `PUT /api/companies/:id/priority`）。原本的公司表格在 `/companies`。說明見 `docs/10_大樓總覽說明.md`。
 
-夜間自動模式（分支 `feat/night-mode`）：每天 23:00～09:00（台灣時間，`PAO_NIGHT_*` 可改）不用你決定的工作照常跑、要你決定的事先等著；5 小時額度晚上不設 20% 暫停線（用完才停），每週額度照樣 20%；5 小時額度用完時在重置時間＋60 秒自動恢復（重置在 09:00 之後就不自動恢復）；晚上的 Telegram 通知先排著，09:00 送一份晨報（網頁 `/agents` 也看得到）；`/agents` 與大樓總覽顯示現在是白天還是夜間自動、排好的自動恢復時間。說明見 `docs/12_夜間自動模式說明.md`。
+夜間自動模式（分支 `feat/night-mode`）：每天 23:00～09:00（台灣時間，`PAO_NIGHT_*` 可改）不用你決定的工作照常跑、要你決定的事先等著；5 小時額度晚上不設 20% 暫停線（用完才停），每週額度照樣 20%；5 小時額度用完時在重置時間＋60 秒自動恢復（重置在 09:00 之後就不自動恢復）；晚上的 Telegram 通知先排著，09:00 送一份晨報（網頁 `/agents` 也看得到）；`/agents` 與大樓總覽顯示現在是白天還是夜間自動、排好的自動恢復時間。重大失敗（公司容器掛了、工作一直失敗、runner 一直當掉、存不了檔）會暫停那家公司並馬上通知（Telegram＋網頁橫幅；晚上同一家公司同一種 60 分鐘一次，`PAO_CRITICAL_ALERTS=morning` 只寫晨報）；晨報時間用 `PAO_NIGHT_TZ`。真的跑一整晚：`npm run start:overnight`（`node --env-file=.env server/dist/index.js`，`.env` 要設好 claude 模式與 Telegram），隔天早上的檢查清單都在 `docs/12_夜間自動模式說明.md`。
 
 ## 需要的環境
 
@@ -29,6 +29,7 @@
 | `npm run docker:build-image` | 建 shared 與 agent-runner，再建立公司容器的基礎映像檔 `pixel-ai-office/company-base:dev`（含 Claude Code 與 agent-runner） |
 | `npm run dev:server` | 啟動後端（預設 http://127.0.0.1:3170，改檔自動重啟） |
 | `npm run dev:web` | 啟動前端開發伺服器（預設 http://127.0.0.1:5180，`/api` 轉到後端） |
+| `npm run start:overnight` | 真的跑一整晚：`node --env-file=.env server/dist/index.js`（先 `PAO_WEB_NO_DOTENV=1 npm run build`；`.env` 要有 claude 模式、`oauth-token-env`、`claude-events`、Telegram；沒有 `.env` 會直接失敗）。步驟與隔天早上檢查清單見 `docs/12_夜間自動模式說明.md` |
 | `npm run typecheck` | 所有 workspace 型別檢查 |
 | `npm run lint` | 所有 workspace 程式風格檢查 |
 | `npm test` | 所有 workspace 單元測試（vitest，不需要 Docker） |

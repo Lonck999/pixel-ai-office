@@ -77,6 +77,51 @@ export const nightEventSchema = z
   .strict()
 export type NightEvent = z.infer<typeof nightEventSchema>
 
+/* ───────── 重大失敗通知（docs/12「重大失敗通知」） ───────── */
+
+/**
+ * - container-down：公司容器掛了／連不到（docker exec 起不來、runner 啟動失敗）
+ * - repeated-failures：同一家公司的工作連續失敗（30 分鐘內 3 次）
+ * - runner-crash-loop：同一家公司的 runner 一直異常結束（沒有回報結果，30 分鐘內 3 次）
+ * - persist-failed：平台存不了狀態（寫檔失敗）
+ */
+export const CRITICAL_ALERT_KINDS = [
+  'container-down',
+  'repeated-failures',
+  'runner-crash-loop',
+  'persist-failed',
+] as const
+export type CriticalAlertKind = (typeof CRITICAL_ALERT_KINDS)[number]
+
+/** PAO_CRITICAL_ALERTS：on = 馬上送 Telegram（夜間同一家公司同一種 60 分鐘最多一次）；morning = 只寫進晨報 */
+export const CRITICAL_ALERT_MODES = ['on', 'morning'] as const
+export type CriticalAlertMode = (typeof CRITICAL_ALERT_MODES)[number]
+
+export const criticalAlertSchema = z
+  .object({
+    id: z.string(),
+    at: iso,
+    kind: z.enum(CRITICAL_ALERT_KINDS),
+    /** 哪家公司（平台層級的問題，例如存不了檔，是 null） */
+    companyId: z.string().nullable(),
+    companyName: z.string().nullable(),
+    /** 發生什麼事（短） */
+    reason: z.string().max(1000),
+    /** 平台做了什麼（例如暫停這家公司） */
+    action: z.string().max(500),
+    /** 相關的工作 */
+    runIds: z.array(z.string()),
+    /** 發生在夜間 */
+    night: z.boolean(),
+    /**
+     * 通知怎麼處理：telegram = 馬上送了 Telegram；deduped = 夜間 60 分鐘內同一家公司同一種已經送過，這次不送；
+     * telegram-off = Telegram 沒開（只在網頁）；morning-only = PAO_CRITICAL_ALERTS=morning（只寫進晨報）
+     */
+    delivery: z.enum(['telegram', 'deduped', 'telegram-off', 'morning-only']),
+  })
+  .strict()
+export type CriticalAlert = z.infer<typeof criticalAlertSchema>
+
 export const nightUsageSchema = z
   .object({
     inputTokens: z.number().min(0),
@@ -157,6 +202,10 @@ export const morningReportSchema = z
         })
         .strict(),
     ),
+    /** 晚上的重大失敗（舊的晨報沒有這欄） */
+    alerts: z.array(criticalAlertSchema).default([]),
+    /** 晨報裡的時間用哪個時區（PAO_NIGHT_TZ；舊的晨報沒有這欄，當成台灣時間） */
+    timeZone: z.string().default('Asia/Taipei'),
     /** 晨報全文（Telegram 與網頁都用這份） */
     text: z.string(),
     telegram: z
@@ -193,6 +242,10 @@ export interface NightModeStatus {
   lastReport: { id: string; createdAt: string; nightStart: string; nightEnd: string } | null
   /** 開發用時鐘有沒有開（只有開發環境能開） */
   devClock: boolean
+  /** PAO_CRITICAL_ALERTS（舊版後端沒有） */
+  criticalAlertsMode?: CriticalAlertMode
+  /** 最近 24 小時的重大失敗（新的在前；網頁橫幅用，舊版後端沒有） */
+  criticalAlerts?: CriticalAlert[]
 }
 
 export interface NightModeStatusResponse {

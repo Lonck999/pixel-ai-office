@@ -115,6 +115,11 @@ docker/company-base/Dockerfile       安裝 Claude Code 2.1.327、agent-runner�
 - **夜間自動模式**（`docs/12_夜間自動模式說明.md`，預設每天 23:00～09:00 台灣時間）：晚上 **5 小時額度沒有暫停線**，只有 `rejected` 或剩 0% 才暫停；**每週額度照樣 20%**。晚上因 5 小時額度用完而暫停時，在重置時間＋60 秒**自動恢復**（重置時間在 09:00 之後就不自動恢復；每週或其他額度造成的暫停不自動恢復）。晚上手動恢復時 5 小時只要沒用完就可以（每週照樣要 > 20%，否則 409）。09:00 換回白天規則時，晚上開始、還在跑的工作先跑完（不開始新工作），之後 5 小時剩 ≤ 20% 才暫停。`GET /api/quota` 的 `nightRules` 表示現在用哪一套
 - 恢復後，被中斷的工作回到排隊（原本排得早，所以排在前面），從頭開新對話
 
+### 重大失敗（`12_夜間自動模式說明.md`「重大失敗通知」）
+
+- `AgentRunManager` 的 `failures` 選項：工作失敗時回報原因（`launch` = runner 啟動不了、`crash` = runner 沒回報結果就結束、`reported` = runner 回報失敗）、工作成功、`state.json` 存檔失敗（以前存檔失敗只寫警告）
+- `CriticalAlertMonitor`（`server/src/nightMode/criticalAlerts.ts`）判斷：容器掛了／連不到（啟動失敗或錯誤看得出是 Docker 的問題）、同一家公司 30 分鐘內連續失敗 3 次（3 次都是 crash = runner 一直當掉）、存不了檔；前三種**暫停那家公司**（跟按「暫停」一樣）
+
 ### 怎麼讀真的額度（查證；第 3 點已實作，見「真的額度」）
 
 都是 2026-11-18 查的官方文件與套件：
@@ -195,7 +200,7 @@ SDK 0.3.327 的型別（`node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts` �
 | `GET /api/runs/:runId/events` | 這件工作的完整事件 |
 | `POST /api/runs/:runId/cancel` | 取消（排隊中、暫停中、等使用者 → 直接取消；執行中 → 優雅取消） |
 | `GET /api/quota`、`POST /api/quota/resume` | 額度狀態、額度暫停後恢復 |
-| `GET /api/agents/stream` | SSE 即時事件：`ready`、`agent.status`、`run.updated`、`run.event`、`slots.updated`、`quota.updated`、`quota.paused`、`quota.resumed`、`company.updated`、`company.archived`（公司改變，見 `10_大樓總覽說明.md`「即時更新」）；每 15 秒心跳 |
+| `GET /api/agents/stream` | SSE 即時事件：`ready`、`agent.status`、`run.updated`、`run.event`、`slots.updated`、`quota.updated`、`quota.paused`、`quota.resumed`、`company.updated`、`company.archived`（公司改變，見 `10_大樓總覽說明.md`「即時更新」）、`night_mode.updated`（換白天／夜間、排好的自動恢復有變）、`alert.critical`（重大失敗；兩個都見 `12_夜間自動模式說明.md`）；每 15 秒心跳 |
 | `PUT /api/dev/quota` | 開發用：設假額度 `{ fiveHourRemainingPercent, weeklyRemainingPercent, fiveHourResetsAt?, weeklyResetsAt? }`（重置時間 ISO，過了回到 100%），設完馬上檢查（只有 fake） |
 | `GET /api/night-mode`、`GET /api/night-mode/reports` | 夜間自動模式的狀態與晨報（見 `12_夜間自動模式說明.md`） |
 | `POST /api/dev/quota/rate-limit` | 開發用：送合成的 `rate_limit` 事件 `{ status, window?, utilization?, resetsAt? }`，收完馬上檢查（只有 claude-events） |
@@ -216,7 +221,8 @@ SDK 0.3.327 的型別（`node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts` �
 | `PAO_MAX_CONCURRENT_AGENTS` | `3` | 全平台名額 |
 | `PAO_QUOTA_PAUSE_PERCENT` | `20` | 剩幾 % 以下暫停 |
 | `PAO_QUOTA_POLL_MS` | `10000` | 查額度間隔 |
-| `PAO_NIGHT_MODE_ENABLED`／`PAO_NIGHT_START`／`PAO_NIGHT_END`／`PAO_NIGHT_TZ` | `true`／`23:00`／`09:00`／`Asia/Taipei` | 夜間自動模式（見 `12_夜間自動模式說明.md`） |
+| `PAO_NIGHT_MODE_ENABLED`／`PAO_NIGHT_START`／`PAO_NIGHT_END`／`PAO_NIGHT_TZ` | `true`／`23:00`／`09:00`／`Asia/Taipei` | 夜間自動模式（見 `12_夜間自動模式說明.md`）；`PAO_NIGHT_TZ` 也是暫停原因裡重置時間的時區 |
+| `PAO_CRITICAL_ALERTS` | `on` | 重大失敗通知：`on` 馬上送 Telegram（夜間同一家公司同一種 60 分鐘一次）、`morning` 只寫進晨報（見 `12_夜間自動模式說明.md`「重大失敗通知」） |
 | `PAO_QUOTA_PROVIDER` | `auto` | `auto`（claude 模式用 `claude-events`、其他用 `fake`）／`claude-events`／`fake`，見「真的額度」 |
 | `PAO_FAKE_QUOTA_5H`／`PAO_FAKE_QUOTA_WEEKLY` | `100`／`100` | 假額度初始值 |
 | `PAO_AGENT_LAUNCHER` | `auto` | `docker`／`local`／`auto`（Docker 開著就用 docker） |
@@ -228,7 +234,7 @@ SDK 0.3.327 的型別（`node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts` �
 
 - `<資料目錄>/agent-runtime/state.json`：排隊序號、所有進行中的工作、最近 500 件結束的工作、每個 agent 的等使用者／等交付／最後結果、額度暫停（先寫暫存檔再改名；壞檔改名備份後從空的開始）
 - `<資料目錄>/agent-runtime/quota-claude.json`：真的額度（`claude-events`）每個額度最後一次的狀態
-- `<資料目錄>/agent-runtime/night-mode.json`：夜間自動模式（目前的夜間、排好的自動恢復、晚上排著的通知、最近 30 份晨報）
+- `<資料目錄>/agent-runtime/night-mode.json`：夜間自動模式（目前的夜間、排好的自動恢復、晚上排著的通知、這個夜間的重大失敗、最近 20 則重大失敗、最近 30 份晨報）
 - `<資料目錄>/companies/<id>/runs/<runId>.ndjson`：這件工作的每個事件（工作紀錄）；`.log`：runner 的 stderr 與看不懂的輸出
 - 平台重新啟動時，上次還在 `running` 的工作重新排隊（runner 已因 stdin 關閉自行取消，下次是新對話）
 

@@ -17,7 +17,18 @@ describe('夜間自動模式設定（PAO_NIGHT_*）', () => {
       timeZone: 'Asia/Taipei',
       tickMs: 15_000,
       devClock: false,
+      criticalAlerts: 'on',
     })
+  })
+
+  it('PAO_CRITICAL_ALERTS：on（預設）／morning，其他值啟動失敗', () => {
+    expect(loadNightModeSettings({ PAO_CRITICAL_ALERTS: 'morning' }, true).criticalAlerts).toBe(
+      'morning',
+    )
+    expect(loadNightModeSettings({ PAO_CRITICAL_ALERTS: 'ON' }, true).criticalAlerts).toBe('on')
+    expect(() => loadNightModeSettings({ PAO_CRITICAL_ALERTS: 'off' }, true)).toThrow(
+      /PAO_CRITICAL_ALERTS/,
+    )
   })
 
   it('覆寫與錯誤', () => {

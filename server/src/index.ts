@@ -21,6 +21,7 @@ import { FlowEngine } from './flow/flowEngine.ts'
 import { WorkspaceGit, dockerGitRunner } from './flow/workspaceGit.ts'
 import { attachLibrary, createLibrary } from './library/index.ts'
 import { NightModeController } from './nightMode/controller.ts'
+import { CriticalAlertMonitor } from './nightMode/criticalAlerts.ts'
 import { DevClock } from './nightMode/routes.ts'
 import { TelegramBot } from './telegram/bot.ts'
 
@@ -91,6 +92,8 @@ async function main(): Promise<void> {
   }
   // 夜間自動模式（docs/12）：manager 與夜間模式互相用到，先宣告
   let night: NightModeController | null = null
+  // 重大失敗通知（docs/12）：manager 回報失敗、夜間模式判斷白天／夜間、CompanyService 暫停公司、Telegram 送出
+  let alerts: CriticalAlertMonitor | null = null
   const manager = new AgentRunManager({
     directory: new StoreCompanyDirectory(store, (id) => docker.containerName(id), {
       maxTurns: agentCfg.claudeMaxTurns,
@@ -108,10 +111,17 @@ async function main(): Promise<void> {
       defaultMode: agentCfg.defaultMode,
       auth: agentCfg.auth,
       containerWorkspace: config.docker.containerWorkspace,
+      // 暫停原因裡的重置時間用夜間模式的時區（晨報會引用暫停原因）
+      timeZone: config.nightMode.timeZone,
     },
     log: (level, message, data) => logAgent(level, message, data),
     now,
     nightRules: () => night?.nightRulesActive() ?? false,
+    failures: {
+      runFailed: (run, info) => alerts?.runFailed(run, info),
+      runSucceeded: (run) => alerts?.runSucceeded(run),
+      persistFailed: (what, err) => alerts?.persistFailed(what, err),
+    },
   })
   const service = new CompanyService({
     store,
@@ -205,8 +215,31 @@ async function main(): Promise<void> {
     webBaseUrl: tg.webBaseUrl,
     now,
     log: (level, message, data) => logAgent(level, message, data),
+    criticalAlertsMode: config.nightMode.criticalAlerts ?? 'on',
+    onPersistError: (what, err) => alerts?.persistFailed(what, err),
   })
   const nightCtl = night
+  alerts = new CriticalAlertMonitor({
+    settings: { mode: config.nightMode.criticalAlerts ?? 'on' },
+    bus,
+    isNight: () => nightCtl.isNightNow(),
+    sender: () => telegram,
+    pauseCompany: async (id) => {
+      const rec = await store.get(id).catch(() => null)
+      if (rec && rec.status !== 'active') return 'already'
+      try {
+        await service.act(id, 'pause')
+        return 'paused'
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) }
+      }
+    },
+    companyName: (id) => companyNames.get(id) ?? null,
+    timeZone: config.nightMode.timeZone,
+    webBaseUrl: tg.webBaseUrl,
+    now,
+    log: (level, message, data) => logAgent(level, message, data),
+  })
   const app = buildApp({
     service,
     version: pkg.version,

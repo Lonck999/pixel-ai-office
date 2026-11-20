@@ -214,6 +214,21 @@ export class TelegramBot {
     })
   }
 
+  /**
+   * 重大失敗通知（docs/12）：白天、夜間都馬上送（夜間不排著；要不要送、去重由 CriticalAlertMonitor 決定）
+   */
+  sendCriticalAlert(text: string): Promise<{ ok: boolean; error: string | null }> {
+    return this.serial(async () => {
+      const before = this.stats.lastError
+      const ids = await this.sendText(text)
+      const ok = ids.length > 0
+      return {
+        ok,
+        error: ok ? null : this.stats.lastError !== before ? this.stats.lastError : '送不出去',
+      }
+    })
+  }
+
   private onEvent(e: PlatformEvent): void {
     // 夜間：要找使用者的通知先不送（網頁照常馬上看得到），09:00 晨報一起處理
     if (

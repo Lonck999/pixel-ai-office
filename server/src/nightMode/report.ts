@@ -1,6 +1,7 @@
-import { formatTaipeiTime } from '@pixel-ai-office/shared'
+import { formatTimeInZone, timeZoneLabel } from '@pixel-ai-office/shared'
 import type {
   AgentRun,
+  CriticalAlert,
   FlowCase,
   InboxResponse,
   MorningReport,
@@ -8,6 +9,7 @@ import type {
   NightQueuedNotification,
   NightUsage,
 } from '@pixel-ai-office/shared'
+import { KIND_LABEL } from './criticalAlerts.ts'
 
 /**
  * 晨報（docs/12「晨報」）：09:00 夜間結束時整理晚上做了什麼。
@@ -23,6 +25,10 @@ export interface MorningReportInput {
   inbox: InboxResponse | null
   events: NightEvent[]
   queued: NightQueuedNotification[]
+  /** 晚上的重大失敗（不給當成沒有） */
+  alerts?: CriticalAlert[]
+  /** 晨報時間用哪個時區（PAO_NIGHT_TZ；不給當成 Asia/Taipei） */
+  timeZone?: string
   companyName: (id: string) => string | null
   webBaseUrl: string
   telegram: MorningReport['telegram']
@@ -170,6 +176,8 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
     waiting,
     queued: input.queued,
     errors,
+    alerts: input.alerts ?? [],
+    timeZone: input.timeZone ?? 'Asia/Taipei',
     text: '',
     telegram: input.telegram,
   }
@@ -177,8 +185,11 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
   return report
 }
 
-function t(iso: string | null): string {
-  return formatTaipeiTime(iso) ?? '?'
+const DELIVERY_TEXT: Record<CriticalAlert['delivery'], string> = {
+  telegram: '當下已送 Telegram',
+  deduped: '60 分鐘內已通知過，這次沒送',
+  'telegram-off': 'Telegram 沒開',
+  'morning-only': '設定只寫晨報',
 }
 
 function tokens(u: NightUsage): string {
@@ -186,13 +197,15 @@ function tokens(u: NightUsage): string {
   return `輸入 ${u.inputTokens.toLocaleString('en-US')}／輸出 ${u.outputTokens.toLocaleString('en-US')} tokens${cost}`
 }
 
-/** 晨報全文（Telegram 與網頁共用；時間一律台灣時間） */
+/** 晨報全文（Telegram 與網頁共用；時間用晨報的時區 PAO_NIGHT_TZ） */
 export function formatMorningReport(
   r: MorningReport,
   name: (id: string) => string = (id) => id,
 ): string {
+  const tz = r.timeZone
+  const t = (iso: string | null): string => formatTimeInZone(iso, tz) ?? '?'
   const lines: string[] = []
-  lines.push(`☀️ 晨報：${t(r.night.start)}～${t(r.night.end)}（台灣時間）夜間自動模式`)
+  lines.push(`☀️ 晨報：${t(r.night.start)}～${t(r.night.end)}（${timeZoneLabel(tz)}）夜間自動模式`)
   lines.push('')
   lines.push(
     `工作：共 ${r.runs.total} 件（完成 ${r.runs.succeeded}、失敗 ${r.runs.failed}、取消 ${r.runs.cancelled}、等你 ${r.runs.waitingUser}、還沒做完 ${r.runs.stillRunning}）`,
@@ -222,9 +235,24 @@ export function formatMorningReport(
     lines.push('額度暫停／恢復：')
     for (const e of quotaEvents) lines.push(`・${t(e.at)} ${e.text}`)
   }
-  if (r.errors.length > 0) {
+  if (r.alerts.length > 0 || r.errors.length > 0) {
     lines.push('')
-    lines.push(`錯誤（${r.errors.length}）：`)
+    lines.push(
+      r.alerts.length > 0
+        ? `錯誤（重大失敗 ${r.alerts.length}、失敗的工作 ${r.errors.length}）：`
+        : `錯誤（${r.errors.length}）：`,
+    )
+    for (const a of r.alerts.slice(0, RUN_EVENT_LIMIT * 2)) {
+      lines.push(
+        `・🚨 ${t(a.at)} 重大失敗｜${KIND_LABEL[a.kind]}${a.companyName ? `（${a.companyName}）` : ''}：${clip(a.reason, 200)}`,
+      )
+      lines.push(`  平台處理：${clip(a.action, 150)}（${DELIVERY_TEXT[a.delivery]}）`)
+    }
+    if (r.alerts.length > RUN_EVENT_LIMIT * 2) {
+      lines.push(
+        `・…另外 ${r.alerts.length - RUN_EVENT_LIMIT * 2} 則重大失敗（網頁 /agents 看得到最近的）`,
+      )
+    }
     for (const e of r.errors.slice(0, RUN_EVENT_LIMIT * 2)) {
       lines.push(`・${t(e.at)} ${name(e.companyId)} ${e.runId}：${e.message}`)
     }
