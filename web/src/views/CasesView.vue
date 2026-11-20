@@ -14,6 +14,7 @@ import type {
 import * as api from '@/api/cases'
 import * as libApi from '@/api/library'
 import { RouterLink, useRoute } from 'vue-router'
+import CaseExportDialog from '@/components/CaseExportDialog.vue'
 import { useCompaniesStore } from '@/stores/companies'
 
 // 案件除錯頁（#64）：開案、即時看時間軸、回答問題、確認規劃、點頭結案。沒有像素畫面
@@ -33,6 +34,8 @@ const change = ref('')
 const changeReason = ref('')
 const error = ref<string | null>(null)
 const connected = ref(false)
+/** 開著「匯出成品」對話框的案件（#93） */
+const exporting = ref<{ id: string; title: string } | null>(null)
 let source: EventSource | null = null
 let timer: ReturnType<typeof setTimeout> | null = null
 
@@ -413,6 +416,14 @@ onUnmounted(() => {
         >
           取消案件
         </button>
+        <!-- #93：任何狀態都能匯出 main 現在的內容；還沒結案的在對話框裡標成「還沒完成的版本」 -->
+        <button
+          type="button"
+          data-test="export-open"
+          @click="exporting = { id: selected.id, title: selected.title }"
+        >
+          匯出成品
+        </button>
       </p>
       <table v-if="selected.workItems.length > 0" data-test="work-items">
         <thead>
@@ -546,6 +557,12 @@ onUnmounted(() => {
         </tbody>
       </table>
     </section>
+    <CaseExportDialog
+      v-if="exporting"
+      :case-id="exporting.id"
+      :case-title="exporting.title"
+      @close="exporting = null"
+    />
   </main>
 </template>
 
