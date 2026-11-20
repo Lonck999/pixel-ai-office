@@ -34,6 +34,8 @@ import type { Harness } from './flowHarness.ts'
  */
 
 const HISTORY_DIR = join(REPO_ROOT, 'config', 'history')
+/** #92 之前的預設設定（16 個 agent，#88 版） */
+const V2_TEMPLATE_DIR = join(HISTORY_DIR, 'v2-16-agents')
 // 每個測試都會複製整份設定資料夾好幾次（Windows 上跟其他測試一起跑時比較慢）
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -93,10 +95,16 @@ afterEach(async () => {
 })
 
 /** 開一家公司，再把設定換成 #88 之前的舊版（模擬 #89 之前開的舊公司：沒有 config-version.json） */
-async function legacyCompany(id = 'old'): Promise<CompanyRecord> {
+async function legacyCompany(id = 'old', from = LEGACY_TEMPLATE_DIR): Promise<CompanyRecord> {
   const rec = await service.create({ name: `舊公司 ${id}`, id })
   await rm(store.configDir(id), { recursive: true, force: true })
-  await cp(LEGACY_TEMPLATE_DIR, store.configDir(id), { recursive: true })
+  await cp(from, store.configDir(id), { recursive: true })
+  return rec
+}
+
+/** #92 之前開的公司（16 個 agent）：設定換成 config/history/v2-16-agents，版本紀錄寫當時的版本 */
+async function company16(id = 'c16'): Promise<CompanyRecord> {
+  const rec = await legacyCompany(id, V2_TEMPLATE_DIR)
   return rec
 }
 
@@ -120,16 +128,17 @@ function runOf(status: RunStatus) {
 }
 
 describe('預覽差異', () => {
-  it('舊公司（11 個 agent）→ 新版 16 個 agent：新增、拿掉、工具權限、關卡、座位', async () => {
+  it('舊公司（11 個 agent）→ 新版 17 個 agent：新增、拿掉、工具權限、關卡、座位', async () => {
     await legacyCompany()
     const p = await service.previewUpgrade('old')
     expect(p.state).toBe('available')
     expect(p.companyVersion).toBeNull()
     expect(p.baseline).toBe('v1-11-agents')
     expect(p.agentsBefore).toBe(11)
-    expect(p.agentsAfter).toBe(16)
+    expect(p.agentsAfter).toBe(17)
     expect(p.agents.added.map((a) => a.id).sort()).toEqual(
       [
+        'optimizer',
         'architect',
         'scheduler',
         'ui-ux-designer',
@@ -145,17 +154,26 @@ describe('預覽差異', () => {
       ['design-1', 'development-1', 'planning-1', 'verification-1'].sort(),
     )
     expect(p.agents.renamed).toEqual([])
-    expect(p.toolProfiles.added.sort()).toEqual(['architecture', 'database', 'testing'])
+    expect(p.toolProfiles.added.sort()).toEqual([
+      'architecture',
+      'database',
+      'optimization',
+      'testing',
+    ])
     expect(p.toolProfiles.changed.sort()).toEqual(['planning', 'verification'])
     expect(p.agents.added.find((a) => a.id === 'db-engineer')?.toolProfile).toBe('database')
-    expect(p.deliverableFormats.added.sort()).toEqual(['architecture-doc', 'schedule'])
+    expect(p.deliverableFormats.added.sort()).toEqual([
+      'architecture-doc',
+      'optimization-report',
+      'schedule',
+    ])
     expect(p.gates.removed).toHaveLength(1)
     expect(p.gates.before.map((g) => g.nodeId)).toEqual(['confirm-plan'])
     expect(p.gates.after.map((g) => g.nodeId)).toEqual(['confirm-architecture'])
     expect(p.flows.map((f) => f.flowId)).toContain('requirement-to-plan')
     const dev = p.seats.find((s) => s.departmentId === 'development')
-    expect(dev).toMatchObject({ agentsBefore: 1, agentsAfter: 3 })
-    expect(dev!.seatsAfter).toBeGreaterThanOrEqual(3)
+    expect(dev).toMatchObject({ agentsBefore: 1, agentsAfter: 4 })
+    expect(dev!.seatsAfter).toBeGreaterThanOrEqual(4)
     expect(p.prompts.added).toContain('prompts/architect.md')
     expect(p.customised).toBe(false)
     expect(p.conflicts).toEqual([])
@@ -208,11 +226,11 @@ describe('升級與還原', () => {
 
     const r = await service.upgrade('old')
     expect(r.changed).toBe(true)
-    expect(r.agentsAfter).toBe(16)
+    expect(r.agentsAfter).toBe(17)
     expect(r.backupId).toBeTruthy()
     expect(invalidated).toEqual(['old'])
     const office = await service.office('old')
-    expect(office.departments.flatMap((d) => d.agents)).toHaveLength(16)
+    expect(office.departments.flatMap((d) => d.agents)).toHaveLength(17)
     const v = await readJson<{ configVersion: string; source: string; upgradedFrom: null }>(
       join(configDir, CONFIG_VERSION_FILE),
     )
@@ -257,7 +275,7 @@ describe('升級與還原', () => {
     const again = await service.upgrade('old')
     expect(again.changed).toBe(true)
     expect(again.backupId).not.toBe(r.backupId)
-    expect((await service.office('old')).departments.flatMap((d) => d.agents)).toHaveLength(16)
+    expect((await service.office('old')).departments.flatMap((d) => d.agents)).toHaveLength(17)
   })
 
   it('還原時如果有工作在跑也擋下', async () => {
@@ -361,7 +379,7 @@ describe('保留使用者改的地方', () => {
     expect(r.notPreserved.map((c) => c.target)).toContain('planning-1')
     const cfg = await loadCompanyConfigDir(dir)
     const agents = cfg.departments.departments.flatMap((d) => d.agents)
-    expect(agents).toHaveLength(16)
+    expect(agents).toHaveLength(17)
     expect(agents.find((a) => a.id === 'pm-1')?.name).toBe('阿明經理')
     expect(agents.find((a) => a.id === 'requirements-1')?.role).toBe('只做記帳類需求')
     expect(cfg.departments.departments.find((d) => d.id === 'review')?.name).toBe('品質審查')
@@ -468,6 +486,133 @@ describe('案件停在關卡時（每個案件不記自己的流程版本，停�
   })
 })
 
+describe('#92 16 個 agent 的公司 → 17 個（加優化工程師）', () => {
+  it('預覽：基準是 v2-16-agents，只新增優化工程師、工具權限 optimization、交付格式 optimization-report，關卡不變', async () => {
+    await company16()
+    const p = await service.previewUpgrade('c16')
+    expect(p.state).toBe('available')
+    expect(p.baseline).toBe('v2-16-agents')
+    expect(p.agentsBefore).toBe(16)
+    expect(p.agentsAfter).toBe(17)
+    expect(p.agents.added.map((a) => a.id)).toEqual(['optimizer'])
+    expect(p.agents.added[0]).toMatchObject({
+      departmentId: 'development',
+      toolProfile: 'optimization',
+    })
+    expect(p.agents.removed).toEqual([])
+    expect(p.agents.renamed).toEqual([])
+    expect(p.toolProfiles.added).toEqual(['optimization'])
+    expect(p.toolProfiles.changed).toEqual([])
+    expect(p.deliverableFormats.added).toEqual(['optimization-report'])
+    // 關卡一樣（架構核准、結案），進行到一半的流程節點也一樣
+    expect(p.gates.removed).toEqual([])
+    expect(p.gates.added).toEqual([])
+    expect(p.seats.find((s) => s.departmentId === 'development')).toMatchObject({
+      agentsBefore: 3,
+      agentsAfter: 4,
+      seatsAfter: 4,
+    })
+    expect(p.prompts.added).toEqual(['prompts/optimizer.md'])
+    expect(p.prompts.updated).toEqual(
+      expect.arrayContaining([
+        'prompts/development.md',
+        'prompts/scheduler.md',
+        'prompts/verification.md',
+        'prompts/review.md',
+      ]),
+    )
+    expect(p.customised).toBe(false)
+    expect(p.blockers.ok).toBe(true)
+    // 預覽不改任何檔案
+    expect(await snapshot(store.configDir('c16'))).toEqual(await snapshot(V2_TEMPLATE_DIR))
+  })
+
+  it('升級 → 17 個 agent（優化工程師有座位）；還原逐位元組一樣、16 個；再升級又是 17 個', async () => {
+    await company16()
+    const dir = store.configDir('c16')
+    const before = await snapshot(dir)
+    const r = await service.upgrade('c16')
+    expect(r).toMatchObject({ changed: true, agentsAfter: 17 })
+    const office = await service.office('c16')
+    expect(office.departments.flatMap((d) => d.agents).map((a) => a.id)).toContain('optimizer')
+    const layout = await readJson<{ zones: Array<{ seats: Array<{ agent?: string }> }> }>(
+      join(dir, 'layout.json'),
+    )
+    expect(layout.zones.flatMap((z) => z.seats).some((s) => s.agent === 'optimizer')).toBe(true)
+    expect(await readFile(join(dir, 'prompts', 'optimizer.md'))).toEqual(
+      await readFile(join(TEMPLATE_DIR, 'prompts', 'optimizer.md')),
+    )
+    expect((await service.previewUpgrade('c16')).state).toBe('current')
+
+    const back = await service.rollbackUpgrade('c16')
+    expect(back.agentsAfter).toBe(16)
+    const after = await snapshot(dir)
+    expect([...after.keys()].sort()).toEqual([...before.keys()].sort())
+    for (const [k, buf] of before) expect(after.get(k)!.equals(buf), k).toBe(true)
+    expect((await service.office('c16')).departments.flatMap((d) => d.agents)).toHaveLength(16)
+
+    const again = await service.upgrade('c16')
+    expect(again).toMatchObject({ changed: true, agentsAfter: 17 })
+    expect(again.backupId).not.toBe(r.backupId)
+  })
+
+  it('16 個 agent 時改過的：名稱與沒換人用的說明檔保留；開發部門共同說明（多了優化工程師）用新版', async () => {
+    await company16()
+    const dir = store.configDir('c16')
+    const deps = await readJson<{
+      departments: Array<{ id: string; agents: Array<{ id: string; name: string }> }>
+    }>(join(dir, 'departments.json'))
+    deps.departments.flatMap((d) => d.agents).find((a) => a.id === 'backend-engineer')!.name =
+      '後端阿華'
+    await writeFile(join(dir, 'departments.json'), JSON.stringify(deps, null, 2))
+    await writeFile(join(dir, 'prompts', 'backend-engineer.md'), '# 我自己的後端說明\n')
+    await writeFile(join(dir, 'prompts', 'development.md'), '# 我自己的開發說明\n')
+    const p = await service.previewUpgrade('c16')
+    expect(p.customised).toBe(true)
+    const kept = p.customisations.filter((c) => c.preserved).map((c) => `${c.kind}:${c.target}`)
+    expect(kept).toEqual(
+      expect.arrayContaining(['agent-name:backend-engineer', 'prompt:prompts/backend-engineer.md']),
+    )
+    expect(p.conflicts.map((c) => `${c.kind}:${c.target}`)).toContain(
+      'prompt:prompts/development.md',
+    )
+    await service.upgrade('c16')
+    const cfg = await loadCompanyConfigDir(dir)
+    const agents = cfg.departments.departments.flatMap((d) => d.agents)
+    expect(agents).toHaveLength(17)
+    expect(agents.find((a) => a.id === 'backend-engineer')?.name).toBe('後端阿華')
+    expect(await readFile(join(dir, 'prompts', 'backend-engineer.md'), 'utf8')).toBe(
+      '# 我自己的後端說明\n',
+    )
+    expect(await readFile(join(dir, 'prompts', 'development.md'))).toEqual(
+      await readFile(join(TEMPLATE_DIR, 'prompts', 'development.md')),
+    )
+  })
+
+  it('16 個 agent 的公司有案件停在架構核准：升級不擋（新舊流程都有這一關）', async () => {
+    const legacy = await loadCompanyConfigDir(V2_TEMPLATE_DIR)
+    const next = await loadCompanyConfigDir(TEMPLATE_DIR)
+    const h = await createHarness()
+    try {
+      await h.companies.add('acme', { template: V2_TEMPLATE_DIR })
+      let c = await h.engine.createCase('acme', { idea: '做一個記帳的小工具', fake: script([]) })
+      c = await settle(h, c.id)
+      expect(c.status).toBe('waiting_architecture_approval')
+      expect(
+        findBlockers({
+          runs: [],
+          cases: [c],
+          currentFlows: legacy.flows,
+          targetFlows: next.flows,
+          action: 'upgrade',
+        }).ok,
+      ).toBe(true)
+    } finally {
+      await h.close()
+    }
+  })
+})
+
 describe('API', () => {
   it('upgrade-status、preview、upgrade、rollback 走 HTTP', async () => {
     await legacyCompany('old')
@@ -483,7 +628,7 @@ describe('API', () => {
     )
     res = await app.inject({ method: 'GET', url: '/api/companies/old/upgrade/preview' })
     expect(res.statusCode).toBe(200)
-    expect(res.json<UpgradePreviewResponse>().agentsAfter).toBe(16)
+    expect(res.json<UpgradePreviewResponse>().agentsAfter).toBe(17)
 
     runs = [runOf('running')]
     res = await app.inject({ method: 'POST', url: '/api/companies/old/upgrade' })
@@ -496,13 +641,13 @@ describe('API', () => {
     runs = []
     res = await app.inject({ method: 'POST', url: '/api/companies/old/upgrade' })
     expect(res.statusCode).toBe(200)
-    expect(res.json<UpgradeResultResponse>()).toMatchObject({ changed: true, agentsAfter: 16 })
+    expect(res.json<UpgradeResultResponse>()).toMatchObject({ changed: true, agentsAfter: 17 })
     res = await app.inject({ method: 'GET', url: '/api/companies/old/office' })
     expect(
       res
         .json<{ departments: Array<{ agents: unknown[] }> }>()
         .departments.flatMap((d) => d.agents),
-    ).toHaveLength(16)
+    ).toHaveLength(17)
     res = await app.inject({ method: 'POST', url: '/api/companies/old/upgrade/rollback' })
     expect(res.statusCode).toBe(200)
     expect(res.json<UpgradeRollbackResponse>().agentsAfter).toBe(11)

@@ -20,6 +20,8 @@
 
 已開公司一鍵升級（看板 #89，分支 `feat/company-upgrade`）：大樓總覽與公司清單顯示「有新版部門分工可升級」，預覽差異（agent、工具權限、流程關卡、座位、你改過的地方與沒辦法保留的）後按「升級」，升級前自動備份、之後可以「還原」；有 agent 工作在跑或案件進行中（停在舊的規劃書確認關卡也算）會擋下來並列出原因。API：`GET /api/companies/upgrade-status`、`GET /api/companies/:id/upgrade/preview`、`POST /api/companies/:id/upgrade`、`POST /api/companies/:id/upgrade/rollback`。說明見 `docs/13_部門角色化說明.md`「舊公司怎麼辦」。
 
+優化工程師（看板 #92，分支 `feat/optimizer-agent`）：開發部門加一位**需要時才派**的「優化工程師」（共 17 個 agent）：①需求或架構有效能／品質目標時，排程規劃師排 role `optimization` 的工作項目 ②驗證量到目標沒達到、審查看到重複或很慢的寫法時，在交付裡提出優化需求，平台開一個工作項目給優化工程師（同樣的目標只開一次、不擋原本的合併；目標是硬性完成條件就照舊驗證不過）③案件「必要」的工作項目都合併後排一次整體優化（開發工作項目少於 3 個的小案件不排）。優化一定要交優化前後的數據（沒附平台退回），數據沒改善審查不合併，既有測試要全過（不能改變行為）；一個案件最多 3 個優化工作項目。16 個 agent 的公司用一鍵升級變成 17 個。說明見 `docs/13_部門角色化說明.md`「優化工程師」。
+
 成品匯出（看板 #93，分支 `feat/case-export`）：案件頁按「匯出成品」把公司工作區 `main` 打包成 zip（程式碼）與 git bundle（含歷史）下載，同時存在主機 `<資料目錄>/companies/<公司 id>/exports/<案件 id>/`（附 `manifest.json`，每個案件留最新 5 份）；結案時自動存一份。匯出前先做機密掃描，`main` 的內容或歷史裡有像 token、金鑰、`.env` 的東西就整個不匯出（只告訴你檔案與規則，不顯示內容）；還沒結案的案件也能匯出，但會標成「還沒完成的版本」。API：`POST /api/cases/:caseId/export`、`GET /api/cases/:caseId/exports`、`GET /api/cases/:caseId/exports/:exportId/download?kind=zip|bundle`。不會推到 GitHub 或任何遠端。說明見 `docs/14_成品匯出說明.md`。
 
 ## 需要的環境
@@ -49,7 +51,7 @@
 
 ```
 config/defaults/        預設公司範本：company.json、departments.json、flows.json、layout.json、fake-scenario.json（假 agent 劇本，選用）
-config/history/         以前的預設範本（v1-11-agents = #88 之前），一鍵升級用來分辨哪些設定是使用者自己改的
+config/history/         以前的預設範本（v1-11-agents = #88 之前、v2-16-agents = #92 之前），一鍵升級用來分辨哪些設定是使用者自己改的
 docker/company-base/    公司容器的 Dockerfile
 docs/                   需求、流程圖、時程、研究報告、骨架說明、進度紀錄
 shared/                 前後端共用：設定檔格式（zod schema）、跨檔驗證、API 型別、agent 事件格式

@@ -111,6 +111,21 @@ function gateLabel(g: CaseGate): string {
 
 const priorityText: Record<string, string> = { must: '必要', important: '重要', nice: '加分' }
 
+/** #92 優化工作項目：從哪來、優化前後數據、有沒有改善 */
+const optimizationTrigger: Record<string, string> = {
+  schedule: '排程排的優化',
+  verification: '驗證提出的優化',
+  review: '審查提出的優化',
+  holistic: '整體優化',
+}
+function optimizationText(w: FlowCase['workItems'][number]): string {
+  const o = w.optimization
+  if (!o) return ''
+  const metrics = o.metrics.map((m) => `${m.name} ${m.before}→${m.after} ${m.unit}`).join('；')
+  const verdict = o.improved === null ? '還沒交數據' : o.improved ? '有改善' : '沒有改善'
+  return `${optimizationTrigger[o.trigger] ?? o.trigger}：${o.target}（${verdict}${metrics ? `：${metrics}` : ''}）`
+}
+
 const versionStatus: Record<RequirementVersion['status'], string> = {
   current: '現行',
   superseded: '已被取代',
@@ -437,6 +452,9 @@ onUnmounted(() => {
               ><span v-if="w.source === 'mismatch'">、文件對不上而開的</span
               ><span v-if="w.skipReason">、{{ w.skipReason }}</span
               >）
+              <div v-if="w.optimization" data-test="work-item-optimization">
+                {{ optimizationText(w) }}
+              </div>
             </td>
           </tr>
         </tbody>

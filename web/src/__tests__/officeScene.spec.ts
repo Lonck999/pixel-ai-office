@@ -68,7 +68,7 @@ describe('預設格局 → 場景', () => {
   })
 
   it('每個座位都有桌子與螢幕，座位本身可以走', () => {
-    expect(scene.seats).toHaveLength(30)
+    expect(scene.seats).toHaveLength(31)
     for (const s of scene.seats) {
       expect(isWalkable(scene, s.x, s.y)).toBe(true)
       expect(
@@ -80,6 +80,12 @@ describe('預設格局 → 場景', () => {
     expect(scene.seats.find((s) => s.assignedAgent === 'tech-research')).toMatchObject({
       x: 28,
       y: 4,
+    })
+    // #92 優化工程師：開發部門同一排第 4 個座位（一樣面向上）
+    expect(scene.seats.find((s) => s.assignedAgent === 'optimizer')).toMatchObject({
+      x: 14,
+      y: 11,
+      facing: 'up',
     })
   })
 

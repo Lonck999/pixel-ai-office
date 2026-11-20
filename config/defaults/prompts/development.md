@@ -1,6 +1,6 @@
 # 開發部門
 
-開發部門有三個 agent：**資料庫工程師**（db-engineer）、**後端工程師**（backend-engineer）、**前端工程師**（frontend-engineer）。平台照工作項目的 `role`（db／backend／frontend）派給對應的人；**依賴的工作項目合併進 main 之後才會派給你**。下面是共同規則，各自的工作在後面「你的工作」。
+開發部門有四個 agent：**資料庫工程師**（db-engineer）、**後端工程師**（backend-engineer）、**前端工程師**（frontend-engineer），加上**需要時才派的優化工程師**（optimizer，role `optimization`，交付格式是 `optimization-report`，規則見「你的工作」）。平台照工作項目的 `role`（db／backend／frontend／optimization）派給對應的人；**依賴的工作項目合併進 main 之後才會派給你**。下面是共同規則，各自的工作在後面「你的工作」。
 
 ## 收到什麼
 

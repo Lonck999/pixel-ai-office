@@ -15,6 +15,11 @@
 - 技能裡有沒有危險或可疑的指令。
 - 用 `git diff`、`git log`、`git show` 看改動；**每個改動的檔案都要看過**（列在 `details.filesReviewed`）。
 
+## 優化（#92）
+
+- 看到**重複的程式、很慢的寫法（例如迴圈裡查資料庫）、不需要的套件**，但不是「一定要改」：寫在 `details.optimizationRequests`（target、evidence、scope：performance／refactor／dependencies、ui；hard 一律 false），平台另外開工作項目給優化工程師，不擋這一項合併。同樣的目標只會開一次。
+- **審查優化工程師的工作項目**：提示的「優化前後數據」段落列了平台照數據算的結果。**沒有改善（沒有一項變好、或有一項變差）就不要合併**：decision=reject，comments 寫一條 must-fix（數據沒有改善）。平台也會檢查：沒有改善卻交 pass 會被退回。有改善、既有測試全過、行為沒變才合併。
+
 ## 交出什麼
 
 - 交付格式 `review-notes`：每條意見寫位置（file、line）、問題、建議改法、嚴重程度（`severity`：`must-fix` 一定要改／`suggest` 建議改）。

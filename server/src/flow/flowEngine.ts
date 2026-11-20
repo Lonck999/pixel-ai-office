@@ -7,7 +7,12 @@ import {
   changeRequestCreateSchema,
   checkArchitectureForGate,
   checkDeliverableDetails,
+  checkOptimizationMetrics,
   checkPlanForGate,
+  compareOptimizationMetrics,
+  describeOptimizationMetric,
+  optimizationKey,
+  OPTIMIZATION_SCOPE_NAMES,
   checkScheduleRoles,
   createCaseRequestSchema,
   parseDetails,
@@ -40,6 +45,8 @@ import type {
   HandoffParty,
   ImpactAssessment,
   InboxResponse,
+  OptimizationScope,
+  OptimizationTrigger,
   LateWorkItem,
   MismatchReport,
   PlatformEvent,
@@ -50,6 +57,7 @@ import type {
   RequirementVersionsResponse,
   TimelineEntry,
   WorkItem,
+  WorkItemOptimization,
   WorkItemSpec,
 } from '@pixel-ai-office/shared'
 import { z } from 'zod'
@@ -111,7 +119,21 @@ export interface FlowEngineSettings {
   tickMs: number
   /** 派工作用的模式（跟 agent 執行層的預設模式一樣） */
   mode: AgentMode
+  /**
+   * #92：一個案件最多幾個優化工作項目（排程排的、驗證／審查提出的、整體優化都算；預設 3）。
+   * 用完了驗證／審查再提出的優化需求與整體優化就不開，只記在時間軸
+   */
+  maxOptimizationItems?: number
 }
+
+/** #92 優化工程師負責的工作項目角色 */
+export const OPTIMIZATION_ROLE = 'optimization'
+/** #92 開發工作項目少於這個數字的小案件不排整體優化 */
+export const HOLISTIC_MIN_DEV_ITEMS = 3
+/** #92 一個案件預設最多幾個優化工作項目 */
+export const DEFAULT_MAX_OPTIMIZATION_ITEMS = 3
+/** 有畫面的工作角色（跟畫面有關的優化由畫面驗證員驗證） */
+const UI_WORK_ROLES = new Set(['frontend', 'ui-ux', 'interaction'])
 
 export interface FlowEngineOptions {
   manager: AgentRunManager
@@ -422,6 +444,7 @@ export class FlowEngine {
         changeRequests: [],
         reassignments: [],
         mismatches: [],
+        holisticPasses: [],
         nextSeq: 1,
         createdAt: time,
         updatedAt: time,
@@ -1368,6 +1391,8 @@ export class FlowEngine {
         )
       }
     }
+    // #92 優化工作項目：數據沒有改善，審查交 pass 也不算數，退回優化工程師（算一次退件）
+    if (this.rejectNotImproved(c, cfg, step, run, d)) return
     // 審查通過：平台確認工作分支真的合併進 main，沒有就退回審查重做（算一次退件）
     if (await this.rejectUnmerged(c, cfg, step, run, d)) return
     this.handleDeliverable(c, cfg, step, run, d)
@@ -1824,6 +1849,12 @@ export class FlowEngine {
       // 文件部門檢查文件跟實際有沒有對不上；對不上就回報案件負責部門（專案經理）
       for (const m of d.mismatches) this.reportMismatch(c, cfg, step, run, m, h)
       return
+    }
+    if (step.kind === 'main' && step.workItemId) {
+      // #92：優化工程師的報告沒附優化前後數據 → 平台退回（算一次退件）；有的話記在工作項目上
+      if (this.checkOptimizerReport(c, cfg, step, run, d, flow, node)) return
+      // #92：驗證、審查提出的優化需求 → 開工作項目給優化工程師（同樣的目標只開一次）
+      this.onOptimizationRequests(c, cfg, step, run, d)
     }
     if (d.decision === 'reject') return this.onReject(c, cfg, step, run, d, flow, node)
     this.onPass(c, cfg, step, run, d, flow, node)
@@ -3336,6 +3367,7 @@ export class FlowEngine {
     item.updatedAt = this.iso()
     this.note(c, 'work-item.cancelled', `工作項目「${item.title}」取消：${reason}`)
     this.releaseWorktree(c, item, '取消')
+    this.maybeHolisticPass(c, cfg)
     const flow = findFlow(cfg.flows, c.flowId)
     const join = flow ? joinNode(flow) : undefined
     if (flow && join) this.maybeJoin(c, cfg, flow, join)
@@ -3561,6 +3593,22 @@ export class FlowEngine {
         spec.dueAfterHours !== undefined && schedule
           ? new Date(start + spec.dueAfterHours * 3_600_000).toISOString()
           : null
+      // #92 排程排的優化工作項目：記下目標與範圍（去重、驗證人選、提示用）
+      if (item.role === OPTIMIZATION_ROLE) {
+        const target = spec.optimization?.target ?? spec.title
+        const scope = spec.optimization?.scope ?? 'performance'
+        const depRoles = (spec.dependsOn ?? []).map(
+          (x) => specs.find((y) => y.id === x)?.role ?? '',
+        )
+        item.source = 'optimization'
+        item.optimization = this.optimizationMeta({
+          trigger: 'schedule',
+          target,
+          evidence: `排程規劃師排的（需求或架構文件的目標）：${spec.doneWhen}`,
+          scope: [scope],
+          ui: spec.optimization?.ui ?? depRoles.some((r) => UI_WORK_ROLES.has(r)),
+        })
+      }
       // 案件不需要畫面：只有「要畫面才派」的 agent 負責的工作項目（設計、畫面驗證）直接略過
       if (item.role && !c.needsUi && roleNeedsUi(cfg.departments, item.role)) {
         item.status = 'cancelled'
@@ -3668,6 +3716,8 @@ export class FlowEngine {
           this.resolveMismatch(c, m, `工作項目「${item.title}」修正完成（已驗證、審查）`, null)
         }
       }
+      // #92：必要的工作項目都合併了 → 排一次整體優化（放在匯合前面：有新的工作項目就先不彙整）
+      this.maybeHolisticPass(c, cfg)
     }
     this.maybeJoin(c, cfg, flow, join)
   }
@@ -3950,6 +4000,431 @@ export class FlowEngine {
     }
   }
 
+  /* ───────── #92 優化工程師：需要時才派 ───────── */
+
+  /** 公司裡有沒有負責 optimization 角色的 agent（舊的 16 個 agent 公司沒有：觸發一律略過） */
+  private optimizerAvailable(cfg: FlowCompanyConfig): boolean {
+    return roleCandidates(cfg.departments, OPTIMIZATION_ROLE, true).length > 0
+  }
+
+  private optimizationMeta(init: {
+    trigger: OptimizationTrigger
+    target: string
+    evidence: string
+    scope: OptimizationScope[]
+    ui: boolean
+    sourceWorkItemId?: string | null
+    requestedBy?: string | null
+    group?: WorkItemOptimization['group']
+    key?: string
+  }): WorkItemOptimization {
+    return {
+      trigger: init.trigger,
+      key: init.key ?? optimizationKey(init.scope[0] ?? 'performance', init.target),
+      target: init.target.slice(0, 500),
+      evidence: init.evidence.slice(0, 4000),
+      scope: init.scope,
+      ui: init.ui,
+      sourceWorkItemId: init.sourceWorkItemId ?? null,
+      requestedBy: init.requestedBy ?? null,
+      group: init.group ?? null,
+      metrics: [],
+      improved: null,
+    }
+  }
+
+  /** 這個案件的優化工作項目（排程排的、驗證／審查提出的、整體優化；平台略過的不算） */
+  private optimizationItems(c: FlowCase): WorkItem[] {
+    return c.workItems.filter(
+      (w) => w.role === OPTIMIZATION_ROLE && !(w.status === 'cancelled' && w.skipReason),
+    )
+  }
+
+  /** 優化工作項目的預算還剩幾個 */
+  private optimizationBudgetLeft(c: FlowCase): number {
+    const max = this.o.settings.maxOptimizationItems ?? DEFAULT_MAX_OPTIMIZATION_ITEMS
+    return Math.max(0, max - this.optimizationItems(c).length)
+  }
+
+  /**
+   * 開一個優化工作項目給優化工程師（之後照常驗證、審查）：同樣的目標（範圍＋目標）已經有就不開；
+   * 預算用完、公司沒有優化工程師、流程沒有派工節點也不開。回傳新的工作項目或 null
+   */
+  private createOptimizationItem(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    meta: WorkItemOptimization,
+    opts: { stepId?: string; runId?: string; inputs?: string[] } = {},
+  ): WorkItem | null {
+    const refs = { stepId: opts.stepId ?? null, runId: opts.runId ?? null }
+    const label = `優化需求「${meta.target}」`
+    if (!this.optimizerAvailable(cfg)) {
+      this.note(
+        c,
+        'optimization.unavailable',
+        `${label}略過：公司裡沒有優化工程師（舊的編制，升級後才有）`,
+        refs,
+      )
+      return null
+    }
+    const dup = this.optimizationItems(c).find((w) => w.optimization?.key === meta.key)
+    if (dup) {
+      this.note(
+        c,
+        'optimization.duplicate',
+        `${label}跟已經有的優化工作項目「${dup.title}」（${dup.id}）一樣，不再開一次`,
+        refs,
+      )
+      return null
+    }
+    if (this.optimizationBudgetLeft(c) <= 0) {
+      const max = this.o.settings.maxOptimizationItems ?? DEFAULT_MAX_OPTIMIZATION_ITEMS
+      this.note(
+        c,
+        'optimization.budget-exhausted',
+        `${label}略過：這個案件的優化工作項目已經 ${max} 個（預算用完）`,
+        refs,
+      )
+      return null
+    }
+    const flow = findFlow(cfg.flows, c.flowId)
+    const st = flow ? splitTarget(flow) : null
+    if (!flow || !st) {
+      this.note(c, 'optimization.unavailable', `${label}略過：流程圖上沒有派工作項目的節點`, refs)
+      return null
+    }
+    const trigger = {
+      schedule: '排程',
+      verification: '驗證提出',
+      review: '審查提出',
+      holistic: '整體優化',
+    }[meta.trigger]
+    const item = this.addWorkItem(
+      c,
+      {
+        id: this.uniqueWorkItemId(c, `wi-${c.workItems.length + 1}`),
+        title: `優化（${trigger}）：${meta.target}`.slice(0, 200),
+        doneWhen: `${meta.target}；附優化前後的數據（怎麼量的），既有測試全部通過、行為不變`.slice(
+          0,
+          4000,
+        ),
+      },
+      false,
+      'optimization',
+    )
+    item.role = OPTIMIZATION_ROLE
+    item.optimization = meta
+    // 驗證／審查提出的：等原本的工作項目合併進 main 才開工（worktree 從那時的 main 開，看得到它的程式）
+    item.dependsOn =
+      meta.sourceWorkItemId && c.workItems.some((w) => w.id === meta.sourceWorkItemId)
+        ? [meta.sourceWorkItemId]
+        : []
+    const wo = this.addHandoff(c, {
+      kind: 'work-order',
+      from: PLATFORM,
+      to: this.nodeParty(st.target),
+      done: `工作單：${item.title}`,
+      sections: [
+        { title: '做什麼', body: item.title },
+        { title: '交給誰', body: this.describeAssignee(cfg, st.target, item) },
+        { title: '什麼時候算做完', body: item.doneWhen },
+        ...this.optimizationWorkOrderSections(c, item),
+      ],
+      workItemId: item.id,
+      attachments: [],
+    })
+    this.copyToDocs(c, cfg, wo)
+    this.createStep(c, {
+      kind: 'main',
+      flowId: flow.id,
+      node: st.target,
+      workItemId: item.id,
+      inputHandoffIds: [...(opts.inputs ?? []), wo.id],
+    })
+    this.note(
+      c,
+      'optimization.created',
+      `平台開優化工作項目「${item.title}」（${item.id}）給優化工程師（${trigger}；之後照常驗證、審查${item.dependsOn.length > 0 ? `；等「${item.dependsOn.join('、')}」合併進 main 才開工` : ''}）`,
+      { ...refs, handoffId: wo.id },
+    )
+    return item
+  }
+
+  /** 優化工作單裡的「優化目標」段落 */
+  private optimizationWorkOrderSections(
+    c: FlowCase,
+    item: WorkItem,
+  ): Array<{ title: string; body: string }> {
+    const o = item.optimization
+    if (!o) return []
+    const src = o.sourceWorkItemId ? c.workItems.find((w) => w.id === o.sourceWorkItemId) : null
+    return [
+      {
+        title: '優化目標',
+        body: [
+          `目標：${o.target}`,
+          `範圍：${o.scope.map((x) => OPTIMIZATION_SCOPE_NAMES[x]).join('、')}`,
+          `從哪來：${{ schedule: '排程規劃師排的', verification: '驗證提出', review: '審查提出', holistic: `「${o.group === 'must' ? '必要' : (o.group ?? '')}」的工作項目都合併後，平台排的整體優化（效能、重複的程式、不需要的套件都看）` }[o.trigger]}${src ? `（工作項目 ${src.id}「${src.title}」）` : ''}`,
+          ...(o.evidence ? [`證據：${o.evidence}`] : []),
+          '規則：先量（優化前）→ 改 → 用同樣的方法再量（優化後），details.metrics 一定要有；既有測試全部要過、不能改變行為；數據沒有改善審查不會合併',
+        ].join('\n'),
+      },
+    ]
+  }
+
+  /** 提示裡的「優化」段落：優化工作項目的目標、規則與（驗證、審查看的）優化前後數據 */
+  private optimizationSection(
+    c: FlowCase,
+    dept: DepartmentConfig,
+    agent: AgentConfig,
+    s: FlowStep,
+  ): string[] {
+    if (s.kind !== 'main' || !s.workItemId) return []
+    const item = c.workItems.find((w) => w.id === s.workItemId)
+    const o = item?.optimization
+    if (!item || item.role !== OPTIMIZATION_ROLE || !o) return []
+    const format = agentFormatId(dept, agent)
+    const lines = [
+      '## 優化工作項目（#92）',
+      ...this.optimizationWorkOrderSections(c, item).map((x) => x.body),
+    ]
+    if (o.metrics.length > 0) {
+      const cmp = compareOptimizationMetrics(o.metrics)
+      lines.push(
+        '### 優化工程師交出的優化前後數據',
+        ...o.metrics.map((m) => `- ${describeOptimizationMetric(m)}`),
+        `平台照數據算的結果：${cmp.improved ? `**有改善**（變好：${cmp.better.join('、')}）` : `**沒有改善**（${cmp.worse.length > 0 ? `變差：${cmp.worse.join('、')}` : '沒有一項變好'}）`}`,
+      )
+    }
+    if (format === 'verification-report') {
+      lines.push(
+        '- 你要**跑全部既有的測試**（details.automatedTests 寫跑全部測試的指令），任何一個不過就是行為變了：decision=reject；照上面的量法再量一次，數字對不上就寫在 criteria 並退件。',
+      )
+    } else if (dept.permissions.canMerge) {
+      lines.push(
+        '- **數據沒有改善（沒有一項變好、或有一項變差）就不要合併**：decision=reject，comments 寫一條 must-fix。平台會檢查：沒有改善卻交 pass 會被退回。',
+      )
+    }
+    return [lines.join('\n')]
+  }
+
+  /** 驗證、審查交出的優化需求：hard 的照舊退件（不另外開）；其他的開工作項目給優化工程師 */
+  private onOptimizationRequests(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): void {
+    if (d.decision === 'question') return
+    const trigger: OptimizationTrigger | null =
+      d.formatId === 'verification-report'
+        ? 'verification'
+        : d.formatId === 'review-notes'
+          ? 'review'
+          : null
+    if (!trigger) return
+    const details =
+      trigger === 'verification'
+        ? parseDetails('verification-report', d.details)
+        : parseDetails('review-notes', d.details)
+    const reqs = details?.optimizationRequests ?? []
+    if (reqs.length === 0) return
+    const item = c.workItems.find((w) => w.id === step.workItemId)
+    const refs = { stepId: step.id, runId: run.id }
+    const who = this.deptName(cfg, step.departmentId)
+    for (const r of reqs) {
+      if (r.hard) {
+        this.note(
+          c,
+          'optimization.hard',
+          `「${who}」量到硬性目標「${r.target}」沒達到：這是完成條件，照舊退回原本做的人（不另外開優化工作項目）`,
+          refs,
+        )
+        continue
+      }
+      if (item?.role === OPTIMIZATION_ROLE) {
+        this.note(
+          c,
+          'optimization.ignored',
+          `「${who}」在優化工作項目上又提出優化需求「${r.target}」：不再開（避免一直優化下去），寫在交接單給優化工程師參考`,
+          refs,
+        )
+        continue
+      }
+      this.createOptimizationItem(
+        c,
+        cfg,
+        this.optimizationMeta({
+          trigger,
+          target: r.target,
+          evidence: r.evidence,
+          scope: [r.scope],
+          ui: r.ui,
+          sourceWorkItemId: item?.id ?? null,
+          requestedBy: step.agentId,
+        }),
+        refs,
+      )
+    }
+  }
+
+  /**
+   * 優化工程師交出 pass：一定要附優化前後的數據，沒有就平台退回（算一次退件，回到優化工程師）；
+   * 有的話把數據與「有沒有改善」記在工作項目上（審查、網頁看）。回傳 true = 已經退回
+   */
+  private checkOptimizerReport(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+    flow: FlowConfig | undefined,
+    node: FlowNode | undefined,
+  ): boolean {
+    if (d.formatId !== 'optimization-report' || d.decision !== 'pass') return false
+    const item = c.workItems.find((w) => w.id === step.workItemId)
+    if (!item) return false
+    const problems = checkOptimizationMetrics(d.details)
+    if (problems.length > 0 && flow && node?.type === 'department') {
+      const reason = `平台檢查優化報告不合格：${problems.join('；')}`
+      const h = this.addHandoff(c, {
+        kind: 'reject',
+        from: PLATFORM,
+        to: this.nodeParty(node),
+        decision: 'reject',
+        done: '平台檢查優化工程師交出的優化前後數據：沒有',
+        rejectReason: reason,
+        workItemId: item.id,
+        runId: run.id,
+        attachments: [this.runAttachment(run)],
+      })
+      step.status = 'done'
+      this.note(c, 'optimization.metrics-missing', `工作項目「${item.title}」${reason}`, {
+        stepId: step.id,
+        runId: run.id,
+        handoffId: h.id,
+      })
+      this.sendBack(c, cfg, flow, node, item.id, h, reason)
+      return true
+    }
+    const details = parseDetails('optimization-report', d.details)
+    if (!details) return false
+    const cmp = compareOptimizationMetrics(details.metrics)
+    item.optimization ??= this.optimizationMeta({
+      trigger: 'schedule',
+      target: details.target,
+      evidence: '',
+      scope: details.scope,
+      ui: false,
+    })
+    item.optimization.metrics = details.metrics
+    item.optimization.improved = cmp.improved
+    item.updatedAt = this.iso()
+    this.note(
+      c,
+      'optimization.metrics',
+      `優化工程師交出「${item.title}」的優化前後數據：${details.metrics.map(describeOptimizationMetric).join('；')}。${cmp.improved ? '有改善' : '沒有改善（審查不會合併）'}`,
+      { stepId: step.id, runId: run.id },
+    )
+    return false
+  }
+
+  /** 審查對沒有改善的優化工作項目交 pass：平台退回優化工程師（不算審查通過）。回傳 true = 已經退回 */
+  private rejectNotImproved(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): boolean {
+    if (d.decision !== 'pass' || step.kind !== 'main' || !step.workItemId) return false
+    const dept = findDepartment(cfg.departments, step.departmentId)
+    if (!dept?.permissions.canMerge) return false
+    const item = c.workItems.find((w) => w.id === step.workItemId)
+    if (item?.role !== OPTIMIZATION_ROLE || item.optimization?.improved !== false) return false
+    const flow = step.flowId ? findFlow(cfg.flows, step.flowId) : undefined
+    const node = flow && step.nodeId ? findNode(flow, step.nodeId) : undefined
+    if (!flow || node?.type !== 'department') return false
+    const edge = outEdges(flow, node.id, 'reject')[0]
+    const dev = edge ? findNode(flow, edge.to) : undefined
+    if (dev?.type !== 'department') return false
+    const cmp = compareOptimizationMetrics(item.optimization.metrics)
+    const reason = `優化前後的數據沒有改善（${cmp.worse.length > 0 ? `變差：${cmp.worse.join('、')}` : '沒有一項變好'}），不能合併；請優化工程師重做或在 missing 寫明做不到的原因`
+    const h = this.addHandoff(c, {
+      kind: 'reject',
+      from: PLATFORM,
+      to: this.nodeParty(dev),
+      decision: 'reject',
+      done: '平台檢查優化工作項目的數據：審查交了通過，但數據沒有改善',
+      rejectReason: reason,
+      workItemId: item.id,
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    step.status = 'done'
+    this.note(c, 'optimization.not-improved', `工作項目「${item.title}」${reason}`, {
+      stepId: step.id,
+      runId: run.id,
+      handoffId: h.id,
+    })
+    this.copyToDocs(c, cfg, h)
+    this.sendBack(c, cfg, flow, dev, item.id, h, reason)
+    return true
+  }
+
+  /**
+   * 必要（must）的工作項目都合併進 main 後：排一次整體優化（每個案件、每組只一次）。
+   * 開發工作項目（資料庫、後端、前端…，不含優化）少於 HOLISTIC_MIN_DEV_ITEMS 個的小案件不排
+   */
+  private maybeHolisticPass(c: FlowCase, cfg: FlowCompanyConfig): void {
+    const group = 'must' as const
+    if (c.holisticPasses.includes(group)) return
+    const groupItems = c.workItems.filter(
+      (w) => w.priority === group && w.role !== OPTIMIZATION_ROLE,
+    )
+    if (groupItems.length === 0 || groupItems.some((w) => w.status === 'open')) return
+    if (!groupItems.some((w) => w.status === 'done')) return
+    c.holisticPasses.push(group)
+    if (!this.optimizerAvailable(cfg)) return
+    const devRoles = new Set(
+      (findDepartment(cfg.departments, this.devDepartmentId(cfg, c)) ?? { agents: [] }).agents
+        .flatMap((a) => a.workRoles ?? [])
+        .filter((r) => r !== OPTIMIZATION_ROLE),
+    )
+    const devItems = c.workItems.filter(
+      (w) => w.status !== 'cancelled' && !!w.role && devRoles.has(w.role),
+    )
+    if (devItems.length < HOLISTIC_MIN_DEV_ITEMS) {
+      this.note(
+        c,
+        'optimization.holistic-skipped',
+        `「必要」的工作項目都合併了；開發工作項目只有 ${devItems.length} 個（少於 ${HOLISTIC_MIN_DEV_ITEMS} 個的小案件），不排整體優化`,
+      )
+      return
+    }
+    this.createOptimizationItem(
+      c,
+      cfg,
+      this.optimizationMeta({
+        trigger: 'holistic',
+        key: `holistic|${group}`,
+        target: '「必要」功能合併後的整體優化：效能、重複的程式與結構、不需要的套件',
+        evidence: `必要的 ${groupItems.length} 個工作項目都合併進 main（${groupItems.map((w) => w.id).join('、')}）`,
+        scope: ['performance', 'refactor', 'dependencies'],
+        ui: c.needsUi && devItems.some((w) => UI_WORK_ROLES.has(w.role ?? '')),
+        group,
+      }),
+    )
+  }
+
+  /** 派工作項目的節點（圖 2 的開發）在哪個部門 */
+  private devDepartmentId(cfg: FlowCompanyConfig, c: FlowCase): string {
+    const flow = findFlow(cfg.flows, c.flowId)
+    const st = flow ? splitTarget(flow) : null
+    return st?.target.department ?? 'development'
+  }
+
   /* ───────── 派工作 ───────── */
 
   private async dispatchPending(): Promise<void> {
@@ -4026,6 +4501,7 @@ export class FlowEngine {
       canContactUser: dept.permissions.canContactUser,
       extraSections: [
         ...this.worktreeSection(c, dept, s, workdir),
+        ...this.optimizationSection(c, dept, agent, s),
         ...this.librarySections(c, dept),
       ],
       allowedRequests: allowedRequests(cfg.departments, flow, s.nodeId),
@@ -4135,7 +4611,11 @@ export class FlowEngine {
     if (s.agentId && pool.some((a) => a.id === s.agentId)) {
       return { departmentId: dept.id, agentId: s.agentId }
     }
-    const role = item?.role ?? null
+    // #92：跟畫面有關的優化（打包大小、載入時間）在有畫面的案件照前端的工作挑驗證的人（畫面驗證員）
+    const role =
+      item?.role === OPTIMIZATION_ROLE && item.optimization?.ui && c.needsUi
+        ? 'frontend'
+        : (item?.role ?? null)
     const did = c.steps
       .filter(
         (x) =>
@@ -4368,6 +4848,9 @@ export class FlowEngine {
       const plan = c.handoffs.find((h) => h.id === (c.scheduleHandoffId ?? c.approvedPlanHandoffId))
       if (plan) result.workItems = plan.workItems
     }
+    if (rule?.optimizationRequests) result.optimizationRequests = rule.optimizationRequests
+    if (rule?.metrics) result.optimizationMetrics = rule.metrics
+    if (item?.optimization) result.optimizationTarget = item.optimization.target
     if (rule?.mismatches) result.mismatches = rule.mismatches
     if (rule?.skill) result.skill = rule.skill
     else if (s.kind === 'skill-revise' && s.skillId && s.skillVersion) {
@@ -4750,6 +5233,7 @@ export class FlowEngine {
       dueAt: null,
       lateNotifiedAt: null,
       skipReason: null,
+      optimization: null,
       createdAt: time,
       updatedAt: time,
     }
@@ -4920,6 +5404,7 @@ export function fakeScheduleItems(script: {
     priority?: WorkItemSpec['priority']
     estimateHours?: number | undefined
     dueAfterHours?: number | undefined
+    optimization?: WorkItemSpec['optimization']
   }>
 }): WorkItemSpec[] {
   const out: WorkItemSpec[] = []
@@ -4938,6 +5423,7 @@ export function fakeScheduleItems(script: {
       priority: w.priority ?? 'must',
       estimateHours: est,
       dueAfterHours: w.dueAfterHours ?? depDue + est,
+      ...(w.optimization ? { optimization: w.optimization } : {}),
     })
   })
   return out
