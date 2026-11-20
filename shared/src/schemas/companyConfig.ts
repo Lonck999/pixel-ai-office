@@ -178,6 +178,22 @@ function checkDepartments(file: DepartmentsFile, errors: ConfigError[]): void {
         message: `部門「${dep.id}」的交付格式「${dep.deliverableFormat}」不存在於 deliverableFormats`,
       })
     }
+    dep.agents.forEach((a, j) => {
+      if (a.toolProfile !== undefined && !profileIds.has(a.toolProfile)) {
+        errors.push({
+          file: f,
+          path: `departments[${i}].agents[${j}].toolProfile`,
+          message: `agent「${a.id}」的工具權限設定「${a.toolProfile}」不存在於 toolProfiles（可用：${[...profileIds].join('、')}）`,
+        })
+      }
+      if (a.deliverableFormat !== undefined && !formatIds.has(a.deliverableFormat)) {
+        errors.push({
+          file: f,
+          path: `departments[${i}].agents[${j}].deliverableFormat`,
+          message: `agent「${a.id}」的交付格式「${a.deliverableFormat}」不存在於 deliverableFormats`,
+        })
+      }
+    })
   })
 }
 

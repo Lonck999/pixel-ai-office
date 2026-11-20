@@ -36,6 +36,14 @@ export const flowNodeSchema = z.discriminatedUnion(
          * 之後每個工作項目各自往下走；join = 等所有工作項目都走到這裡才做一次（例如完成報告）
          */
         workItems: z.enum(['split', 'join']).optional(),
+        /**
+         * 照工作項目找人（#88）：role = 找 workRoles 有這個工作項目 role 的 agent（可以跨部門，例如 ui-ux 給設計部門），
+         * 而且工作項目的依賴（dependsOn）都合併進 main 才派；verifier = 在這個部門裡挑驗證的人
+         * （verifiesRoles 有這個 role 的優先；案件不需要畫面時不挑 requiresUi 的 agent）
+         */
+        assign: z.enum(['role', 'verifier']).optional(),
+        /** assign=role 時，工作項目沒寫 role（例如結案前使用者回報、文件對不上開的修正）用哪個角色 */
+        defaultRole: idSchema.optional(),
       })
       .strict(),
     z.object({ type: z.literal('user'), id: idSchema, label: labelSchema }).strict(),

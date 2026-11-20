@@ -75,17 +75,25 @@ describe('預設公司設定', () => {
     expect(deps.filter((d) => d.permissions.canMerge).map((d) => d.id)).toEqual(['review'])
   })
 
-  it('流程含退件迴圈與規劃確認關卡，公司預設要確認規劃', () => {
+  it('流程含退件迴圈與架構核准關卡（#88），公司預設要核准', () => {
     const result = validateCompanyConfig(loadDefaults())
     if (!result.ok) throw new Error('預設設定沒過')
     const { flows, company } = result.config
     expect(company.settings.requireUserConfirmPlan).toBe(true)
     const f1 = flows.flows.find((f) => f.id === 'requirement-to-plan')
     const f2 = flows.flows.find((f) => f.id === 'dispatch-to-done')
-    expect(f1?.edges.some((e) => e.kind === 'reject' && e.from === 'plan' && e.to === 'req')).toBe(
-      true,
+    const f1Rejects = f1?.edges.filter((e) => e.kind === 'reject').map((e) => `${e.from}->${e.to}`)
+    expect(f1Rejects).toEqual(['architecture->req', 'schedule->architecture'])
+    // 只有架構文件要使用者核准；排程不用（核准後直接到排程規劃師，排程交出就進圖 2）
+    expect(f1?.nodes.filter((n) => n.type === 'userGate').map((n) => n.id)).toEqual([
+      'confirm-architecture',
+    ])
+    expect(f1?.edges.find((e) => e.kind === 'approve')?.to).toBe('schedule')
+    expect(f1?.edges.find((e) => e.from === 'schedule' && e.kind === 'handoff')?.to).toBe(
+      'to-dispatch',
     )
-    expect(f1?.nodes.some((n) => n.type === 'userGate')).toBe(true)
+    expect(f2?.nodes.find((n) => n.id === 'dev')).toMatchObject({ assign: 'role' })
+    expect(f2?.nodes.find((n) => n.id === 'verify')).toMatchObject({ assign: 'verifier' })
     const rejects = f2?.edges.filter((e) => e.kind === 'reject').map((e) => `${e.from}->${e.to}`)
     expect(rejects).toEqual(['verify->dev', 'review->dev'])
   })
@@ -151,7 +159,7 @@ describe('錯誤的設定', () => {
     const raw = loadDefaults()
     ;(raw.flows as Loose).flows[0].edges.push({
       id: 'e-plan-ask-user',
-      from: 'plan',
+      from: 'architecture',
       to: 'user-answer',
       kind: 'query',
       bidirectional: true,
@@ -163,7 +171,7 @@ describe('錯誤的設定', () => {
     const raw = loadDefaults()
     const flow = (raw.flows as Loose).flows[0]
     flow.edges = flow.edges.filter((e: Loose) => e.kind !== 'revise')
-    flow.nodes.find((n: Loose) => n.id === 'confirm-plan').settingKey = 'alwaysYes'
+    flow.nodes.find((n: Loose) => n.id === 'confirm-architecture').settingKey = 'alwaysYes'
     const msgs = messages(raw)
     expect(msgs.some((m) => m.includes('要同時有「可以」（approve）與「要改」（revise）'))).toBe(
       true,

@@ -17,6 +17,8 @@ export const NIGHT_QUEUED_KINDS = [
   'reminder',
   'quota-paused',
   'quota-resumed',
+  /** #88 專案經理追進度：排程裡的工作項目落後 */
+  'schedule-late',
 ] as const
 export type NightQueuedKind = (typeof NIGHT_QUEUED_KINDS)[number]
 
@@ -161,7 +163,8 @@ export const morningReportCompanySchema = z
 
 export const morningReportWaitingSchema = z
   .object({
-    kind: z.enum(['question', 'gate']),
+    /** late = #88 進度落後的工作項目（專案經理的通知，不用回答） */
+    kind: z.enum(['question', 'gate', 'late']),
     id: z.string(),
     companyId: z.string(),
     companyName: z.string(),
