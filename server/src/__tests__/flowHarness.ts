@@ -312,16 +312,36 @@ export async function until(
 
 /** 等到案件安定下來：沒有在跑的工作、沒有待派的步驟 */
 export async function settle(h: Harness, caseId: string, timeoutMs = 5000): Promise<FlowCase> {
-  await until(
-    h,
-    () => {
-      const c = h.engine.getCase(caseId)
-      const busy = c.steps.some((s) => s.status === 'pending' || s.status === 'dispatched')
-      return !busy
-    },
-    `案件 ${caseId} 安定`,
-    timeoutMs,
-  )
+  try {
+    await until(
+      h,
+      () => {
+        const c = h.engine.getCase(caseId)
+        const busy = c.steps.some((s) => s.status === 'pending' || s.status === 'dispatched')
+        return !busy
+      },
+      `案件 ${caseId} 安定`,
+      timeoutMs,
+    )
+  } catch (err) {
+    // 除錯用：PAO_DEBUG_TIMELINE=1 時印出最後的時間軸與還沒做完的步驟
+    if (process.env.PAO_DEBUG_TIMELINE) {
+      const cur = h.engine.getCase(caseId)
+      console.log(
+        cur.timeline
+          .slice(-20)
+          .map((t) => `${t.type} ${t.message.slice(0, 300)}`)
+          .join('\n'),
+      )
+      console.log(
+        cur.steps
+          .filter((k) => k.status !== 'done')
+          .map((k) => `${k.id} ${k.kind} ${k.nodeId} ${k.agentId} ${k.status}`)
+          .join('\n'),
+      )
+    }
+    throw err
+  }
   return h.engine.getCase(caseId)
 }
 

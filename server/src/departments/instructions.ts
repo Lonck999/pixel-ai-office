@@ -161,7 +161,7 @@ export function describeDeliverableContract(
     ...(formatId === 'schedule'
       ? [
           '',
-          `workItems 範例（排程的每個工作項目都要有 role、dependsOn、priority、estimateHours、dueAfterHours；priority 只能是 "must"｜"important"｜"nice"）：\n\`\`\`text\n${JSON.stringify(SCHEDULE_WORK_ITEMS_EXAMPLE, null, 2)}\n\`\`\``,
+          `workItems 範例（排程的每個工作項目都要有 role、dependsOn、priority、estimateMinutes、dueAfterMinutes（分鐘）、covers（這一項完成哪些驗收條件，用平台給的編號 ac-N，沒有就 []）；priority 只能是 "must"｜"important"｜"nice"；scaffold: true 只有工作內容說「公司工作區還沒有專案」時才寫、而且只能有一個）：\n\`\`\`text\n${JSON.stringify(SCHEDULE_WORK_ITEMS_EXAMPLE, null, 2)}\n\`\`\``,
         ]
       : []),
     '',
