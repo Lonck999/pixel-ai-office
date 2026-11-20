@@ -33,7 +33,29 @@ const loaded = shallowRef<LoadedPack | null>(null)
 const loadError = ref<string | null>(null)
 const selectedId = ref<string | null>(null)
 const hover = ref<{ agentId: string | null; x: number; y: number }>({ agentId: null, x: 0, y: 0 })
-const feed = useOfficeFeed(companyId)
+const feed = useOfficeFeed(companyId, {
+  onConfigChange: (change) => void reloadOffice(change),
+})
+/** 部門分工升級／還原後的提示（#89） */
+const configNotice = ref<string | null>(null)
+
+/** 部門分工換了：重抓格局與部門、清掉舊的 agent 狀態再抓快照（座位換成新的） */
+async function reloadOffice(change: 'config-upgraded' | 'config-rolled-back'): Promise<void> {
+  try {
+    const o = await officeApi.getOffice(companyId)
+    office.value = o
+    scene.value = buildScene(o.layout)
+    feed.reset()
+    await feed.snapshot()
+    const n = o.departments.reduce((sum, d) => sum + d.agents.length, 0)
+    configNotice.value =
+      change === 'config-upgraded'
+        ? `部門分工已升級，座位重新載入（${n} 個 agent）`
+        : `部門分工已還原成升級前的設定（${n} 個 agent）`
+  } catch (err) {
+    loadError.value = err instanceof Error ? err.message : String(err)
+  }
+}
 let demoTimer: ReturnType<typeof setInterval> | null = null
 
 /** 公司狀態（別的分頁暫停／封存時經 SSE 馬上更新） */
@@ -181,6 +203,15 @@ onUnmounted(() => {
     </div>
     <p v-if="loadError" class="error" role="alert">{{ loadError }}</p>
     <p v-else-if="feed.error.value" class="error" role="alert">{{ feed.error.value }}</p>
+    <p
+      v-if="configNotice"
+      class="company-banner upgraded"
+      role="status"
+      data-testid="config-notice"
+    >
+      {{ configNotice }}
+      <button type="button" @click="configNotice = null">知道了</button>
+    </p>
     <p
       v-if="companyStatus === 'archived'"
       class="company-banner archived"
@@ -331,6 +362,11 @@ h1 small {
   background: #fff4d6;
   color: #6b4b00;
   border: 1px solid #e6c36a;
+}
+.company-banner.upgraded {
+  background: #dff5e3;
+  color: #1d5a2c;
+  border: 1px solid #9fd3aa;
 }
 .company-banner.archived {
   background: #f1e3e3;

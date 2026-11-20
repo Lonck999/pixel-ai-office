@@ -48,15 +48,9 @@ export const TEMPLATE_DIR = join(REPO_ROOT, 'config', 'defaults')
  * #88 之前的預設設定（11 個 agent、規劃書確認關卡、開發一個人做所有工作項目），原封不動複製自 main。
  * 既有的流程測試用它跑：證明舊公司的設定資料夾（開公司時複製的舊版）升級平台後照常運作。
  * 新的部門與流程（架構核准、排程直接派工、照角色派工）的測試用 TEMPLATE_DIR。
+ * #89 起放在 config/history/v1-11-agents/（一鍵升級用它判斷哪些是使用者自己改的）
  */
-export const LEGACY_TEMPLATE_DIR = join(
-  REPO_ROOT,
-  'server',
-  'src',
-  '__tests__',
-  'fixtures',
-  'legacy-config',
-)
+export const LEGACY_TEMPLATE_DIR = join(REPO_ROOT, 'config', 'history', 'v1-11-agents')
 
 export class Clock {
   t: number

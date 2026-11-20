@@ -5,7 +5,11 @@ import { nextTick, onMounted, onUnmounted, ref } from 'vue'
  * 簡單的對話框（role="dialog"、aria-modal）：開啟時焦點移到第一個輸入框或按鈕、
  * Tab 在框內循環、Esc 或點背景關閉、關閉後焦點回到原本的按鈕。
  */
-defineProps<{ title: string; labelId: string }>()
+defineProps<{
+  title: string
+  labelId: string
+  /** 寬版（內容多的對話框，例如升級預覽） */ wide?: boolean
+}>()
 const emit = defineEmits<{ close: [] }>()
 const box = ref<HTMLDivElement | null>(null)
 let returnFocus: HTMLElement | null = null
@@ -55,6 +59,7 @@ onUnmounted(() => {
     <div
       ref="box"
       class="dialog"
+      :class="{ wide }"
       role="dialog"
       aria-modal="true"
       :aria-labelledby="labelId"
@@ -83,6 +88,11 @@ onUnmounted(() => {
   padding: 16px 18px;
   width: min(420px, 100%);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+.dialog.wide {
+  width: min(760px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
 }
 h2 {
   font-size: 18px;

@@ -112,9 +112,11 @@ describe('REST API', () => {
     })
 
     const files = await readdir(store.configDir('beta'))
-    // fake-scenario.json 是選用的假 agent 劇本（#64），範本有就一起複製
+    // fake-scenario.json 是選用的假 agent 劇本（#64），範本有就一起複製；
+    // config-version.json 記錄部門分工是哪一版（#89 一鍵升級用）
     expect(files.sort()).toEqual([
       'company.json',
+      'config-version.json',
       'departments.json',
       'fake-scenario.json',
       'flows.json',

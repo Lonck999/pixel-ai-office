@@ -68,6 +68,12 @@ function json(body: unknown, status = 200): Response {
 let serverCompany: CompanyRecord
 let serverAgents: AgentStatus[]
 let serverPause: QuotaPause | null
+let serverDepartments: Array<{
+  id: string
+  name: string
+  agents: Array<{ id: string; name: string }>
+}>
+let officeFetches = 0
 
 function agent(over: Partial<AgentStatus> = {}): AgentStatus {
   return {
@@ -120,14 +126,23 @@ beforeEach(async () => {
   serverCompany = company()
   serverAgents = []
   serverPause = null
+  serverDepartments = []
+  officeFetches = 0
   vi.stubGlobal(
     'fetch',
     vi.fn<typeof fetch>((input) => {
       const url = String(input)
-      if (url === '/api/companies/acme/office')
+      if (url === '/api/companies/acme/office') {
+        officeFetches++
         return Promise.resolve(
-          json({ companyId: 'acme', companyName: '甲公司', layout, departments: [] }),
+          json({
+            companyId: 'acme',
+            companyName: '甲公司',
+            layout,
+            departments: serverDepartments,
+          }),
         )
+      }
       if (url === '/api/companies/acme/agents')
         return Promise.resolve(
           json({
@@ -241,5 +256,74 @@ describe('OfficeView（agent 的額度暫停標籤）', () => {
     expect(w.find('[data-test="agent-item-requirements-1"]').text()).toContain(
       '額度已達上限（重置 每週額度 11/19 18:00（台灣時間））',
     )
+  })
+})
+
+describe('OfficeView（#89 部門分工升級）', () => {
+  it('收到這家公司的 config-upgraded：重抓格局與 agent，拿掉的 agent 不留在畫面上', async () => {
+    serverDepartments = [
+      { id: 'planning', name: '規劃', agents: [{ id: 'planning-1', name: '規劃' }] },
+    ]
+    serverAgents = [
+      agent({
+        departmentId: 'planning',
+        agentId: 'planning-1',
+        agentName: '老規劃',
+        state: 'idle',
+        pausedReason: null,
+      }),
+    ]
+    const w = await mountView()
+    expect(officeFetches).toBe(1)
+    expect(w.text()).toContain('老規劃')
+    serverDepartments = [
+      {
+        id: 'planning',
+        name: '規劃',
+        agents: [
+          { id: 'architect', name: '架構師' },
+          { id: 'scheduler', name: '排程規劃師' },
+        ],
+      },
+    ]
+    serverAgents = [
+      agent({
+        departmentId: 'planning',
+        agentId: 'architect',
+        agentName: '架構師',
+        state: 'idle',
+        pausedReason: null,
+        updatedAt: T1,
+      }),
+      agent({
+        departmentId: 'planning',
+        agentId: 'scheduler',
+        agentName: '排程規劃師',
+        state: 'idle',
+        pausedReason: null,
+        updatedAt: T1,
+      }),
+    ]
+    // 別家公司升級不影響
+    FakeEventSource.last!.emit('company.updated', {
+      type: 'company.updated',
+      change: 'config-upgraded',
+      company: company({ id: 'other', updatedAt: T1 }),
+    })
+    await flushPromises()
+    expect(officeFetches).toBe(1)
+    FakeEventSource.last!.emit('company.updated', {
+      type: 'company.updated',
+      change: 'config-upgraded',
+      company: company({ updatedAt: T1 }),
+    })
+    await flushPromises()
+    expect(officeFetches).toBe(2)
+    expect(w.find('[data-testid="config-notice"]').text()).toContain(
+      '部門分工已升級，座位重新載入（2 個 agent）',
+    )
+    expect(w.text()).toContain('架構師')
+    expect(w.text()).toContain('排程規劃師')
+    expect(w.text()).not.toContain('老規劃')
   })
 })

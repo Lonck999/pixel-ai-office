@@ -136,6 +136,14 @@ async function main(): Promise<void> {
       beforeArchive: (id) => manager.archiveCompany(id),
       afterPriorityChange: () => manager.companiesChanged(),
     },
+    // 一鍵升級部門分工（#89）：以前的預設版本在 config/history；換了設定就丟掉快取的部門與流程
+    upgrade: {
+      historyDir: join(config.configDir, 'history'),
+      afterConfigChange: async (id) => {
+        flowDirectory.invalidate(id)
+        await manager.companyConfigChanged(id)
+      },
+    },
   })
   // 流程引擎（#64）
   const flowDirectory = new StoreFlowDirectory(store)
@@ -168,6 +176,11 @@ async function main(): Promise<void> {
           }),
         }
       : {}),
+  })
+  // 判斷能不能升級部門分工（#89）：這家公司排隊／執行中／暫停中的工作與案件
+  service.setUpgradeActivity({
+    runs: (id) => manager.listRuns({ companyId: id }),
+    cases: (id) => engine.allCases().filter((c) => c.companyId === id),
   })
   // 用量（聽事件）與工作紀錄：要在 agent 執行層 init 之前接上，重新排隊的工作用量才不會漏
   const companyNames = new Map<string, string>()

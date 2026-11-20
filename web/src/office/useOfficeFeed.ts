@@ -22,7 +22,13 @@ export const OFFICE_EVENT_TYPES: PlatformEvent['type'][] = [
  * 連上 /api/agents/stream，用 reduceFeed 維護這家公司的即時狀態。
  * 連上（ready）就重抓一次快照（第一次載入與斷線重連都一樣），避免漏掉斷線期間的變化。
  */
-export function useOfficeFeed(companyId: string) {
+export function useOfficeFeed(
+  companyId: string,
+  options: {
+    /** 這家公司的部門分工升級／還原了（#89）：辦公室要重抓座位與 agent */
+    onConfigChange?: (change: 'config-upgraded' | 'config-rolled-back') => void
+  } = {},
+) {
   const state = shallowRef<OfficeFeedState>(emptyFeed(companyId))
   const connected = ref(false)
   const error = ref<string | null>(null)
@@ -77,7 +83,20 @@ export function useOfficeFeed(companyId: string) {
     }, 500)
   }
 
+  /** 清掉目前的狀態（部門換了，拿掉的 agent 不要留在畫面上） */
+  function reset(): void {
+    state.value = emptyFeed(companyId)
+    checkedRuns.clear()
+  }
+
   function apply(e: PlatformEvent): void {
+    if (
+      e.type === 'company.updated' &&
+      e.company.id === companyId &&
+      (e.change === 'config-upgraded' || e.change === 'config-rolled-back')
+    ) {
+      options.onConfigChange?.(e.change)
+    }
     const nextCompany = officeCompanyAfter(company.value, e, companyId)
     if (nextCompany !== company.value) company.value = nextCompany
     if (e.type === 'quota.paused') quotaPause.value = e.pause
@@ -123,5 +142,16 @@ export function useOfficeFeed(companyId: string) {
 
   onUnmounted(disconnect)
 
-  return { state, company, quotaPause, connected, error, snapshot, connect, disconnect, apply }
+  return {
+    state,
+    company,
+    quotaPause,
+    connected,
+    error,
+    snapshot,
+    connect,
+    disconnect,
+    apply,
+    reset,
+  }
 }
