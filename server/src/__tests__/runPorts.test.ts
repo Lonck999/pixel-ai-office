@@ -12,7 +12,9 @@ import {
   DockerExecLauncher,
   LocalLauncher,
   buildExecArgs,
+  descendantPids,
   parseNetstatListeners,
+  parseProcessTable,
   runEnv,
 } from '../agents/runnerLauncher.ts'
 import type { CleanupResult, LaunchSpec, RunnerHandle } from '../agents/runnerLauncher.ts'
@@ -137,6 +139,25 @@ describe('連接埠區段：環境變數與 docker 參數', () => {
       () => new Function('require', 'process', 'console', CONTAINER_CLEANUP_SCRIPT),
     ).not.toThrow()
     expect(CONTAINER_CLEANUP_SCRIPT).toContain("split('\\0')")
+  })
+
+  it('parseProcessTable＋descendantPids：只算這次 runner 開出來、而且是工作開始後才建立的程序', () => {
+    const rows = parseProcessTable(
+      [
+        '100 1 5000',
+        '200 100 6000',
+        '201 200 6100',
+        '300 999 6200',
+        '400 100 1000',
+        '亂碼',
+        '',
+      ].join('\r\n'),
+    )
+    expect(rows).toHaveLength(5)
+    // 200 是 runner（100）的子程序、201 是孫程序；300 是別人的；400 的父程序 pid 一樣但早就存在（pid 被重複使用）
+    expect([...descendantPids(rows, 100, 5000)].sort()).toEqual([200, 201])
+    // 別人的程序（就算剛好在這段連接埠上聽）不在裡面
+    expect(descendantPids(rows, 100, 5000).has(300)).toBe(false)
   })
 
   it('parseNetstatListeners：只看這一段連接埠上 LISTENING 的程序', () => {

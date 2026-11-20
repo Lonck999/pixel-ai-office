@@ -73,6 +73,54 @@ export function parseNetstatListeners(
   return found
 }
 
+/** 列出 Windows 上每個程序的「pid 父程序 pid 建立時間（UTC 毫秒）」，一行一個 */
+export const WINDOWS_PROCESS_TABLE_ARGS = [
+  '-NoProfile',
+  '-NonInteractive',
+  '-Command',
+  "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }",
+]
+
+export interface ProcessRow {
+  pid: number
+  ppid: number
+  createdAt: number
+}
+
+/** 解析 WINDOWS_PROCESS_TABLE_ARGS 的輸出；看不懂的行跳過 */
+export function parseProcessTable(out: string): ProcessRow[] {
+  const rows: ProcessRow[] = []
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line)
+    if (!m) continue
+    rows.push({ pid: Number(m[1]), ppid: Number(m[2]), createdAt: Number(m[3]) })
+  }
+  return rows
+}
+
+/**
+ * rootPid 開出來的所有程序（子、孫…），不含 rootPid 自己。
+ * 只算建立時間不早於 since 的程序：早於它的一定不是這次工作開的（父程序的 pid 被重複使用）。
+ */
+export function descendantPids(
+  rows: readonly ProcessRow[],
+  rootPid: number,
+  since: number,
+): Set<number> {
+  const out = new Set<number>()
+  const queue = [rootPid]
+  while (queue.length > 0) {
+    const parent = queue.pop()!
+    for (const r of rows) {
+      if (r.ppid !== parent || r.pid === rootPid || out.has(r.pid)) continue
+      if (r.createdAt < since) continue
+      out.add(r.pid)
+      queue.push(r.pid)
+    }
+  }
+  return out
+}
+
 function execText(bin: string, args: string[]): Promise<string> {
   return new Promise((resolve) => {
     execFile(bin, args, { windowsHide: true, timeout: 20_000 }, (_err, stdout) =>
@@ -356,6 +404,7 @@ export class LocalLauncher implements RunnerLauncher {
           )
         : Promise.resolve(new Map<number, number>())
     // 其他系統：runner 自己一個程序群組，結束後整組結束
+    const startedAt = Date.now() - 2000
     const child = spawn(node, args, {
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -379,14 +428,35 @@ export class LocalLauncher implements RunnerLauncher {
         ports.base,
         ports.count,
       )
+      // 只結束「這次 runner 開出來的程序」：光看連接埠會誤殺剛好在這段連接埠上聽的別人的程序
+      // （主機上跑的其他程式）。Windows 的程序結束後，子程序的 ParentProcessId 不會變，所以從 runner 的
+      // pid 往下找得到它留下的程序；建立時間早於 runner 的不算（pid 被重複使用）。
+      let mine: Set<number>
+      try {
+        mine =
+          child.pid === undefined
+            ? new Set<number>()
+            : descendantPids(
+                parseProcessTable(await execText('powershell', WINDOWS_PROCESS_TABLE_ARGS)),
+                child.pid,
+                startedAt,
+              )
+      } catch {
+        return { killed: 0, note: '讀不到程序清單，為了不誤殺別的程序，這次不清' }
+      }
       const pids = new Set<number>()
+      let skipped = 0
       for (const [port, pid] of now) {
-        if (was.get(port) !== pid && pid !== process.pid) pids.add(pid)
+        if (was.get(port) === pid || pid === process.pid) continue
+        if (mine.has(pid)) pids.add(pid)
+        else skipped += 1
       }
       for (const pid of pids) await execText('taskkill', ['/F', '/T', '/PID', String(pid)])
       return {
         killed: pids.size,
-        note: `連接埠 ${ports.base}～${ports.base + ports.count - 1} 上這次工作開始後才出現的程序結束了 ${pids.size} 個`,
+        note:
+          `連接埠 ${ports.base}～${ports.base + ports.count - 1} 上這次工作留下的程序結束了 ${pids.size} 個` +
+          (skipped > 0 ? `；另有 ${skipped} 個在這段連接埠上聽的程序不是這次工作開的，沒有動` : ''),
       }
     }
     return wrapChild(child, spec.job, `${node} ${args.join(' ')}`, async () => undefined, cleanup)
