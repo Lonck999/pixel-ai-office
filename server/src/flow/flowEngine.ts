@@ -5404,6 +5404,7 @@ export function fakeScheduleItems(script: {
     priority?: WorkItemSpec['priority']
     estimateHours?: number | undefined
     dueAfterHours?: number | undefined
+    optimization?: WorkItemSpec['optimization']
   }>
 }): WorkItemSpec[] {
   const out: WorkItemSpec[] = []
@@ -5422,6 +5423,7 @@ export function fakeScheduleItems(script: {
       priority: w.priority ?? 'must',
       estimateHours: est,
       dueAfterHours: w.dueAfterHours ?? depDue + est,
+      ...(w.optimization ? { optimization: w.optimization } : {}),
     })
   })
   return out

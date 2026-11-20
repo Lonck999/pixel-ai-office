@@ -633,6 +633,15 @@ export const fakeCaseScriptSchema = z
             priority: z.enum(WORK_ITEM_PRIORITIES).optional(),
             estimateHours: z.number().positive().max(10_000).optional(),
             dueAfterHours: z.number().positive().max(100_000).optional(),
+            /** #92：role 是 optimization 時的目標、範圍、跟畫面有沒有關 */
+            optimization: z
+              .object({
+                target: z.string().trim().min(1).max(500),
+                scope: z.enum(OPTIMIZATION_SCOPES).default('performance'),
+                ui: z.boolean().default(false),
+              })
+              .strict()
+              .optional(),
           })
           .strict(),
       )

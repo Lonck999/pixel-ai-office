@@ -372,7 +372,12 @@ describe('#88 照角色派工、依賴、要不要畫面', { timeout: 30_000 }, 
       'verify:verification/test-engineer',
       'review:review/review-1',
     ])
-    expect(c.workItems.filter((w) => w.status === 'done')).toHaveLength(3)
+    // 資料庫、後端、前端 3 項＋必要的都合併後平台排的整體優化（#92）
+    const done = c.workItems.filter((w) => w.status === 'done')
+    expect(done).toHaveLength(4)
+    expect(
+      done.filter((w) => w.role === 'optimization').map((w) => w.optimization?.trigger),
+    ).toEqual(['holistic'])
     expect(c.timeline.filter((t) => t.type === 'work-item.skipped')).toHaveLength(2)
   })
 
