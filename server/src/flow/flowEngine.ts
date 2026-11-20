@@ -4245,7 +4245,12 @@ export class FlowEngine {
       ]
       return `「${parent ? this.deptName(cfg, parent.departmentId) : '?'}」發來的${kind}：${req?.ask ?? ''}（做完交回）`
     }
-    return node?.label ?? `${this.deptName(cfg, s.departmentId)}的工作`
+    const label = node?.label ?? `${this.deptName(cfg, s.departmentId)}的工作`
+    // #88：照角色派工的節點是通用的名稱，加上這次的工作項目（時間軸、提示看得出在做哪一項）
+    const item = s.workItemId ? c.workItems.find((w) => w.id === s.workItemId) : undefined
+    return node?.type === 'department' && node.assign && item
+      ? `${label}（工作項目 ${item.id}「${item.title}」）`
+      : label
   }
 
   /** 這一步要讀的交接單：觸發它的那幾份，加上案件裡交給這個部門（同一工作項目）的最近幾份與確認過的規劃書 */
