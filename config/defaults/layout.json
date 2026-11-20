@@ -175,18 +175,18 @@
           "agent": "db-engineer"
         },
         {
-          "x": 12,
+          "x": 11,
           "y": 11,
           "agent": "backend-engineer"
         },
         {
-          "x": 14,
+          "x": 13,
           "y": 11,
           "agent": "frontend-engineer"
         },
         {
-          "x": 12,
-          "y": 13,
+          "x": 14,
+          "y": 11,
           "agent": "optimizer"
         }
       ]

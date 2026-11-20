@@ -81,10 +81,10 @@ describe('預設格局 → 場景', () => {
       x: 28,
       y: 4,
     })
-    // #92 優化工程師：開發部門第二排（桌子在上方，一樣面向上）
+    // #92 優化工程師：開發部門同一排第 4 個座位（一樣面向上）
     expect(scene.seats.find((s) => s.assignedAgent === 'optimizer')).toMatchObject({
-      x: 12,
-      y: 13,
+      x: 14,
+      y: 11,
       facing: 'up',
     })
   })
