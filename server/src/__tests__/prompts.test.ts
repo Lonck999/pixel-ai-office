@@ -1,0 +1,224 @@
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { z } from 'zod'
+import {
+  FORMAT_DETAIL_SCHEMAS,
+  agentFormatId,
+  agentToolProfileId,
+  isKnownFormat,
+} from '@pixel-ai-office/shared'
+import type { CompanyConfig } from '@pixel-ai-office/shared'
+import { loadCompanyConfigDir } from '../configLoader.ts'
+import { checkPromptFiles, promptRefs } from '../departments/instructions.ts'
+import { TEMPLATE_DIR } from './flowHarness.ts'
+
+/**
+ * 看板 #99：預設範本的工作說明（config/defaults/prompts）跟平台實際檢查的東西要一致。
+ * - 每個 agent 的工作說明（部門共同＋自己的）都有同一套段落
+ * - 交付格式 details 的必填欄位，工作說明都提到了（欄位名稱不能寫錯、不能漏）
+ * - 工具權限限制的寫檔範圍、不能用的 git 指令，工作說明也寫了
+ * - 沒有看板編號、沒有已經不成立的說法
+ */
+
+const SECTIONS = [
+  '為什麼有這個角色',
+  '收到什麼',
+  '步驟',
+  '交出前自我檢查',
+  '交出什麼',
+  '不做什麼',
+  '遇到狀況怎麼辦',
+]
+
+/** 平台另外檢查、但在格式裡不是必填的欄位（舊資料沒有，所以格式上有預設值） */
+const ENFORCED_EXTRA: Record<string, string[]> = {
+  'architecture-doc': ['commands', 'layout', 'interfaces', 'criteriaModules'],
+  schedule: [
+    'workItems',
+    'covers',
+    'scaffold',
+    'estimateMinutes',
+    'dueAfterMinutes',
+    'totalEstimateMinutes',
+    'dependsOn',
+  ],
+  'change-note': ['commandsChanged', 'howToRun'],
+  'optimization-report': ['metrics'],
+  'acceptance-report': ['fixRole', 'howVerified', 'evidence'],
+  'review-notes': ['comments', 'severity'],
+  'requirements-doc': ['pending'],
+}
+
+/** 已經不成立、不該再出現的說法 */
+const STALE = [
+  '資安',
+  '第一版',
+  '已確認的規則',
+  '（已確認）',
+  '照舊',
+  'PyPI',
+  '同時會有一份給文件部門',
+  '審查是最後一關',
+  '驗證部門過了就算功能完成',
+  '你過了就算功能完成',
+  'estimateHours',
+  'dueAfterHours',
+]
+
+function requiredKeys(formatId: string): string[] {
+  if (!isKnownFormat(formatId)) return []
+  const json = z.toJSONSchema(FORMAT_DETAIL_SCHEMAS[formatId], {
+    unrepresentable: 'any',
+    io: 'input',
+  }) as { required?: string[] }
+  return [...(json.required ?? []), ...(ENFORCED_EXTRA[formatId] ?? [])]
+}
+
+interface AgentText {
+  id: string
+  departmentId: string
+  formatIds: string[]
+  profileId: string
+  text: string
+}
+
+async function load(): Promise<{ cfg: CompanyConfig; preamble: string; agents: AgentText[] }> {
+  const cfg = await loadCompanyConfigDir(TEMPLATE_DIR)
+  const read = (rel: string) => readFile(join(TEMPLATE_DIR, rel), 'utf8')
+  const agents: AgentText[] = []
+  for (const dept of cfg.departments.departments) {
+    const deptText = await read(dept.prompt)
+    for (const agent of dept.agents) {
+      const own = agent.prompt ? await read(agent.prompt) : ''
+      const formatIds = [agentFormatId(dept, agent)]
+      // 驗證部門的人在整體驗收時交 acceptance-report
+      if (dept.permissions.verifiesSkills) formatIds.push('acceptance-report')
+      agents.push({
+        id: agent.id,
+        departmentId: dept.id,
+        formatIds,
+        profileId: agentToolProfileId(dept, agent),
+        text: `${deptText}\n\n${own}`,
+      })
+    }
+  }
+  return { cfg, preamble: await read(cfg.departments.promptPreamble), agents }
+}
+
+describe('預設範本的工作說明（#99）', () => {
+  it('departments.json 引用的每個工作說明檔都在、不是空的；一共 17 個 agent', async () => {
+    const { cfg, agents } = await load()
+    expect(await checkPromptFiles(TEMPLATE_DIR, cfg.departments)).toEqual([])
+    expect(agents).toHaveLength(17)
+    expect(new Set(promptRefs(cfg.departments).map((r) => r.path)).size).toBe(23)
+  })
+
+  it('每個 agent 的工作說明（部門共同＋自己的）都有同一套段落', async () => {
+    const { agents } = await load()
+    for (const a of agents) {
+      const missing = SECTIONS.filter((s) => !a.text.includes(`## ${s}`))
+      expect(missing, `${a.id} 少了段落`).toEqual([])
+    }
+  })
+
+  it('交付格式 details 的必填欄位（與平台另外檢查的欄位），工作說明都用正確的名稱提到', async () => {
+    const { agents } = await load()
+    for (const a of agents) {
+      for (const formatId of a.formatIds) {
+        expect(a.text, `${a.id} 沒有提到交付格式 ${formatId}`).toContain(`\`${formatId}\``)
+        const missing = requiredKeys(formatId).filter((k) => !a.text.includes(k))
+        expect(missing, `${a.id} 的工作說明沒有提到 ${formatId} 的欄位`).toEqual([])
+      }
+    }
+  })
+
+  it('沒有看板編號、沒有已經不成立的說法（共同規則也一樣）', async () => {
+    const { cfg, preamble, agents } = await load()
+    const all = [{ id: '_preamble', text: preamble }, ...agents]
+    for (const a of all) {
+      expect(a.text.match(/#\d+/g) ?? [], `${a.id} 有看板編號`).toEqual([])
+      const stale = STALE.filter((w) => a.text.includes(w))
+      expect(stale, `${a.id} 有過時的說法`).toEqual([])
+    }
+    // 部門與 agent 的說明（會寫進工作內容）也沒有
+    for (const d of cfg.departments.departments) {
+      const texts = [d.description, ...d.agents.map((x) => x.role)].join('\n')
+      expect(texts.match(/#\d+/g) ?? [], `${d.id} 的說明有看板編號`).toEqual([])
+      expect(
+        STALE.filter((w) => texts.includes(w)),
+        `${d.id} 的說明有過時的說法`,
+      ).toEqual([])
+    }
+  })
+
+  it('工具權限限制的寫檔範圍，工作說明寫了同樣的資料夾；不能上網、不能跑指令的人沒有被要求這樣做', async () => {
+    const { cfg, agents } = await load()
+    for (const a of agents) {
+      const p = cfg.departments.toolProfiles.find((x) => x.id === a.profileId)!
+      // 只能寫特定資料夾的：每個資料夾都要在工作說明裡出現
+      const dirs = p.writePaths
+        .filter((g) => g !== '**' && !g.startsWith('**/'))
+        .map((g) => g.replace(/\*\*$/, ''))
+      const missing = dirs.filter((d) => !a.text.includes(d))
+      expect(missing, `${a.id}（${p.id}）的工作說明沒有寫能寫的資料夾`).toEqual([])
+      if (p.writePaths.length === 0) {
+        expect(a.text, `${a.id} 不能寫檔，工作說明要講`).toMatch(/不能寫檔|只能讀|不能寫/)
+      }
+      if (p.bash.policy === 'none') {
+        expect(a.text, `${a.id} 不能跑指令，工作說明不該叫他執行指令`).not.toMatch(
+          /npm (test|ci|install|run)|用 Bash 執行/,
+        )
+      }
+      if (!p.tools.includes('WebSearch')) {
+        expect(a.text, `${a.id} 不能上網，工作說明不該叫他上網查`).not.toMatch(
+          /上網搜尋（WebSearch）|到外面找現成的（WebSearch/,
+        )
+      }
+    }
+  })
+
+  it('工程師不能用的 git 指令、審查能用的 git 指令，跟工具權限一致', async () => {
+    const { cfg, agents } = await load()
+    const profile = (id: string) => cfg.departments.toolProfiles.find((x) => x.id === id)!
+    for (const a of agents.filter((x) => x.departmentId === 'development')) {
+      const deny = profile(a.profileId).bash.deny
+      for (const cmd of ['git merge', 'git rebase', 'git push']) {
+        expect(deny, `${a.profileId} 要擋 ${cmd}`).toContain(cmd)
+        expect(a.text, `${a.id} 的工作說明要寫不能 ${cmd}`).toContain(cmd)
+      }
+      // 解衝突用得到的指令沒有被擋
+      expect(deny.some((d) => d === 'git add' || d === 'git commit')).toBe(false)
+      expect(a.text).toContain('解決合併衝突')
+    }
+    const review = agents.find((x) => x.departmentId === 'review')!
+    const rp = profile(review.profileId)
+    expect(rp.bash.allow).toContain('git merge')
+    expect(rp.bash.deny).toContain('git merge --abort')
+    expect(review.text).toContain('git merge --no-ff')
+    expect(review.text).toContain('不處理合併衝突')
+    // 審查的工作說明沒有叫他跑不在允許清單裡的 git 指令
+    const used = [...review.text.matchAll(/`(git [a-z-]+)[^`]*`/g)].map((m) => m[1]!)
+    const notAllowed = [...new Set(used)].filter((c) => !rp.bash.allow.includes(c))
+    expect(notAllowed).toEqual([])
+  })
+
+  it('共同規則：語言、連接埠、機密與交付 JSON 的規則都在', async () => {
+    const { preamble } = await load()
+    for (const must of [
+      '## 語言',
+      '類型：內容',
+      'PAO_PORT_BASE',
+      'PAO_PORT_COUNT',
+      '做完要自己停掉',
+      '沒有 Python',
+      '絕對不能出現',
+      '.env',
+      '剛好一個',
+      'decision',
+      '只有專案經理與需求部門可以直接找使用者',
+    ]) {
+      expect(preamble, `共同規則少了「${must}」`).toContain(must)
+    }
+  })
+})
