@@ -143,6 +143,25 @@ describe('各交付格式的 details（#65）', () => {
     expect(issues('research-report', 'pass', d)).toEqual([])
   })
 
+  it('專案經理的工作單：workItemId 寫成空字串當成沒有（第二次角色實跑）；亂寫的 id 照樣擋', () => {
+    const order = { to: 'documentation', task: '修正架構文件', doneWhen: '文件與程式一致' }
+    const parse = (workItemId: unknown) =>
+      FORMAT_DETAIL_SCHEMAS['work-order'].safeParse({
+        ...(FORMAT_DETAIL_EXAMPLES['work-order'] as object),
+        workOrders: [{ ...order, workItemId }],
+      })
+    const blank = parse('')
+    expect(blank.success).toBe(true)
+    if (blank.success) {
+      expect(
+        (blank.data as { workOrders: { workItemId: unknown }[] }).workOrders[0]!.workItemId,
+      ).toBeNull()
+    }
+    expect(parse(null).success).toBe(true)
+    expect(parse('wi-1').success).toBe(true)
+    expect(parse('第 5 節').success).toBe(false)
+  })
+
   it('需求：交給規劃時待確認要是空的', () => {
     const d = ex('requirements-doc')
     d.pending = [{ question: '要不要手機版？', impact: 'high', assumption: '先做（暫定）' }]

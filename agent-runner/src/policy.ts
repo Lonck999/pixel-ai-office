@@ -43,6 +43,16 @@ const SECRET_COMMAND_PATTERNS: RegExp[] = [
 ]
 
 /**
+ * 照名稱停程序（第二次角色實跑）：同一個容器裡同時有好幾件工作，`pkill -f "server/index.js"`、`killall node`
+ * 會把別的工作的伺服器一起停掉。工作說明寫了不要用，真的 Claude 還是用了，所以任何部門都擋。
+ * `pkill -P <PID>`（只停某個 PID 的子程序）不是照名稱，可以用。
+ */
+const KILL_BY_NAME = /(^|[\s;&|(])(pkill|killall)(\s|$)/
+const PKILL_BY_PARENT = /(^|[\s;&|(])pkill\s+(-[A-Za-z0-9]+\s+)*-P\s*\d/
+export const KILL_BY_NAME_REASON =
+  '不能照名稱停程序（pkill、killall）：同一個容器裡別的工作可能也在跑同名的程式。啟動時記下 PID（echo $!），用 kill <PID> 只停你自己啟動的那一個'
+
+/**
  * 只有平台能做的 git 指令（#70 第二次試跑）：每個開發工作項目的 worktree 由平台建立與移除，
  * 任何部門（不管 toolProfile 怎麼設）都不能自己 `git worktree add／remove／prune／move`
  */
@@ -144,6 +154,12 @@ export function checkBash(profile: ToolProfile, command: string, cwd?: string): 
   }
   for (const re of SECRET_COMMAND_PATTERNS) {
     if (re.test(cmd)) return { allow: false, reason: '不能讀取或印出登入憑證、環境變數或 token' }
+  }
+  if (
+    KILL_BY_NAME.test(cmd) &&
+    !(PKILL_BY_PARENT.test(cmd) && !/(^|[\s;&|(])killall(\s|$)/.test(cmd))
+  ) {
+    return { allow: false, reason: KILL_BY_NAME_REASON }
   }
   for (const p of PLATFORM_ONLY_COMMANDS) {
     // `git -C x worktree`、`git -c k=v worktree` 也要擋
