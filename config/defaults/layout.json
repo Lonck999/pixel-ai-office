@@ -183,6 +183,11 @@
           "x": 14,
           "y": 11,
           "agent": "frontend-engineer"
+        },
+        {
+          "x": 12,
+          "y": 13,
+          "agent": "optimizer"
         }
       ]
     },
