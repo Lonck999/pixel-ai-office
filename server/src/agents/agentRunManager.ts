@@ -63,6 +63,8 @@ export interface AgentRunManagerSettings {
   defaultMode: AgentMode
   auth: ClaudeAuthMode
   containerWorkspace: string
+  /** 暫停原因裡的時間用哪個時區（PAO_NIGHT_TZ；不給 = 台灣時間） */
+  timeZone?: string
 }
 
 export type Logger = (level: 'info' | 'warn' | 'error', message: string, data?: object) => void
@@ -82,6 +84,29 @@ export interface AgentRunManagerOptions {
    * 不給 = 一直是白天規則
    */
   nightRules?: () => boolean
+  /**
+   * 重大失敗偵測（docs/12「重大失敗通知」）：工作結束（成功／失敗）與存檔失敗時通知。
+   * 不給 = 不偵測
+   */
+  failures?: RunFailureObserver
+}
+
+/** 工作失敗的原因：launch = runner 啟動不了；crash = runner 結束了但沒有回報結果；reported = runner 回報失敗 */
+export type RunFailureCause = 'launch' | 'crash' | 'reported'
+
+export interface RunFailureInfo {
+  cause: RunFailureCause
+  /** runner 的結束代碼（啟動失敗是 null） */
+  exitCode: number | null
+  /** 錯誤訊息（含 stderr 最後幾行） */
+  detail: string
+}
+
+/** 重大失敗偵測要聽的事（CriticalAlertMonitor 實作） */
+export interface RunFailureObserver {
+  runFailed(run: AgentRun, info: RunFailureInfo): void
+  runSucceeded(run: AgentRun): void
+  persistFailed(what: string, err: unknown): void
 }
 
 /** 執行中的工作被中斷的原因 */
@@ -582,12 +607,15 @@ export class AgentRunManager {
     if (hard === '') {
       if (this.nightRulesActive() && !problems.windows.includes('weekly')) {
         // 夜間規則：5 小時額度沒有暫停線，會停一定是用完了（剩 0%）
-        const resets = formatResets(snap.fiveHour?.resetsAt ?? null)
+        const resets = formatResets(snap.fiveHour?.resetsAt ?? null, this.o.settings.timeZone)
         return `5 小時額度已用完（${detail}，夜間規則），全部暫停${resets ? `，${resets}重置` : ''}，夜間會在重置後自動恢復`
       }
       return `額度不足（${detail}，暫停線 ${this.o.settings.quotaPausePercent}%），全部暫停，等使用者恢復`
     }
-    const resets = quotaResetsText({ hardLimit: problems.hardLimit, snapshot: snap })
+    const resets = quotaResetsText(
+      { hardLimit: problems.hardLimit, snapshot: snap },
+      this.o.settings.timeZone,
+    )
     return `額度已達上限（${hard}${detail ? `；${detail}` : ''}），全部暫停${resets ? `，${resets}重置` : ''}，等使用者恢復`
   }
 
@@ -795,6 +823,7 @@ export class AgentRunManager {
       this.setMeta(agentKeyOf(run), { state: 'idle', lastOutcome: 'failed', lastRunId: run.id })
       this.log('error', run.error)
       this.changed(run)
+      this.notifyFailure(run, { cause: 'launch', exitCode: null, detail: run.error })
       return
     }
     let resolveExited: () => void = () => {}
@@ -962,6 +991,19 @@ export class AgentRunManager {
     this.log('info', `工作 ${run.id} 結束：${run.status}${run.error ? `（${run.error}）` : ''}`)
     const wasNight = this.nightLaunched.delete(run.id)
     this.changed(run)
+    if (run.status === 'failed') {
+      this.notifyFailure(run, {
+        cause: fin ? 'reported' : 'crash',
+        exitCode: info.code,
+        detail: run.error ?? info.error ?? run.summary ?? '',
+      })
+    } else if (run.status === 'succeeded') {
+      try {
+        this.o.failures?.runSucceeded(run)
+      } catch (err) {
+        this.log('error', `重大失敗偵測出錯：${String(err)}`)
+      }
+    }
     proc.resolveExited()
     // 夜間開始的最後一件跑完：白天規則該暫停就暫停（排隊是空的時候 pump 不會查額度）
     if (wasNight && !this.nightRulesActive() && !this.closed) {
@@ -1049,7 +1091,23 @@ export class AgentRunManager {
   }
 
   private persist(): void {
-    void this.track(this.o.store.save(this.state).catch(() => undefined))
+    void this.track(
+      this.o.store.save(this.state).catch((err: unknown) => {
+        try {
+          this.o.failures?.persistFailed('agent 狀態檔（agent-runtime/state.json）', err)
+        } catch (e) {
+          this.log('error', `重大失敗偵測出錯：${String(e)}`)
+        }
+      }),
+    )
+  }
+
+  private notifyFailure(run: AgentRun, info: RunFailureInfo): void {
+    try {
+      this.o.failures?.runFailed({ ...run }, info)
+    } catch (err) {
+      this.log('error', `重大失敗偵測出錯：${String(err)}`)
+    }
   }
 
   private publishRun(run: AgentRun): void {
@@ -1108,16 +1166,19 @@ export function runCwd(base: string, workdir: string | null, posixPaths: boolean
   return posixPaths ? posix.join(base, workdir) : join(base, workdir)
 }
 
-function formatResets(iso: string | null): string | null {
-  return quotaResetsText({
-    hardLimit: ['fiveHour'],
-    snapshot: {
-      source: 'x',
-      fiveHour: { remainingPercent: 0, resetsAt: iso },
-      weekly: null,
-      updatedAt: new Date(0).toISOString(),
+function formatResets(iso: string | null, timeZone?: string): string | null {
+  return quotaResetsText(
+    {
+      hardLimit: ['fiveHour'],
+      snapshot: {
+        source: 'x',
+        fiveHour: { remainingPercent: 0, resetsAt: iso },
+        weekly: null,
+        updatedAt: new Date(0).toISOString(),
+      },
     },
-  })
+    timeZone,
+  )
 }
 
 function windowName(w: 'fiveHour' | 'weekly'): string {
