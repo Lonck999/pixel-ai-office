@@ -122,9 +122,9 @@ describe('agent API（真的 runner 程序，fake 模式）', () => {
     expect(res.statusCode).toBe(201)
   })
 
-  it('列出公司的 11 個 agent，一開始都閒置', async () => {
+  it('列出公司的 16 個 agent（#88），一開始都閒置', async () => {
     const res = await agents()
-    expect(res.agents).toHaveLength(11)
+    expect(res.agents).toHaveLength(16)
     expect(res.agents.every((a) => a.state === 'idle')).toBe(true)
     expect(res.slots).toEqual({ used: 0, max: 2, queued: 0 })
     expect(res).toMatchObject({ defaultMode: 'fake', auth: 'none' })
@@ -134,14 +134,14 @@ describe('agent API（真的 runner 程序，fake 模式）', () => {
     const fake = { steps: 2, stepMs: 80, jitter: false }
     const a = await startRun('research', 'requirement-research', fake)
     await startRun('research', 'tech-research', fake)
-    const c = await startRun('development', 'development-1', {
+    const c = await startRun('development', 'backend-engineer', {
       ...fake,
       outcome: 'needs-user-input',
       question: '用哪個資料庫？',
     })
     let list = await agents()
     expect(list.slots).toMatchObject({ used: 2, queued: 1 })
-    expect(list.agents.find((x) => x.agentId === 'development-1')).toMatchObject({
+    expect(list.agents.find((x) => x.agentId === 'backend-engineer')).toMatchObject({
       state: 'queued',
       queuePosition: 1,
     })
@@ -153,7 +153,7 @@ describe('agent API（真的 runner 程序，fake 模式）', () => {
       expect(r.status).toBe('waiting_user')
     }, 10_000)
     list = await agents()
-    expect(list.agents.find((x) => x.agentId === 'development-1')).toMatchObject({
+    expect(list.agents.find((x) => x.agentId === 'backend-engineer')).toMatchObject({
       state: 'waiting_user',
       question: '用哪個資料庫？',
     })

@@ -1,9 +1,13 @@
 import { randomBytes } from 'node:crypto'
 import {
+  agentFormatId,
+  agentToolProfileId,
   answerQuestionRequestSchema,
   approvePlanRequestSchema,
   changeRequestCreateSchema,
+  checkArchitectureForGate,
   checkPlanForGate,
+  checkScheduleRoles,
   createCaseRequestSchema,
   parseDetails,
   skillDecisionRequestSchema,
@@ -35,6 +39,7 @@ import type {
   HandoffParty,
   ImpactAssessment,
   InboxResponse,
+  LateWorkItem,
   MismatchReport,
   PlatformEvent,
   QuestionChoice,
@@ -44,6 +49,7 @@ import type {
   RequirementVersionsResponse,
   TimelineEntry,
   WorkItem,
+  WorkItemSpec,
 } from '@pixel-ai-office/shared'
 import { z } from 'zod'
 import type { AgentRunManager, Logger } from '../agents/agentRunManager.ts'
@@ -60,7 +66,10 @@ import {
   findFlow,
   findNode,
   joinNode,
+  knownWorkRoles,
   outEdges,
+  roleCandidates,
+  roleNeedsUi,
   ownerDepartmentId,
   requirementsDepartment,
   allowedRequests,
@@ -188,6 +197,8 @@ export class FlowEngine {
   /** 流程引擎設過等待狀態的 agent */
   private readonly touchedAgents = new Map<string, AgentKey>()
   private readonly dirty = new Set<string>()
+  /** #88：已經在時間軸記過「等依賴」的步驟（案件|步驟|在等的工作項目），不重複記 */
+  private readonly depWaitNoted = new Set<string>()
   /** run id → 案件 id（工作紀錄、用量用；包含已經結束的工作） */
   private readonly runCases = new Map<string, string>()
   /** 依序處理的佇列；init 載入完案件前先擋著（這段時間收到的事件排在後面） */
@@ -322,7 +333,7 @@ export class FlowEngine {
       }
       return names.get(companyId) as string
     }
-    const out: InboxResponse = { questions: [], gates: [] }
+    const out: InboxResponse = { questions: [], gates: [], late: [] }
     for (const c of [...this.cases.values()].sort((a, b) =>
       a.createdAt.localeCompare(b.createdAt),
     )) {
@@ -332,6 +343,21 @@ export class FlowEngine {
       }
       for (const g of c.gates.filter((x) => x.status === 'open')) {
         out.gates.push({ ...g, companyName: await nameOf(c.companyId), caseTitle: c.title })
+      }
+      for (const w of c.workItems) {
+        if (w.status !== 'open' || !w.lateNotifiedAt || !w.dueAt) continue
+        const late: LateWorkItem = {
+          companyId: c.companyId,
+          companyName: await nameOf(c.companyId),
+          caseId: c.id,
+          caseTitle: c.title,
+          workItemId: w.id,
+          title: w.title,
+          role: w.role,
+          dueAt: w.dueAt,
+          notifiedAt: w.lateNotifiedAt,
+        }
+        out.late?.push(late)
       }
     }
     return out
@@ -378,6 +404,8 @@ export class FlowEngine {
         needsUi: false,
         chosenOptionId: null,
         approvedPlanHandoffId: null,
+        scheduleHandoffId: null,
+        scheduleStartedAt: null,
         mode,
         fake:
           mode === 'fake' ? (req.fake ?? cfg.fakeScenario ?? fakeCaseScriptSchema.parse({})) : null,
@@ -535,46 +563,53 @@ export class FlowEngine {
     })
   }
 
+  /** 確認規劃書（舊版設定）或核准架構文件（#88）：架構文件沒附方案時不用選 */
   approvePlan(caseId: string, body: unknown): Promise<FlowCase> {
     const req = parseBody(approvePlanRequestSchema, body, '確認規劃')
     return this.serial(async () => {
       const c = this.getCase(caseId)
       const gate = this.openGate(c, 'plan')
+      const arch = gate.kind === 'architecture'
+      const what = arch ? '架構文件' : '規劃書'
       const option = req.optionId
         ? gate.options.find((o) => o.id === req.optionId)
         : gate.options.find((o) => o.recommended)
-      if (!option) {
+      if (!option && (!arch || req.optionId || gate.options.length > 0)) {
         throw new ServiceError(
           400,
           'INVALID_REQUEST',
-          `規劃書沒有方案「${req.optionId ?? '（建議）'}」`,
+          `${what}沒有方案「${req.optionId ?? '（建議）'}」`,
         )
       }
       const cfg = await this.cfgOrThrow(c.companyId)
       gate.status = 'approved'
-      gate.chosenOptionId = option.id
+      gate.chosenOptionId = option?.id ?? null
       gate.comment = req.comment ?? null
       gate.resolvedAt = this.iso()
       c.status = 'active'
       c.approvedPlanHandoffId = gate.handoffId
-      c.chosenOptionId = option.id
+      c.chosenOptionId = option?.id ?? null
       const owner = this.ownerParty(cfg)
+      const picked = option ? `，選「${option.title}」` : ''
       const h = this.addHandoff(c, {
         kind: 'gate',
         from: USER,
         to: owner,
-        done: `使用者確認規劃書，選「${option.title}」`,
+        done: arch ? `使用者核准架構文件${picked}` : `使用者確認規劃書${picked}`,
         answer: req.comment ?? null,
-        options: [option],
-        attachments: gate.handoffId
-          ? [{ kind: 'handoff', ref: gate.handoffId, label: '規劃書' }]
-          : [],
+        options: option ? [option] : [],
+        attachments: gate.handoffId ? [{ kind: 'handoff', ref: gate.handoffId, label: what }] : [],
       })
       this.o.bus.publish({ type: 'gate.resolved', gate: { ...gate } })
-      this.note(c, 'gate.approved', `你確認了規劃書，選「${option.title}」`, {
-        gateId: gate.id,
-        handoffId: h.id,
-      })
+      this.note(
+        c,
+        'gate.approved',
+        arch ? `你核准了架構文件${picked}` : `你確認了規劃書${picked}`,
+        {
+          gateId: gate.id,
+          handoffId: h.id,
+        },
+      )
       this.followGate(c, cfg, gate, 'approve', h)
       return c
     })
@@ -585,6 +620,7 @@ export class FlowEngine {
     return this.serial(async () => {
       const c = this.getCase(caseId)
       const gate = this.openGate(c, 'plan')
+      const what = gate.kind === 'architecture' ? '架構文件' : '規劃書'
       const cfg = await this.cfgOrThrow(c.companyId)
       gate.status = 'returned'
       gate.comment = req.comment
@@ -598,14 +634,12 @@ export class FlowEngine {
         from: USER,
         to: target?.type === 'department' ? this.nodeParty(target) : this.ownerParty(cfg),
         decision: 'reject',
-        done: '使用者看過規劃書，要改',
+        done: `使用者看過${what}，要改`,
         rejectReason: req.comment,
-        attachments: gate.handoffId
-          ? [{ kind: 'handoff', ref: gate.handoffId, label: '規劃書' }]
-          : [],
+        attachments: gate.handoffId ? [{ kind: 'handoff', ref: gate.handoffId, label: what }] : [],
       })
       this.o.bus.publish({ type: 'gate.resolved', gate: { ...gate } })
-      this.note(c, 'gate.returned', `你把規劃書退回：${req.comment}`, {
+      this.note(c, 'gate.returned', `你把${what}退回：${req.comment}`, {
         gateId: gate.id,
         handoffId: h.id,
       })
@@ -1018,21 +1052,86 @@ export class FlowEngine {
         }
         for (const q of c.questions.filter((x) => x.status === 'open'))
           remind(q, 'question', q.text)
+        // #88 專案經理照排程追進度：過了預計完成時間還沒做完就通知使用者（同一項只通知一次）
+        this.checkLate(c, cfg, now)
         for (const g of c.gates.filter((x) => x.status === 'open')) {
           remind(
             g,
             'gate',
             g.kind === 'plan'
               ? `案件「${c.title}」的規劃書等你確認`
-              : g.kind === 'change'
-                ? `案件「${c.title}」的需求變更等你決定`
-                : g.kind === 'skill'
-                  ? `外來技能「${g.skillId ?? ''}」v${g.skillVersion ?? ''} 等你點頭才放進共用技能庫`
-                  : `案件「${c.title}」等你點頭結案`,
+              : g.kind === 'architecture'
+                ? `案件「${c.title}」的架構文件等你核准`
+                : g.kind === 'change'
+                  ? `案件「${c.title}」的需求變更等你決定`
+                  : g.kind === 'skill'
+                    ? `外來技能「${g.skillId ?? ''}」v${g.skillVersion ?? ''} 等你點頭才放進共用技能庫`
+                    : `案件「${c.title}」等你點頭結案`,
           )
         }
       }
     })
+  }
+
+  /**
+   * #88 專案經理追進度：排程裡的工作項目過了預計完成時間（dueAt）還沒做完（還沒合併）→
+   * 交接單 notify（專案經理 → 使用者）、時間軸 schedule.late、SSE／Telegram 的 schedule.late
+   * （夜間由夜間模式排到晨報）。同一項只通知一次
+   */
+  private checkLate(c: FlowCase, cfg: FlowCompanyConfig | null, now: number): void {
+    for (const w of c.workItems) {
+      if (w.status !== 'open' || !w.dueAt || w.lateNotifiedAt) continue
+      const due = Date.parse(w.dueAt)
+      if (!(now > due)) continue
+      const at = this.iso()
+      w.lateNotifiedAt = at
+      w.updatedAt = at
+      const late = Math.max(1, Math.round((now - due) / 60_000))
+      const lateText = late >= 60 ? `${(late / 60).toFixed(1)} 小時` : `${late} 分鐘`
+      const text = `專案經理追進度：工作項目「${w.title}」${w.role ? `（${w.role}）` : ''}預計 ${w.dueAt} 前完成，已經晚了 ${lateText}；現在${this.progressOf(c, cfg, w)}`
+      const h = this.addHandoff(c, {
+        kind: 'notify',
+        from: cfg ? this.ownerParty(cfg) : PLATFORM,
+        to: USER,
+        done: text,
+        workItemId: w.id,
+      })
+      this.note(c, 'schedule.late', text, { handoffId: h.id })
+      this.o.bus.publish({
+        type: 'schedule.late',
+        companyId: c.companyId,
+        caseId: c.id,
+        workItemId: w.id,
+        title: w.title,
+        dueAt: w.dueAt,
+        text,
+        at,
+      })
+    }
+  }
+
+  /** 工作項目現在在哪（追進度的白話說明） */
+  private progressOf(c: FlowCase, cfg: FlowCompanyConfig | null, w: WorkItem): string {
+    const waiting = w.dependsOn.filter(
+      (id) => c.workItems.find((x) => x.id === id)?.status === 'open',
+    )
+    const s = c.steps
+      .filter((x) => x.workItemId === w.id && x.status !== 'done' && x.status !== 'cancelled')
+      .at(-1)
+    if (!s) return '沒有進行中的步驟'
+    const who = `「${this.deptName(cfg, s.departmentId)}${s.agentId ? `／${s.agentId}` : ''}」`
+    if (s.status === 'pending' && waiting.length > 0)
+      return `在等依賴的工作項目 ${waiting.join('、')} 合併進 main`
+    const state: Record<FlowStep['status'], string> = {
+      pending: '排隊等派出',
+      dispatched: '正在做',
+      waiting_user: '在等你回答問題',
+      waiting_handoff: '在等別的部門交回',
+      held: '停下來等你決定',
+      done: '做完了',
+      cancelled: '取消了',
+    }
+    return `${who}${state[s.status]}`
   }
 
   /* ───────── 事件 ───────── */
@@ -1371,7 +1470,10 @@ export class FlowEngine {
     const git = this.o.git
     if (!git || d.decision === 'question') return
     const dept = findDepartment(cfg.departments, step.departmentId)
-    const profile = cfg.departments.toolProfiles.find((p) => p.id === dept?.toolProfile)
+    const agent = dept?.agents.find((a) => a.id === step.agentId)
+    const profile = dept
+      ? cfg.departments.toolProfiles.find((p) => p.id === agentToolProfileId(dept, agent))
+      : undefined
     if (!profile || profile.writePaths.length === 0) return
     // 平台替文件部門寫的交接文件（documents）也在 docs/ 裡：先等它寫完
     await this.o.documents?.flush()
@@ -1599,6 +1701,20 @@ export class FlowEngine {
     if (d.needsUi === true && !c.needsUi) {
       c.needsUi = true
       this.note(c, 'case.needs-ui', `「${name}」判斷這個案件要有畫面，設計部門會參與`)
+    }
+    // #88：架構文件的 needsUi 是最後的判斷（排程照這個排設計工作項目、挑畫面驗證員）
+    if (d.formatId === 'architecture-doc' && d.decision === 'pass') {
+      const a = parseDetails('architecture-doc', d.details)
+      if (a && a.needsUi !== c.needsUi) {
+        c.needsUi = a.needsUi
+        this.note(
+          c,
+          'case.needs-ui',
+          a.needsUi
+            ? `「${name}」的架構文件判斷這個案件要有畫面：設計師與畫面驗證員會參與`
+            : `「${name}」的架構文件判斷這個案件不需要畫面：設計與畫面驗證的工作項目會略過`,
+        )
+      }
     }
     if (d.decision === 'question') return this.onQuestion(c, cfg, step, run, d)
 
@@ -2501,10 +2617,12 @@ export class FlowEngine {
           await this.cancelStep(c, s, reason)
         }
       }
-      for (const g of c.gates.filter((x) => x.status === 'open' && x.kind === 'plan')) {
+      for (const g of c.gates.filter(
+        (x) => x.status === 'open' && (x.kind === 'plan' || x.kind === 'architecture'),
+      )) {
         g.status = 'cancelled'
         g.resolvedAt = this.iso()
-        g.comment = `${reason}，規劃書要重做`
+        g.comment = `${reason}，${g.kind === 'architecture' ? '架構文件' : '規劃書'}要重做`
         this.o.bus.publish({ type: 'gate.resolved', gate: { ...g } })
       }
       c.status = 'active'
@@ -3273,6 +3391,27 @@ export class FlowEngine {
       this.note(c, 'flow.dead-end', `流程圖上「${node.label}」沒有下一關`)
       return
     }
+    // #88 排程：格式（依賴循環、時間軸…）runner 已經檢查過；平台再檢查角色有沒有人負責。
+    // 不合格退回排程規劃師重做（算一次退件）；合格就是開工的依據，不用使用者同意、直接往下派工
+    if (d.formatId === 'schedule' && node.type === 'department') {
+      const problems = checkScheduleRoles(d.workItems, knownWorkRoles(cfg.departments))
+      if (problems.length > 0) {
+        const reason = `平台檢查排程不合格：${problems.join('；')}`
+        const back = this.addHandoff(c, {
+          kind: 'reject',
+          from: PLATFORM,
+          to: this.nodeParty(node),
+          decision: 'reject',
+          done: '平台檢查排程的工作項目角色，不合格',
+          rejectReason: reason,
+          runId: run.id,
+          attachments: [this.runAttachment(run)],
+        })
+        this.sendBack(c, cfg, flow, node, step.workItemId, back, reason)
+        return
+      }
+    }
+    const before = c.handoffs.length
     for (const e of outs) {
       const t = findNode(flow, e.to)
       if (!t) continue
@@ -3318,21 +3457,24 @@ export class FlowEngine {
           attachments: [this.runAttachment(run)],
         })
         this.copyToDocs(c, cfg, h)
-        const err = checkPlanForGate(d)
+        // #88：架構文件（架構師）交給使用者核准；舊版設定是規劃書（2～3 個方案＋工作項目）
+        const arch = d.formatId === 'architecture-doc'
+        const what = arch ? '架構文件' : '規劃書'
+        const err = arch ? checkArchitectureForGate(d) : checkPlanForGate(d)
         if (err && node.type === 'department') {
           const back = this.addHandoff(c, {
             kind: 'reject',
             from: PLATFORM,
             to: this.nodeParty(node),
             decision: 'reject',
-            done: '平台檢查規劃書格式，不合格',
+            done: `平台檢查${what}格式，不合格`,
             rejectReason: err,
-            attachments: [{ kind: 'handoff', ref: h.id, label: '不合格的規劃書' }],
+            attachments: [{ kind: 'handoff', ref: h.id, label: `不合格的${what}` }],
           })
           this.sendBack(c, cfg, flow, node, null, back, err)
           continue
         }
-        this.openPlanGate(c, cfg, flow, t, h, d)
+        this.openPlanGate(c, cfg, flow, t, h, d, arch ? 'architecture' : 'plan')
       } else if (t.type === 'end') {
         const h = this.addHandoff(c, {
           kind: 'handoff',
@@ -3352,6 +3494,21 @@ export class FlowEngine {
         )
       }
     }
+    if (d.formatId === 'schedule') {
+      const sh = c.handoffs
+        .slice(before)
+        .find((h) => h.kind === 'handoff' && h.formatId === 'schedule' && h.runId === run.id)
+      if (sh) {
+        c.scheduleHandoffId = sh.id
+        c.scheduleStartedAt = this.iso()
+        this.note(
+          c,
+          'schedule.accepted',
+          `排程通過平台檢查（${d.workItems.length} 個工作項目），不用使用者同意，直接派工；預計完成時間從現在起算`,
+          { handoffId: sh.id, stepId: step.id },
+        )
+      }
+    }
   }
 
   private splitWorkItems(
@@ -3364,18 +3521,54 @@ export class FlowEngine {
     run: AgentRun,
     d: Deliverable,
   ): void {
+    // #88：有通過檢查的排程就照排程（角色、依賴、優先程度、預計完成時間）；舊版設定照確認過的規劃書
+    const schedule = c.handoffs.find((h) => h.id === c.scheduleHandoffId)
     const plan = c.handoffs.find((h) => h.id === c.approvedPlanHandoffId)
-    const specs = d.workItems.length > 0 ? d.workItems : (plan?.workItems ?? [])
+    const source = schedule ?? plan
+    const specs =
+      schedule && schedule.workItems.length > 0
+        ? schedule.workItems
+        : d.workItems.length > 0
+          ? d.workItems
+          : (plan?.workItems ?? [])
     if (specs.length === 0) {
       step.status = 'held'
-      this.onFailure(c, cfg, step, run, '規劃書沒有工作項目，無法開工作單')
+      this.onFailure(c, cfg, step, run, '排程（規劃書）沒有工作項目，無法開工作單')
       return
     }
     const targetName = this.deptName(cfg, target.department)
+    const start = Date.parse(c.scheduleStartedAt ?? this.iso())
+    // 排程的 id 可能跟已有的工作項目撞到（改成新的 id）：依賴也要跟著換
+    const idMap = new Map<string, string>()
+    const fresh = specs.filter(
+      (spec) => !c.workItems.some((w) => w.id === spec.id && w.status !== 'cancelled'),
+    )
+    for (const spec of fresh) idMap.set(spec.id, this.uniqueWorkItemId(c, spec.id, idMap))
     let created = 0
-    for (const spec of specs) {
-      if (c.workItems.some((w) => w.id === spec.id && w.status !== 'cancelled')) continue
-      const item = this.addWorkItem(c, { ...spec, id: this.uniqueWorkItemId(c, spec.id) }, false)
+    const skipped: string[] = []
+    for (const spec of fresh) {
+      const item = this.addWorkItem(c, { ...spec, id: idMap.get(spec.id)! }, false)
+      item.role = spec.role ?? null
+      item.dependsOn = (spec.dependsOn ?? []).map((x) => idMap.get(x) ?? x)
+      item.priority = spec.priority ?? null
+      item.estimateHours = spec.estimateHours ?? null
+      item.dueAt =
+        spec.dueAfterHours !== undefined && schedule
+          ? new Date(start + spec.dueAfterHours * 3_600_000).toISOString()
+          : null
+      // 案件不需要畫面：只有「要畫面才派」的 agent 負責的工作項目（設計、畫面驗證）直接略過
+      if (item.role && !c.needsUi && roleNeedsUi(cfg.departments, item.role)) {
+        item.status = 'cancelled'
+        item.skipReason = '案件不需要畫面，這個工作項目不做'
+        skipped.push(item.title)
+        this.note(
+          c,
+          'work-item.skipped',
+          `工作項目「${item.title}」（角色 ${item.role}）略過：案件不需要畫面`,
+        )
+        continue
+      }
+      const assignee = this.describeAssignee(cfg, target, item)
       const h = this.addHandoff(c, {
         kind: 'work-order',
         from: this.stepParty(step),
@@ -3386,14 +3579,23 @@ export class FlowEngine {
         notes: d.notes,
         sections: [
           { title: '做什麼', body: item.title },
-          { title: '交給誰', body: targetName },
+          { title: '交給誰', body: assignee },
           { title: '什麼時候算做完', body: item.doneWhen },
+          ...this.scheduleSections(c, item),
         ],
-        workItems: [spec],
+        workItems: [{ ...spec, id: item.id, dependsOn: item.dependsOn }],
         details: d.details,
         workItemId: item.id,
         runId: run.id,
-        attachments: plan ? [{ kind: 'handoff', ref: plan.id, label: '確認過的規劃書' }] : [],
+        attachments: source
+          ? [
+              {
+                kind: 'handoff',
+                ref: source.id,
+                label: schedule ? '通過檢查的排程' : '確認過的規劃書',
+              },
+            ]
+          : [],
       })
       this.copyToDocs(c, cfg, h)
       this.createStep(c, {
@@ -3408,8 +3610,39 @@ export class FlowEngine {
     this.note(
       c,
       'work-items.created',
-      `「${this.deptName(cfg, node.department)}」把規劃書的 ${created} 個工作項目變成工作單，派給「${targetName}」`,
+      schedule
+        ? `「${this.deptName(cfg, node.department)}」把排程的 ${created} 個工作項目變成工作單，照角色派工（依賴的合併進 main 才開工）${skipped.length > 0 ? `；略過 ${skipped.length} 個（案件不需要畫面）` : ''}`
+        : `「${this.deptName(cfg, node.department)}」把規劃書的 ${created} 個工作項目變成工作單，派給「${targetName}」`,
     )
+  }
+
+  /** 工作單的「交給誰」：照角色派的節點寫負責的 agent（#88），其他寫部門 */
+  private describeAssignee(cfg: FlowCompanyConfig, target: DepartmentNode, item: WorkItem): string {
+    if (target.assign !== 'role') return this.deptName(cfg, target.department)
+    const role = item.role ?? target.defaultRole
+    const who = role ? roleCandidates(cfg.departments, role, true) : []
+    if (who.length === 0) return this.deptName(cfg, target.department)
+    return `${who.map((x) => `${this.deptName(cfg, x.departmentId)}／${x.agent.name}`).join('、')}（角色 ${role}）`
+  }
+
+  /** 工作單裡的排程資訊（#88）：依賴、優先程度、預計完成時間 */
+  private scheduleSections(c: FlowCase, item: WorkItem): Array<{ title: string; body: string }> {
+    if (!item.role && item.dependsOn.length === 0 && !item.priority && !item.dueAt) return []
+    const deps = item.dependsOn.map((id) => {
+      const w = c.workItems.find((x) => x.id === id)
+      return w ? `${id}「${w.title}」` : id
+    })
+    const pri = { must: '必要', important: '重要', nice: '加分' } as const
+    return [
+      {
+        title: '依賴（合併進 main 才開工）',
+        body: deps.length > 0 ? deps.join('、') : '沒有，可以馬上開工',
+      },
+      {
+        title: '優先程度與預計完成',
+        body: `${item.priority ? pri[item.priority] : '未定'}；估計 ${item.estimateHours ?? '?'} 小時；預計 ${item.dueAt ?? '（沒有）'} 前完成`,
+      },
+    ]
   }
 
   private arriveAtJoin(
@@ -3481,12 +3714,15 @@ export class FlowEngine {
     gateNode: Extract<FlowNode, { type: 'userGate' }>,
     h: Handoff,
     d: Deliverable,
+    kind: 'plan' | 'architecture' = 'plan',
   ): void {
+    const what = kind === 'architecture' ? '架構文件' : '規劃書'
+    const arch = kind === 'architecture' ? parseDetails('architecture-doc', d.details) : null
     const gate: CaseGate = {
       id: this.nextId(c, 'g'),
       caseId: c.id,
       companyId: c.companyId,
-      kind: 'plan',
+      kind,
       flowId: flow.id,
       nodeId: gateNode.id,
       handoffId: h.id,
@@ -3498,7 +3734,21 @@ export class FlowEngine {
       changeRequestId: null,
       skillId: null,
       skillVersion: null,
-      detail: null,
+      detail: arch
+        ? [
+            `架構文件：${arch.docPath}`,
+            `系統架構：${arch.overview}`,
+            `模組：${arch.modules.map((m) => `${m.name}（${m.responsibility}）`).join('；')}`,
+            `技術選擇：${arch.techChoices.map((t) => `${t.choice}（${t.reason}）`).join('；')}`,
+            arch.risks.length > 0
+              ? `風險：${arch.risks.map((r) => `${r.risk} → ${r.mitigation}`).join('；')}`
+              : null,
+            `需要畫面：${arch.needsUi ? '要' : '不用'}`,
+          ]
+            .filter((x): x is string => x !== null)
+            .join('\n')
+            .slice(0, 8000)
+        : null,
       createdAt: this.iso(),
       resolvedAt: null,
       lastReminderAt: null,
@@ -3506,7 +3756,7 @@ export class FlowEngine {
     }
     c.gates.push(gate)
     if (cfg.company.settings[gateNode.settingKey] === false) {
-      // 公司設定不用確認：自動採用建議方案
+      // 公司設定不用確認：自動採用建議方案（架構文件沒附方案就直接核准）
       const rec = d.options.find((o) => o.recommended) ?? d.options[0]
       gate.auto = true
       gate.status = 'approved'
@@ -3518,15 +3768,15 @@ export class FlowEngine {
         kind: 'gate',
         from: PLATFORM,
         to: this.ownerParty(cfg),
-        done: `公司設定 ${gateNode.settingKey}=false，不用使用者確認，自動採用建議方案「${rec?.title ?? '?'}」`,
+        done: `公司設定 ${gateNode.settingKey}=false，不用使用者確認，${rec ? `自動採用建議方案「${rec.title}」` : `自動核准${what}`}`,
         options: rec ? [rec] : [],
-        attachments: [{ kind: 'handoff', ref: h.id, label: '規劃書' }],
+        attachments: [{ kind: 'handoff', ref: h.id, label: what }],
       })
       this.o.bus.publish({ type: 'gate.resolved', gate: { ...gate } })
       this.note(
         c,
         'gate.auto',
-        `公司設定不用確認規劃書，自動採用建議方案「${rec?.title ?? '?'}」`,
+        `公司設定不用確認${what}，${rec ? `自動採用建議方案「${rec.title}」` : '自動核准'}`,
         {
           gateId: gate.id,
           handoffId: gh.id,
@@ -3535,12 +3785,14 @@ export class FlowEngine {
       this.followGate(c, cfg, gate, 'approve', gh)
       return
     }
-    c.status = 'waiting_plan_approval'
+    c.status = kind === 'architecture' ? 'waiting_architecture_approval' : 'waiting_plan_approval'
     this.o.bus.publish({ type: 'gate.opened', gate: { ...gate } })
     this.note(
       c,
       'gate.opened',
-      `規劃書（${d.options.length} 個方案）經「${this.deptName(cfg, ownerDepartmentId(cfg.flows) ?? '')}」轉給你確認`,
+      kind === 'architecture'
+        ? `架構文件${d.options.length > 0 ? `（${d.options.length} 個方案）` : ''}經「${this.deptName(cfg, ownerDepartmentId(cfg.flows) ?? '')}」轉給你核准`
+        : `規劃書（${d.options.length} 個方案）經「${this.deptName(cfg, ownerDepartmentId(cfg.flows) ?? '')}」轉給你確認`,
       { gateId: gate.id, handoffId: h.id },
     )
   }
@@ -3558,7 +3810,8 @@ export class FlowEngine {
       const t = findNode(flow, e.to)
       if (t?.type === 'department') {
         const inputs = [h.id]
-        if (kind === 'revise' && gate.handoffId) inputs.unshift(gate.handoffId)
+        // 要改：帶原本的文件；核准後交給下一個部門（#88 排程規劃師）：帶核准過的文件
+        if (gate.handoffId) inputs.unshift(gate.handoffId)
         this.createStep(c, {
           kind: 'main',
           flowId: flow.id,
@@ -3709,6 +3962,24 @@ export class FlowEngine {
   }
 
   private async dispatch(c: FlowCase, cfg: FlowCompanyConfig, s: FlowStep): Promise<void> {
+    // #88：照工作項目的角色找人（可以跨部門）、依賴還沒合併進 main 就先等；驗證挑測試工程師或畫面驗證員
+    const rFlow = s.flowId ? findFlow(cfg.flows, s.flowId) : undefined
+    const rNode = rFlow && s.nodeId ? findNode(rFlow, s.nodeId) : undefined
+    if (rNode?.type === 'department' && rNode.assign && s.kind === 'main' && s.workItemId) {
+      const r = this.routeStep(c, cfg, rNode, s)
+      if (r === 'wait') return
+      if ('error' in r) {
+        this.onFailure(c, cfg, s, null, r.error)
+        this.touch(c)
+        return
+      }
+      if (s.departmentId !== r.departmentId || s.agentId !== r.agentId) {
+        s.departmentId = r.departmentId
+        s.agentId = r.agentId
+        s.updatedAt = this.iso()
+        this.touch(c)
+      }
+    }
     const dept = findDepartment(cfg.departments, s.departmentId)
     if (!dept) {
       this.onFailure(c, cfg, s, null, `公司設定裡沒有部門「${s.departmentId}」`)
@@ -3734,7 +4005,8 @@ export class FlowEngine {
     const workdir = await this.prepareWorkdir(c, cfg, dept, s)
     if (workdir === false) return
     const agent = dept.agents.find((a) => a.id === agentId)!
-    const format = cfg.departments.deliverableFormats.find((f) => f.id === dept.deliverableFormat)
+    const formatId = agentFormatId(dept, agent)
+    const format = cfg.departments.deliverableFormats.find((f) => f.id === formatId)
     const task = this.taskText(c, cfg, s, node)
     const prompt = buildPrompt({
       c,
@@ -3789,6 +4061,92 @@ export class FlowEngine {
       stepId: s.id,
       runId: run.id,
     })
+  }
+
+  /**
+   * #88 照工作項目派工：
+   * - assign=role：依賴（dependsOn）都合併進 main（done）或取消了才派；找 workRoles 有這個 role 的 agent
+   *   （案件不需要畫面時不找 requiresUi 的），已經派過／改派過的沿用，否則挑沒在忙的
+   * - assign=verifier：在節點的部門裡挑驗證的人：verifiesRoles 有這個 role、而且不是做這個工作項目的人優先
+   */
+  private routeStep(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    node: DepartmentNode,
+    s: FlowStep,
+  ): { departmentId: string; agentId: string } | { error: string } | 'wait' {
+    const item = c.workItems.find((w) => w.id === s.workItemId)
+    const busy = (departmentId: string, agentId: string) =>
+      this.o.manager.hasActiveRun({ companyId: c.companyId, departmentId, agentId })
+    const usable = (a: AgentConfig) => !(a.requiresUi && !c.needsUi)
+    if (node.assign === 'role') {
+      if (item) {
+        const waiting = item.dependsOn.filter(
+          (id) => c.workItems.find((w) => w.id === id)?.status === 'open',
+        )
+        if (waiting.length > 0) {
+          const key = `${c.id}|${s.id}|${waiting.join(',')}`
+          if (!this.depWaitNoted.has(key)) {
+            this.depWaitNoted.add(key)
+            this.note(
+              c,
+              'work-item.waiting-deps',
+              `工作項目「${item.title}」等依賴的 ${waiting.map((id) => `「${c.workItems.find((w) => w.id === id)?.title ?? id}」`).join('、')}合併進 main 才開工`,
+              { stepId: s.id },
+            )
+          }
+          return 'wait'
+        }
+      }
+      const role = item?.role ?? node.defaultRole ?? null
+      let cands = role ? roleCandidates(cfg.departments, role, c.needsUi) : []
+      if (cands.length === 0) {
+        const dept = findDepartment(cfg.departments, node.department)
+        cands = (dept?.agents ?? [])
+          .filter(usable)
+          .map((agent) => ({ departmentId: node.department, agent }))
+      }
+      if (cands.length === 0) {
+        return { error: `沒有 agent 負責工作項目的角色「${role ?? '（沒寫）'}」` }
+      }
+      const cur = s.agentId ? cands.find((x) => x.agent.id === s.agentId) : undefined
+      if (cur) return { departmentId: cur.departmentId, agentId: cur.agent.id }
+      const ra = c.reassignments
+        .filter(
+          (r) =>
+            r.key === s.workItemId &&
+            cands.some((x) => x.departmentId === r.departmentId && x.agent.id === r.toAgentId),
+        )
+        .at(-1)
+      if (ra) return { departmentId: ra.departmentId, agentId: ra.toAgentId }
+      const pick = cands.find((x) => !busy(x.departmentId, x.agent.id)) ?? cands[0]!
+      return { departmentId: pick.departmentId, agentId: pick.agent.id }
+    }
+    const dept = findDepartment(cfg.departments, node.department)
+    const pool = (dept?.agents ?? []).filter(usable)
+    if (!dept || pool.length === 0) {
+      return { error: `「${this.deptName(cfg, node.department)}」沒有可以驗證的 agent` }
+    }
+    if (s.agentId && pool.some((a) => a.id === s.agentId)) {
+      return { departmentId: dept.id, agentId: s.agentId }
+    }
+    const role = item?.role ?? null
+    const did = c.steps
+      .filter(
+        (x) =>
+          x.workItemId === s.workItemId &&
+          x.kind === 'main' &&
+          x.nodeId !== node.id &&
+          x.agentId &&
+          x.runIds.length > 0,
+      )
+      .at(-1)?.agentId
+    const pick =
+      pool.find((a) => role !== null && (a.verifiesRoles ?? []).includes(role) && a.id !== did) ??
+      pool.find((a) => a.id !== did && !a.requiresUi) ??
+      pool.find((a) => a.id !== did) ??
+      pool[0]!
+    return { departmentId: dept.id, agentId: pick.id }
   }
 
   /** 提示裡附的共用資料（#69）：技能庫清單（所有部門）、其他公司的研究報告（資料蒐集部） */
@@ -3956,11 +4314,15 @@ export class FlowEngine {
       c.dispatchCounts[`rule#${i}`] = 1
     }
     const item = s.workItemId ? c.workItems.find((w) => w.id === s.workItemId) : undefined
+    const formatId = agentFormatId(
+      dept,
+      dept.agents.find((a) => a.id === agentId),
+    )
     const result: FakeResultSpec = {
       decision: rule?.decision ?? 'pass',
       departmentName: dept.name,
-      formatId: dept.deliverableFormat,
-      formatName: format?.name ?? dept.deliverableFormat,
+      formatId,
+      formatName: format?.name ?? formatId,
       sections: format?.sections ?? [],
     }
     const agentSkill = dept.agents.find((a) => a.id === agentId)?.skill
@@ -3978,14 +4340,22 @@ export class FlowEngine {
       feedsGate(flow, node.id)
     ) {
       result.options = rule?.options ?? script.options
-      result.workItems = script.workItems.map((w, i) => ({
-        id: `wi-${i + 1}`,
-        title: w.title,
-        doneWhen: w.doneWhen || '依規劃書',
-      }))
+      if (formatId === 'architecture-doc') {
+        // #88 架構文件：不排工作項目（排程規劃師在核准後排）；要不要畫面照案件目前的判斷
+        if (result.needsUi === undefined) result.needsUi = c.needsUi
+      } else {
+        result.workItems = script.workItems.map((w, i) => ({
+          id: `wi-${i + 1}`,
+          title: w.title,
+          doneWhen: w.doneWhen || '依規劃書',
+        }))
+      }
+    }
+    if (result.decision === 'pass' && s.kind === 'main' && formatId === 'schedule') {
+      result.workItems = fakeScheduleItems(script)
     }
     if (node?.type === 'department' && node.workItems === 'split') {
-      const plan = c.handoffs.find((h) => h.id === c.approvedPlanHandoffId)
+      const plan = c.handoffs.find((h) => h.id === (c.scheduleHandoffId ?? c.approvedPlanHandoffId))
       if (plan) result.workItems = plan.workItems
     }
     if (rule?.mismatches) result.mismatches = rule.mismatches
@@ -4114,11 +4484,13 @@ export class FlowEngine {
             question:
               g.kind === 'plan'
                 ? `請確認案件「${c.title}」的規劃書`
-                : g.kind === 'change'
-                  ? `請決定案件「${c.title}」的需求變更`
-                  : g.kind === 'skill'
-                    ? `請決定外來技能「${g.skillId ?? ''}」要不要放進共用技能庫`
-                    : `請確認案件「${c.title}」可以結案`,
+                : g.kind === 'architecture'
+                  ? `請核准案件「${c.title}」的架構文件`
+                  : g.kind === 'change'
+                    ? `請決定案件「${c.title}」的需求變更`
+                    : g.kind === 'skill'
+                      ? `請決定外來技能「${g.skillId ?? ''}」要不要放進共用技能庫`
+                      : `請確認案件「${c.title}」可以結案`,
             waitingFor: null,
           })
         }
@@ -4231,13 +4603,19 @@ export class FlowEngine {
     throw new ServiceError(404, 'QUESTION_NOT_FOUND', `找不到問題「${questionId}」`)
   }
 
+  /** 開著的關卡；kind=plan 也找架構文件核准（#88，同一組 API） */
   private openGate(c: FlowCase, kind: 'plan' | 'close'): CaseGate {
-    const g = c.gates.find((x) => x.kind === kind && x.status === 'open')
+    const g = c.gates.find(
+      (x) =>
+        x.status === 'open' && (x.kind === kind || (kind === 'plan' && x.kind === 'architecture')),
+    )
     if (!g) {
       throw new ServiceError(
         409,
         'NO_OPEN_GATE',
-        kind === 'plan' ? '這個案件現在沒有等你確認的規劃書' : '這個案件現在沒有等你點頭的結案',
+        kind === 'plan'
+          ? '這個案件現在沒有等你確認的規劃書或架構文件'
+          : '這個案件現在沒有等你點頭的結案',
       )
     }
     return g
@@ -4355,6 +4733,13 @@ export class FlowEngine {
       redoCount: 0,
       worktree: null,
       mergedCommit: null,
+      role: null,
+      dependsOn: [],
+      priority: null,
+      estimateHours: null,
+      dueAt: null,
+      lateNotifiedAt: null,
+      skipReason: null,
       createdAt: time,
       updatedAt: time,
     }
@@ -4363,11 +4748,17 @@ export class FlowEngine {
     return item
   }
 
-  private uniqueWorkItemId(c: FlowCase, want: string): string {
-    if (!c.workItems.some((w) => w.id === want)) return want
+  private uniqueWorkItemId(
+    c: FlowCase,
+    want: string,
+    reserved: ReadonlyMap<string, string> = new Map(),
+  ): string {
+    const taken = (id: string) =>
+      c.workItems.some((w) => w.id === id) || [...reserved.values()].includes(id)
+    if (!taken(want)) return want
     for (let i = c.workItems.length + 1; ; i++) {
       const id = `wi-${i}`
-      if (!c.workItems.some((w) => w.id === id)) return id
+      if (!taken(id)) return id
     }
   }
 
@@ -4506,6 +4897,42 @@ export class FlowEngine {
 }
 
 /** 需求文件兩個版本差在哪（比段落與三段） */
+/**
+ * 假劇本的工作項目 → 排程規劃師交出的工作項目（#88）：沒寫的欄位補上合理的值
+ * （角色預設 backend、優先程度 must、工時 1 小時、預計完成時間 = 依賴裡最晚的＋自己的工時）
+ */
+export function fakeScheduleItems(script: {
+  workItems: Array<{
+    title: string
+    doneWhen: string
+    role?: string | undefined
+    dependsOn?: number[] | undefined
+    priority?: WorkItemSpec['priority']
+    estimateHours?: number | undefined
+    dueAfterHours?: number | undefined
+  }>
+}): WorkItemSpec[] {
+  const out: WorkItemSpec[] = []
+  script.workItems.forEach((w, i) => {
+    const deps = (w.dependsOn ?? []).filter(
+      (n) => n >= 1 && n <= script.workItems.length && n !== i + 1,
+    )
+    const est = w.estimateHours ?? 1
+    const depDue = Math.max(0, ...deps.map((n) => out[n - 1]?.dueAfterHours ?? 0))
+    out.push({
+      id: `wi-${i + 1}`,
+      title: w.title,
+      doneWhen: w.doneWhen || '依排程',
+      role: w.role ?? 'backend',
+      dependsOn: deps.map((n) => `wi-${n}`),
+      priority: w.priority ?? 'must',
+      estimateHours: est,
+      dueAfterHours: w.dueAfterHours ?? depDue + est,
+    })
+  })
+  return out
+}
+
 export function diffSummary(
   base: Handoff | undefined,
   next: Handoff,

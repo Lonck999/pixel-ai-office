@@ -1,3 +1,4 @@
+import { agentToolProfileId } from '@pixel-ai-office/shared'
 import type { AgentKey, ClaudeJobOptions } from '@pixel-ai-office/shared'
 import type { CompanyStore } from '../companies/companyStore.ts'
 import { loadCompanyConfigDir } from '../configLoader.ts'
@@ -44,6 +45,8 @@ export class StoreCompanyDirectory implements CompanyDirectory {
         id: a.id,
         name: a.name,
         promptFile: [d.prompt, a.prompt].filter(Boolean).join(' + '),
+        toolProfile: agentToolProfileId(d, a),
+        sdkTools: profiles.get(agentToolProfileId(d, a))?.tools ?? [],
       })),
       toolProfile: d.toolProfile,
       sdkTools: profiles.get(d.toolProfile)?.tools ?? [],

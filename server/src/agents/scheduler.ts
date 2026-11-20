@@ -26,7 +26,14 @@ export interface CompanyInfo {
 export interface DepartmentInfo {
   id: string
   name: string
-  agents: Array<{ id: string; name: string; promptFile?: string | null }>
+  agents: Array<{
+    id: string
+    name: string
+    promptFile?: string | null
+    /** agent 自己的工具權限設定（#88；沒有就用部門的） */
+    toolProfile?: string | null
+    sdkTools?: string[]
+  }>
   /** 工具權限設定 id 與 claude 模式可用的工具（#65，除錯頁顯示） */
   toolProfile?: string | null
   sdkTools?: string[]
@@ -155,9 +162,9 @@ export function computeAgentStatuses(input: StatusInput): AgentStatus[] {
           ...key,
           departmentName: d.name,
           agentName: a.name,
-          toolProfile: d.toolProfile ?? null,
+          toolProfile: a.toolProfile ?? d.toolProfile ?? null,
           promptFile: a.promptFile ?? null,
-          sdkTools: d.sdkTools ?? [],
+          sdkTools: a.sdkTools ?? d.sdkTools ?? [],
           state,
           queuePosition,
           runId,

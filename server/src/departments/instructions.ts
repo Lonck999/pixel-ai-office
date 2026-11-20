@@ -3,6 +3,9 @@ import { join, resolve, sep } from 'node:path'
 import {
   FORMAT_DETAIL_EXAMPLES,
   FORMAT_DETAIL_SCHEMAS,
+  SCHEDULE_WORK_ITEMS_EXAMPLE,
+  agentFormatId,
+  agentToolProfileId,
   describeEnumFields,
   isKnownFormat,
 } from '@pixel-ai-office/shared'
@@ -155,6 +158,12 @@ export function describeDeliverableContract(
       ? `details 範例（照這個結構填你的內容；decision=pass 時一定要有，平台會檢查）：\n\`\`\`text\n${JSON.stringify(example, null, 2)}\n\`\`\``
       : 'details：這個格式沒有固定結構，可以填 null 或一個物件。',
     ...describeDetailEnums(formatId),
+    ...(formatId === 'schedule'
+      ? [
+          '',
+          `workItems 範例（排程的每個工作項目都要有 role、dependsOn、priority、estimateHours、dueAfterHours；priority 只能是 "must"｜"important"｜"nice"）：\n\`\`\`text\n${JSON.stringify(SCHEDULE_WORK_ITEMS_EXAMPLE, null, 2)}\n\`\`\``,
+        ]
+      : []),
     '',
     '最後的回覆要以剛好一個 ```json 區塊結束，內容是整份 deliverable（不是只有 details）。',
   ].join('\n')
@@ -172,6 +181,7 @@ export function composeInstructions(
   agent: AgentConfig,
   profile: ToolProfile,
   format: DeliverableFormat | undefined,
+  extra: string[] = [],
 ): string {
   return [
     parts.preamble,
@@ -179,7 +189,8 @@ export function composeInstructions(
     parts.departmentPrompt,
     parts.agentPrompt,
     describeToolProfile(profile),
-    describeDeliverableContract(format, dept.deliverableFormat),
+    describeDeliverableContract(format, agentFormatId(dept, agent)),
+    ...extra,
   ]
     .filter((x): x is string => typeof x === 'string' && x.trim() !== '')
     .join('\n\n')
@@ -198,9 +209,12 @@ export async function claudeJobOptionsFor(
 ): Promise<ClaudeJobOptions | null> {
   const dept = file.departments.find((d) => d.id === departmentId)
   const agent = dept?.agents.find((a) => a.id === agentId)
-  const profile = file.toolProfiles.find((p) => p.id === dept?.toolProfile)
+  const profile = dept
+    ? file.toolProfiles.find((p) => p.id === agentToolProfileId(dept, agent))
+    : undefined
   if (!dept || !agent || !profile) return null
-  const format = file.deliverableFormats.find((f) => f.id === dept.deliverableFormat)
+  const formatId = agentFormatId(dept, agent)
+  const format = file.deliverableFormats.find((f) => f.id === formatId)
   const parts: InstructionParts = {
     preamble: await readPrompt(configDir, file.promptPreamble),
     departmentPrompt: await readPrompt(configDir, dept.prompt),
@@ -209,12 +223,38 @@ export async function claudeJobOptionsFor(
   return {
     model: base.model ?? null,
     maxTurns: base.maxTurns ?? 50,
-    appendSystemPrompt: composeInstructions(parts, dept, agent, profile, format),
+    appendSystemPrompt: composeInstructions(
+      parts,
+      dept,
+      agent,
+      profile,
+      format,
+      formatId === 'schedule' ? [describeWorkRoles(file)] : [],
+    ),
     promptFile: [dept.prompt, agent.prompt].filter(Boolean).join(' + '),
     toolProfile: profile,
-    expectedFormatId: dept.deliverableFormat,
+    expectedFormatId: formatId,
     canContactUser: dept.permissions.canContactUser,
   }
+}
+
+/** 這家公司排程可以用的工作項目角色（#88：workRoles → 誰負責），給排程規劃師看 */
+export function describeWorkRoles(file: DepartmentsFile): string {
+  const lines: string[] = []
+  for (const d of file.departments) {
+    for (const a of d.agents) {
+      for (const r of a.workRoles ?? []) {
+        lines.push(
+          `- \`${r}\`：${d.name}／${a.name}（${a.id}）${a.requiresUi ? '，只有案件需要畫面才派' : ''}`,
+        )
+      }
+    }
+  }
+  return [
+    '## 這家公司排程可以用的角色（workItems[].role）',
+    lines.length > 0 ? lines.join('\n') : '（這家公司沒有設定角色）',
+    '寫別的角色，平台檢查會退回給你重做。',
+  ].join('\n')
 }
 
 /** 設定資料夾的 prompts/ 子資料夾 */
