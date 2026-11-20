@@ -9,8 +9,8 @@
       "doneWhen": "手機與電腦兩種尺寸的可點原型，使用流程寫好",
       "role": "ui-ux",
       "priority": "must",
-      "estimateHours": 2,
-      "dueAfterHours": 2
+      "estimateMinutes": 10,
+      "dueAfterMinutes": 10
     },
     {
       "title": "互動與載入中／錯誤／空資料狀態",
@@ -18,16 +18,16 @@
       "role": "interaction",
       "dependsOn": [1],
       "priority": "important",
-      "estimateHours": 1,
-      "dueAfterHours": 3
+      "estimateMinutes": 8,
+      "dueAfterMinutes": 20
     },
     {
       "title": "資料表與 migration",
       "doneWhen": "schema、migration、種子資料可以跑，查詢有測試",
       "role": "db",
       "priority": "must",
-      "estimateHours": 2,
-      "dueAfterHours": 2
+      "estimateMinutes": 10,
+      "dueAfterMinutes": 10
     },
     {
       "title": "API 與商業邏輯",
@@ -35,8 +35,8 @@
       "role": "backend",
       "dependsOn": [3],
       "priority": "must",
-      "estimateHours": 3,
-      "dueAfterHours": 5
+      "estimateMinutes": 15,
+      "dueAfterMinutes": 30
     },
     {
       "title": "畫面與串接 API",
@@ -44,8 +44,8 @@
       "role": "frontend",
       "dependsOn": [1, 2, 4],
       "priority": "must",
-      "estimateHours": 3,
-      "dueAfterHours": 8
+      "estimateMinutes": 15,
+      "dueAfterMinutes": 50
     }
   ],
   "rules": [
