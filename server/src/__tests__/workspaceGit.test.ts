@@ -67,6 +67,26 @@ describe('WorkspaceGit（真的 git）', { timeout: 30_000 }, () => {
     expect(existsSync(join(ws, '.worktrees', 'wi-2', 'a.js'))).toBe(false)
   })
 
+  it('#88 依賴的工作項目合併進 main 之後才建的 worktree，看得到它的程式（不用從別的分支複製）', async () => {
+    const r1 = await git.ensureWorktree('acme', 'wi-1')
+    if (!r1.ok) throw new Error(r1.error)
+    const wt1 = join(ws, '.worktrees', 'wi-1')
+    await writeFile(join(wt1, 'convert.js'), 'export const km = (m) => m * 1.609\n')
+    sh(wt1, 'add', 'convert.js')
+    sh(wt1, ...ID, 'commit', '-q', '-m', '功能：換算函式')
+    // 合併前建的 worktree 看不到（#70 第三次試跑：wi-2 只好從 work/wi-1 複製檔案）
+    const early = await git.ensureWorktree('acme', 'wi-early')
+    if (!early.ok) throw new Error(early.error)
+    expect(existsSync(join(ws, '.worktrees', 'wi-early', 'convert.js'))).toBe(false)
+    // 審查合併進 main（平台確認合併）之後才派依賴它的 wi-2：從那時的 main 開
+    sh(ws, ...ID, 'merge', '--no-ff', '-q', '-m', '合併：換算函式', 'work/wi-1')
+    expect((await git.checkMerged('acme', r1.worktree)).merged).toBe(true)
+    const r2 = await git.ensureWorktree('acme', 'wi-2')
+    if (!r2.ok) throw new Error(r2.error)
+    expect(r2.worktree.base).toBe(sh(ws, 'rev-parse', 'main'))
+    expect(await readFile(join(ws, '.worktrees', 'wi-2', 'convert.js'), 'utf8')).toContain('1.609')
+  })
+
   it('合併檢查：沒有新提交 → 沒合併；有提交沒合併 → 沒合併；git merge --no-ff 之後 → 合併了', async () => {
     const r = await git.ensureWorktree('acme', 'wi-1')
     if (!r.ok) throw new Error(r.error)

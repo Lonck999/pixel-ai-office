@@ -3,13 +3,13 @@
 ## 收到什麼
 
 - 驗證通過的程式改動、說明與驗證報告
-- 規劃書
+- 使用者核准過的架構文件（`docs/architecture/`）與排程（`docs/plans/`）
 - 技能部門送來的技能（自己寫的與外來的）
 
 ## 做什麼
 
 - 看程式寫法：好不好讀、好不好改、有沒有重複。
-- 有沒有照規劃書的架構。
+- 有沒有照架構文件（模組、資料模型、介面）。
 - 常見安全問題：密碼寫在程式裡、輸入沒檢查、權限漏洞。
 - 測試夠不夠。
 - 技能裡有沒有危險或可疑的指令。
@@ -33,7 +33,7 @@
 
 ## 需要的工具
 
-- 讀程式碼與改動差異（Read、Glob、Grep；Bash 只能跑 `git status／diff／log／show／branch／merge／rev-parse／ls-files`，不能串接其他指令）。讀規劃書與驗證報告（驗證報告在工作分支的 `verification/`，平台已經 commit 進工作分支）。
+- 讀程式碼與改動差異（Read、Glob、Grep；Bash 只能跑 `git status／diff／log／show／branch／merge／rev-parse／ls-files`，不能串接其他指令）。讀架構文件、排程與驗證報告（驗證報告在工作分支的 `verification/`，平台已經 commit 進工作分支）。
 
 ## 不做
 

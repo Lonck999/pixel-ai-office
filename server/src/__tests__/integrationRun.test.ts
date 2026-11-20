@@ -52,17 +52,15 @@ describe('交付說明列出只能填固定值的欄位', () => {
 })
 
 describe('提示列出這一步能發的請求', () => {
-  it('跟流程圖一致：規劃能找技術資料蒐集（query）與設計（discuss）；技能部門任何一步都能找', async () => {
+  it('跟流程圖一致：架構師與排程規劃師能找技術資料蒐集（query）；技能部門任何一步都能找', async () => {
     const cfg = await loadCompanyConfigDir(templateDir)
     const flow = findFlow(cfg.flows, 'requirement-to-plan')
-    const plan = allowedRequests(cfg.departments, flow, 'plan')
-    expect(plan).toEqual(
-      expect.arrayContaining([
+    for (const node of ['architecture', 'schedule']) {
+      expect(allowedRequests(cfg.departments, flow, node)).toEqual([
         { kind: 'query', departmentId: 'research', agentId: 'tech-research' },
-        { kind: 'discuss', departmentId: 'design', agentId: null },
         { kind: 'skill', departmentId: 'skills', agentId: null },
-      ]),
-    )
+      ])
+    }
     // 實測：專案經理開案時發了 notify 給需求部門，流程圖上沒有這條邊
     const intake = allowedRequests(cfg.departments, flow, 'pm-intake')
     expect(intake.some((r) => r.kind === 'notify' && r.departmentId === 'requirements')).toBe(false)

@@ -105,9 +105,41 @@ export const agentSchema = z
     skill: idSchema.optional(),
     /** 這個 agent 自己的工作說明（部門裡有好幾種 agent 時用，例如資料蒐集部）；沒寫就用部門的 */
     prompt: promptPathSchema.optional(),
+    /**
+     * 這個 agent 自己的工具權限設定（#88：同一個部門裡角色不同，例如架構師只寫 docs/architecture/、
+     * 排程規劃師只寫 docs/plans/）；沒寫就用部門的 toolProfile
+     */
+    toolProfile: idSchema.optional(),
+    /** 這個 agent 自己的交付格式（#88：架構師交架構文件、排程規劃師交排程）；沒寫就用部門的 */
+    deliverableFormat: idSchema.optional(),
+    /**
+     * 工作項目角色（#88）：排程裡 role 是這些值的工作項目，由這個 agent 做
+     * （流程圖節點 assign=role 時照工作項目的 role 找人，可以跨部門，例如 ui-ux 交給設計部門）
+     */
+    workRoles: z.array(idSchema).optional(),
+    /** 驗證哪些角色的工作項目（#88：流程圖節點 assign=verifier 時優先挑這個 agent） */
+    verifiesRoles: z.array(idSchema).optional(),
+    /** 只有案件需要畫面（needsUi）時才派給它（#88：設計師、畫面驗證員） */
+    requiresUi: z.boolean().optional(),
   })
   .strict()
 export type AgentConfig = z.infer<typeof agentSchema>
+
+/** 這個 agent 用哪個工具權限設定（agent 自己的優先，沒有就用部門的） */
+export function agentToolProfileId(
+  dept: { toolProfile: string },
+  agent: { toolProfile?: string | undefined } | undefined,
+): string {
+  return agent?.toolProfile ?? dept.toolProfile
+}
+
+/** 這個 agent 交出什麼格式（agent 自己的優先，沒有就用部門的） */
+export function agentFormatId(
+  dept: { deliverableFormat: string },
+  agent: { deliverableFormat?: string | undefined } | undefined,
+): string {
+  return agent?.deliverableFormat ?? dept.deliverableFormat
+}
 
 export const departmentPermissionsSchema = z
   .object({

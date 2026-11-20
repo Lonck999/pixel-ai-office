@@ -92,6 +92,21 @@ export function registerFlowRoutes(
     }),
   )
 
+  // #88 架構文件核准（跟規劃書確認同一套：{ optionId?, comment? }／{ comment }）
+  app.post<{ Params: { caseId: string } }>(
+    '/api/cases/:caseId/architecture/approve',
+    async (request): Promise<CaseResponse> => ({
+      case: await engine.approvePlan(request.params.caseId, request.body),
+    }),
+  )
+
+  app.post<{ Params: { caseId: string } }>(
+    '/api/cases/:caseId/architecture/return',
+    async (request): Promise<CaseResponse> => ({
+      case: await engine.returnPlan(request.params.caseId, request.body),
+    }),
+  )
+
   app.post<{ Params: { caseId: string } }>(
     '/api/cases/:caseId/close/approve',
     async (request): Promise<CaseResponse> => ({

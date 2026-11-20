@@ -61,18 +61,20 @@ export interface FloorSummary {
 const OPEN_CASE = new Set<CaseSummary['status']>([
   'active',
   'waiting_plan_approval',
+  'waiting_architecture_approval',
   'waiting_close_approval',
 ])
 
 /** 流程 id → 給使用者看的名稱（預設流程；自訂流程顯示 id） */
 const FLOW_LABEL: Record<string, string> = {
-  'requirement-to-plan': '圖 1 需求到規劃',
+  'requirement-to-plan': '圖 1 需求到排程',
   'dispatch-to-done': '圖 2 分派到完成',
 }
 
 /** 案件做到哪一關（一句話） */
 export function casePhase(c: CaseSummary): string {
   if (c.status === 'waiting_plan_approval') return '等你確認規劃書'
+  if (c.status === 'waiting_architecture_approval') return '等你核准架構文件'
   if (c.status === 'waiting_close_approval') return '等你確認結案'
   if (c.status === 'closed') return '已結案'
   if (c.status === 'cancelled') return '已取消'

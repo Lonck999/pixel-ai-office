@@ -44,6 +44,19 @@ import type { FakeHandle } from './fakeAgents.ts'
  */
 
 export const TEMPLATE_DIR = join(REPO_ROOT, 'config', 'defaults')
+/**
+ * #88 之前的預設設定（11 個 agent、規劃書確認關卡、開發一個人做所有工作項目），原封不動複製自 main。
+ * 既有的流程測試用它跑：證明舊公司的設定資料夾（開公司時複製的舊版）升級平台後照常運作。
+ * 新的部門與流程（架構核准、排程直接派工、照角色派工）的測試用 TEMPLATE_DIR。
+ */
+export const LEGACY_TEMPLATE_DIR = join(
+  REPO_ROOT,
+  'server',
+  'src',
+  '__tests__',
+  'fixtures',
+  'legacy-config',
+)
 
 export class Clock {
   t: number
@@ -111,9 +124,11 @@ export class TestCompanies implements CompanyDirectory, FlowDirectory {
       settings?: Record<string, unknown>
       mutate?: (cfg: CompanyConfig) => void
       fakeScenario?: FakeCaseScript | null
+      /** 用哪一份範本（預設 #88 之前的舊版設定；新部門的測試傳 TEMPLATE_DIR） */
+      template?: string
     } = {},
   ): Promise<FlowCompanyConfig> {
-    const base = structuredClone(await loadCompanyConfigDir(TEMPLATE_DIR))
+    const base = structuredClone(await loadCompanyConfigDir(opts.template ?? LEGACY_TEMPLATE_DIR))
     opts.mutate?.(base)
     // 改過的設定也要通過驗證（流程引擎只吃合法設定）
     const v = validateCompanyConfig(base as unknown as Record<ConfigFileKey, unknown>)

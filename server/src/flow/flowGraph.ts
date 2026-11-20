@@ -1,4 +1,5 @@
 import type {
+  AgentConfig,
   DepartmentConfig,
   DepartmentsFile,
   FlowConfig,
@@ -79,6 +80,43 @@ export function joinNode(flow: FlowConfig): DepartmentNode | undefined {
   return flow.nodes.find(
     (n): n is DepartmentNode => n.type === 'department' && n.workItems === 'join',
   )
+}
+
+/* ───────── #88 工作項目角色 ───────── */
+
+export interface RoleCandidate {
+  departmentId: string
+  agent: AgentConfig
+}
+
+/** 有 agent 負責的工作項目角色（departments.json 的 agents[].workRoles） */
+export function knownWorkRoles(departments: DepartmentsFile): Set<string> {
+  return new Set(departments.departments.flatMap((d) => d.agents.flatMap((a) => a.workRoles ?? [])))
+}
+
+/** 負責這個角色的 agent（案件不需要畫面時，不含 requiresUi 的 agent） */
+export function roleCandidates(
+  departments: DepartmentsFile,
+  role: string,
+  needsUi: boolean,
+): RoleCandidate[] {
+  const out: RoleCandidate[] = []
+  for (const d of departments.departments) {
+    for (const a of d.agents) {
+      if (!(a.workRoles ?? []).includes(role)) continue
+      if (a.requiresUi && !needsUi) continue
+      out.push({ departmentId: d.id, agent: a })
+    }
+  }
+  return out
+}
+
+/** 這個角色是不是只有「案件要畫面才派」的 agent 負責（案件沒畫面時，這種工作項目平台略過） */
+export function roleNeedsUi(departments: DepartmentsFile, role: string): boolean {
+  const all = departments.departments.flatMap((d) =>
+    d.agents.filter((a) => (a.workRoles ?? []).includes(role)),
+  )
+  return all.length > 0 && all.every((a) => a.requiresUi === true)
 }
 
 /** 負責需求文件的部門（permissions.maintainsRequirements；第一版是需求部門） */

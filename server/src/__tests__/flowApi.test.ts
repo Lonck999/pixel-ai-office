@@ -33,7 +33,8 @@ import { FakeDocker } from './fakeDocker.ts'
  * 流程引擎 API 整合測試：真的 CompanyService（假 docker）＋真的 runner 程序（agent-runner/src/main.ts，fake 模式），
  * 走 HTTP 開公司、開案、回答問題、確認規劃、結案，並用 SSE 收事件。
  */
-const templateDir = join(REPO_ROOT, 'config', 'defaults')
+// #88 之前的舊版設定（規劃書確認關卡）：舊公司照常運作；新部門的流程見 departmentRoles.test.ts
+const templateDir = join(REPO_ROOT, 'server', 'src', '__tests__', 'fixtures', 'legacy-config')
 const RUNNER = join(REPO_ROOT, 'agent-runner', 'src', 'main.ts')
 
 let tmp: string

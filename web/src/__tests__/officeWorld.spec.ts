@@ -65,6 +65,37 @@ describe('OfficeWorld', () => {
     expect(c.dir).toBe('up')
   })
 
+  it('#88 預設 16 個 agent 都在格局指定給自己的座位工作，不會兩個人搶同一個位子', () => {
+    const layout = JSON.parse(
+      readFileSync(join(process.cwd(), '..', 'config', 'defaults', 'layout.json'), 'utf8'),
+    ) as {
+      zones: Array<{ department?: string; seats?: Array<{ x: number; y: number; agent?: string }> }>
+    }
+    const departments = JSON.parse(
+      readFileSync(join(process.cwd(), '..', 'config', 'defaults', 'departments.json'), 'utf8'),
+    ) as { departments: Array<{ id: string; agents: Array<{ id: string }> }> }
+    const all = departments.departments.flatMap((d) => d.agents.map((a) => ({ d: d.id, a: a.id })))
+    expect(all).toHaveLength(16)
+    const reserved = new Map<string, { x: number; y: number }>()
+    for (const z of layout.zones) {
+      for (const s of z.seats ?? []) if (s.agent) reserved.set(s.agent, { x: s.x, y: s.y })
+    }
+    const w = new OfficeWorld(scene, { rng: seededRng(9) })
+    w.sync(all.map(({ d, a }) => r(st(a, d, { state: 'running' }))))
+    run(w, 1)
+    const spots = new Set<string>()
+    for (const { a } of all) {
+      const c = w.characters.get(a)!
+      expect({ a, activity: c.activity, x: c.x, y: c.y }).toEqual({
+        a,
+        activity: 'seated',
+        ...reserved.get(a),
+      })
+      spots.add(`${c.x},${c.y}`)
+    }
+    expect(spots.size).toBe(16)
+  })
+
   it('waiting_handoff 坐在椅子上轉圈：一段時間內四個方向都出現', () => {
     const w = new OfficeWorld(scene, { rng: seededRng(2) })
     w.sync([r(st('pm-1', 'pm', { state: 'waiting_handoff', waitingFor: 'planning' }))])
@@ -92,16 +123,21 @@ describe('OfficeWorld', () => {
 
   it('走到一半狀態改變：從目前位置接著走回座位，不會瞬移', () => {
     const w = new OfficeWorld(scene, { rng: seededRng(4) })
-    w.sync([r(st('design-1', 'design', { state: 'idle' }))])
+    w.sync([r(st('ui-ux-designer', 'design', { state: 'idle' }))])
     // 等它開始走
     run(w, 12)
-    const c = w.characters.get('design-1')!
+    const c = w.characters.get('ui-ux-designer')!
     let guard = 0
     while (c.path.length < 3 && guard++ < 2000) w.update(1 / 60)
     expect(c.path.length).toBeGreaterThan(0)
     const before = { x: c.x, y: c.y }
     w.sync([
-      r(st('design-1', 'design', { state: 'running', updatedAt: '2026-11-19T00:01:00.000Z' })),
+      r(
+        st('ui-ux-designer', 'design', {
+          state: 'running',
+          updatedAt: '2026-11-19T00:01:00.000Z',
+        }),
+      ),
     ])
     expect({ x: c.x, y: c.y }).toEqual(before)
     let prev = { ...before }

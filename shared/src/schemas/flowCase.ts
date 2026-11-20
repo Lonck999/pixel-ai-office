@@ -13,6 +13,7 @@ import {
   planOptionSchema,
   workItemSpecSchema,
 } from './handoff.ts'
+import { WORK_ITEM_PRIORITIES } from './deliverableDetails.ts'
 
 /**
  * 流程引擎（#64）的資料格式：案件、交接單、工作項目、步驟、問題、確認關卡、時間軸。
@@ -149,6 +150,20 @@ export const workItemSchema = z
     worktree: workItemWorktreeSchema.nullable().default(null),
     /** 審查合併後平台確認過、在 main 上的工作分支 commit */
     mergedCommit: z.string().max(100).nullable().default(null),
+    /** #88 排程：交給哪種工程師（db／backend／frontend／ui-ux／interaction／test／ui-verify…） */
+    role: idSchema.nullable().default(null),
+    /** #88 排程：依賴哪些工作項目（它們合併進 main 才開工，worktree 從那時的 main 開） */
+    dependsOn: z.array(idSchema).default([]),
+    /** #88 排程：必要／重要／加分 */
+    priority: z.enum(WORK_ITEM_PRIORITIES).nullable().default(null),
+    /** #88 排程：估計工時 */
+    estimateHours: z.number().nullable().default(null),
+    /** #88 排程：預計完成時間（開工時間＋排程的 dueAfterHours）；專案經理追進度用 */
+    dueAt: iso.nullable().default(null),
+    /** #88：專案經理已經通知過使用者「這項落後了」的時間（同一項只通知一次） */
+    lateNotifiedAt: iso.nullable().default(null),
+    /** #88：平台略過這個工作項目的原因（例如案件不需要畫面，設計工作項目不做） */
+    skipReason: text(1000).nullable().default(null),
     createdAt: iso,
     updatedAt: iso,
   })
@@ -313,10 +328,11 @@ export const caseQuestionSchema = z
 export type CaseQuestion = z.infer<typeof caseQuestionSchema>
 
 /**
- * 確認關卡：plan = 規劃書確認（userGate）；close = 結案確認；change = 需求變更（看過影響評估才改）；
+ * 確認關卡：plan = 規劃書確認（userGate，舊版設定）；architecture = 架構文件核准（userGate，#88）；
+ * close = 結案確認；change = 需求變更（看過影響評估才改）；
  * skill = 外來技能過了審查與驗證，等使用者點頭才放進共用技能庫（#69）
  */
-export const GATE_KINDS = ['plan', 'close', 'change', 'skill'] as const
+export const GATE_KINDS = ['plan', 'architecture', 'close', 'change', 'skill'] as const
 export const GATE_STATUSES = ['open', 'approved', 'returned', 'cancelled'] as const
 export const caseGateSchema = z
   .object({
@@ -354,12 +370,13 @@ export type CaseGate = z.infer<typeof caseGateSchema>
 /**
  * 案件狀態：
  * active = 進行中（可能有部門在等使用者回答，看 questions）；
- * waiting_plan_approval = 規劃書等使用者確認；waiting_close_approval = 完成報告等使用者點頭結案；
- * closed = 已結案；cancelled = 已取消
+ * waiting_plan_approval = 規劃書等使用者確認；waiting_architecture_approval = 架構文件等使用者核准（#88）；
+ * waiting_close_approval = 完成報告等使用者點頭結案；closed = 已結案；cancelled = 已取消
  */
 export const CASE_STATUSES = [
   'active',
   'waiting_plan_approval',
+  'waiting_architecture_approval',
   'waiting_close_approval',
   'closed',
   'cancelled',
@@ -565,7 +582,17 @@ export const fakeCaseScriptSchema = z
     workItems: z
       .array(
         z
-          .object({ title: z.string().trim().min(1).max(200), doneWhen: text(4000).default('') })
+          .object({
+            title: z.string().trim().min(1).max(200),
+            doneWhen: text(4000).default(''),
+            /** #88 排程：角色（db／backend／frontend／ui-ux…）；不填 = 照順序輪流 */
+            role: idSchema.optional(),
+            /** #88 排程：依賴第幾個工作項目（1 起算） */
+            dependsOn: z.array(z.number().int().min(1)).max(20).optional(),
+            priority: z.enum(WORK_ITEM_PRIORITIES).optional(),
+            estimateHours: z.number().positive().max(10_000).optional(),
+            dueAfterHours: z.number().positive().max(100_000).optional(),
+          })
           .strict(),
       )
       .min(1)
@@ -598,8 +625,12 @@ export const flowCaseSchema = z
     needsUi: z.boolean(),
     /** 使用者在規劃確認選的方案 */
     chosenOptionId: idSchema.nullable(),
-    /** 使用者確認過的規劃書 */
+    /** 使用者確認過的規劃書（#88 起：使用者核准過的架構文件） */
     approvedPlanHandoffId: z.string().nullable(),
+    /** #88：通過平台檢查、直接派工的排程（工作項目、角色、依賴、優先程度） */
+    scheduleHandoffId: z.string().nullable().default(null),
+    /** #88：開工時間（排程通過檢查的時間）；工作項目的預計完成時間從這裡算 */
+    scheduleStartedAt: iso.nullable().default(null),
     mode: z.enum(['fake', 'claude']),
     fake: fakeCaseScriptSchema.nullable(),
     steps: z.array(flowStepSchema),
@@ -720,6 +751,19 @@ export const flowPlatformEventSchemas = [
       at: iso,
     })
     .strict(),
+  /** #88 專案經理追進度：排程裡的工作項目過了預計完成時間還沒做完（同一項只發一次） */
+  z
+    .object({
+      type: z.literal('schedule.late'),
+      companyId: idSchema,
+      caseId: z.string(),
+      workItemId: idSchema,
+      title: z.string(),
+      dueAt: iso,
+      text: z.string(),
+      at: iso,
+    })
+    .strict(),
   /** 文件部門交出新的交接文件與白話摘要（#69） */
   z
     .object({
@@ -791,8 +835,22 @@ export interface CaseListResponse {
 export interface QuestionListResponse {
   questions: CaseQuestion[]
 }
-/** 待你處理清單：所有公司的問題與確認關卡 */
+/** #88 進度落後的工作項目（專案經理通知過使用者的） */
+export interface LateWorkItem {
+  companyId: string
+  companyName: string
+  caseId: string
+  caseTitle: string
+  workItemId: string
+  title: string
+  role: string | null
+  dueAt: string
+  notifiedAt: string
+}
+
+/** 待你處理清單：所有公司的問題與確認關卡（#88 另外附進度落後的工作項目，只是通知、不用回答） */
 export interface InboxResponse {
   questions: Array<CaseQuestion & { companyName: string; caseTitle: string }>
   gates: Array<CaseGate & { companyName: string; caseTitle: string }>
+  late?: LateWorkItem[]
 }

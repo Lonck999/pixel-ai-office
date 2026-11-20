@@ -178,6 +178,22 @@ function checkDepartments(file: DepartmentsFile, errors: ConfigError[]): void {
         message: `部門「${dep.id}」的交付格式「${dep.deliverableFormat}」不存在於 deliverableFormats`,
       })
     }
+    dep.agents.forEach((a, j) => {
+      if (a.toolProfile !== undefined && !profileIds.has(a.toolProfile)) {
+        errors.push({
+          file: f,
+          path: `departments[${i}].agents[${j}].toolProfile`,
+          message: `agent「${a.id}」的工具權限設定「${a.toolProfile}」不存在於 toolProfiles（可用：${[...profileIds].join('、')}）`,
+        })
+      }
+      if (a.deliverableFormat !== undefined && !formatIds.has(a.deliverableFormat)) {
+        errors.push({
+          file: f,
+          path: `departments[${i}].agents[${j}].deliverableFormat`,
+          message: `agent「${a.id}」的交付格式「${a.deliverableFormat}」不存在於 deliverableFormats`,
+        })
+      }
+    })
   })
 }
 
@@ -235,6 +251,26 @@ function checkFlow(
           file: f,
           path: `${p}.agent`,
           message: `${where}的節點「${node.id}」引用的 agent「${node.agent}」不在部門「${dep.id}」裡`,
+        })
+      }
+      // #88 照工作項目角色派工：預設角色要有 agent 負責
+      if (node.defaultRole !== undefined) {
+        const known = [...departments.values()].some((d) =>
+          d.agents.some((a) => (a.workRoles ?? []).includes(node.defaultRole!)),
+        )
+        if (!known) {
+          errors.push({
+            file: f,
+            path: `${p}.defaultRole`,
+            message: `${where}的節點「${node.id}」的預設角色「${node.defaultRole}」沒有 agent 負責（departments.json 的 agents[].workRoles）`,
+          })
+        }
+      }
+      if (node.defaultRole !== undefined && node.assign !== 'role') {
+        errors.push({
+          file: f,
+          path: `${p}.defaultRole`,
+          message: `${where}的節點「${node.id}」有 defaultRole 但不是照角色派工（assign 要是 role）`,
         })
       }
     }

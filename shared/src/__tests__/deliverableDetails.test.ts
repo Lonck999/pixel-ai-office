@@ -5,6 +5,7 @@ import {
   FORMAT_DETAIL_EXAMPLES,
   FORMAT_DETAIL_SCHEMAS,
   HANDOFF_DECISIONS,
+  SCHEDULE_WORK_ITEMS_EXAMPLE,
   checkDeliverableDetails,
   composeFakeDeliverable,
   deliverableSchema,
@@ -32,7 +33,12 @@ function base(formatId: string, decision: 'pass' | 'reject' | 'question', detail
     notes: '無',
     rejectReason: decision === 'reject' ? '不過' : null,
     question: decision === 'question' ? '一題' : null,
-    workItems: formatId === 'plan' ? [{ id: 'wi-1', title: '登入', doneWhen: '能登入' }] : [],
+    workItems:
+      formatId === 'plan'
+        ? [{ id: 'wi-1', title: '登入', doneWhen: '能登入' }]
+        : formatId === 'schedule'
+          ? structuredClone(SCHEDULE_WORK_ITEMS_EXAMPLE)
+          : [],
     details,
   }
 }
@@ -207,7 +213,17 @@ describe('各交付格式的 details（#65）', () => {
             rejectReason: '不對',
             question: '一題',
             agentSkill,
-            workItems: [{ id: 'wi-1', title: '登入', doneWhen: '能登入' }],
+            workItems: [
+              {
+                id: 'wi-1',
+                title: '登入',
+                doneWhen: '能登入',
+                role: 'backend',
+                priority: 'must',
+                estimateHours: 1,
+                dueAfterHours: 1,
+              },
+            ],
             options: 3,
           }
           const d = composeFakeDeliverable(spec)

@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { idSchema } from './common.ts'
 import {
   FORMAT_DETAIL_EXAMPLES,
+  WORK_ITEM_PRIORITIES,
   checkDeliverableDetails,
   isKnownFormat,
 } from './deliverableDetails.ts'
@@ -68,13 +69,22 @@ export const planOptionSchema = z
   .strict()
 export type PlanOption = z.infer<typeof planOptionSchema>
 
-/** 規劃書的工作項目（之後由專案經理變成給開發的工作單） */
+/**
+ * 規劃書／排程的工作項目（之後由專案經理變成工作單）。
+ * #88 排程規劃師另外要填：role（交給哪種工程師）、dependsOn（依賴哪些工作項目，合併進 main 才開工）、
+ * priority（必要／重要／加分）、estimateHours（估計工時）、dueAfterHours（預計開工後幾小時完成，專案經理追進度用）
+ */
 export const workItemSpecSchema = z
   .object({
     id: idSchema,
     title: z.string().trim().min(1).max(200),
     /** 怎樣算做完 */
     doneWhen: shortText,
+    role: idSchema.optional(),
+    dependsOn: z.array(idSchema).max(50).optional(),
+    priority: z.enum(WORK_ITEM_PRIORITIES).optional(),
+    estimateHours: z.number().positive().max(10_000).optional(),
+    dueAfterHours: z.number().positive().max(100_000).optional(),
   })
   .strict()
 export type WorkItemSpec = z.infer<typeof workItemSpecSchema>
@@ -177,6 +187,24 @@ export function checkPlanForGate(d: Pick<Deliverable, 'options' | 'workItems'>):
   if (rec !== 1) return `規劃書要剛好標出一個建議方案（現在 ${rec} 個）`
   if (new Set(d.options.map((o) => o.id)).size !== d.options.length) return '方案 id 重複'
   if (d.workItems.length === 0) return '規劃書要有工作項目清單'
+  return null
+}
+
+/**
+ * 架構文件要給使用者核准時的檢查（#88）：方案可以不給；給了就要 2～3 個、剛好一個建議、id 不重複。
+ * 工作項目由排程規劃師之後再排，這裡不要求。回傳錯誤說明或 null
+ */
+export function checkArchitectureForGate(
+  d: Pick<Deliverable, 'options' | 'details' | 'formatId'>,
+): string | null {
+  if (!d.details) return '架構文件要有 details（系統架構、技術選擇、模組、資料模型、介面、風險）'
+  if (d.options.length === 0) return null
+  if (d.options.length < 2 || d.options.length > 3) {
+    return `架構文件附的方案要 2～3 個（現在 ${d.options.length} 個；不需要選就不要附）`
+  }
+  const rec = d.options.filter((o) => o.recommended).length
+  if (rec !== 1) return `架構文件的方案要剛好標出一個建議（現在 ${rec} 個）`
+  if (new Set(d.options.map((o) => o.id)).size !== d.options.length) return '方案 id 重複'
   return null
 }
 
@@ -382,6 +410,39 @@ export function composeFakeDetails(
       d.order = (spec.workItems ?? []).map((w) => w.id)
       if (options.length > 0)
         d.architecture = `${d.architecture}（建議：${options.find((o) => o.recommended)?.title ?? options[0]!.title}）`
+      return d
+    }
+    case 'architecture-doc': {
+      const d = ex('architecture-doc')
+      d.needsUi = spec.needsUi ?? false
+      d.recommendedOptionId = options.find((o) => o.recommended)?.id ?? null
+      if (spec.context) d.overview = `${d.overview}（${spec.context}）`
+      return d
+    }
+    case 'schedule': {
+      const d = ex('schedule')
+      const items = spec.workItems ?? []
+      if (items.length === 0) return d
+      const byPriority = WORK_ITEM_PRIORITIES.map((p) => ({
+        p,
+        ids: items.filter((w) => (w.priority ?? 'must') === p).map((w) => w.id),
+      })).filter((g) => g.ids.length > 0)
+      d.features = byPriority.map((g) => ({
+        id: `f-${g.p}`,
+        name: `（假 agent）${g.p === 'must' ? '必要' : g.p === 'important' ? '重要' : '加分'}功能`,
+        priority: g.p,
+        workItemIds: g.ids,
+      }))
+      // 時間軸：依賴的排前面（同層照原本順序）
+      const order: string[] = []
+      const left = [...items]
+      while (left.length > 0) {
+        const i = left.findIndex((w) => (w.dependsOn ?? []).every((x) => order.includes(x)))
+        const [next] = left.splice(i < 0 ? 0 : i, 1)
+        order.push(next!.id)
+      }
+      d.order = order
+      d.totalEstimateHours = items.reduce((s, w) => s + (w.estimateHours ?? 0), 0)
       return d
     }
     case 'design-spec':

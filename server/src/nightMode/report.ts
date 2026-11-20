@@ -36,6 +36,7 @@ export interface MorningReportInput {
 
 const GATE_LABEL: Record<string, string> = {
   plan: '規劃書確認',
+  architecture: '架構文件核准',
   close: '結案確認',
   change: '需求變更確認',
   skill: '外來技能確認',
@@ -46,6 +47,7 @@ const RUN_EVENT_LIMIT = 5
 const CASE_STATUS_TEXT: Record<string, string> = {
   active: '進行中',
   waiting_plan_approval: '規劃書等你確認',
+  waiting_architecture_approval: '架構文件等你核准',
   waiting_close_approval: '等你點頭結案',
   closed: '已結案',
   cancelled: '已取消',
@@ -153,6 +155,19 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
         g.kind === 'skill'
           ? `${input.webBaseUrl}/skills`
           : caseUrl(input.webBaseUrl, g.companyId, g.caseId),
+    })
+  }
+
+  for (const l of input.inbox?.late ?? []) {
+    waiting.push({
+      kind: 'late',
+      id: l.workItemId,
+      companyId: l.companyId,
+      companyName: l.companyName,
+      caseId: l.caseId,
+      caseTitle: l.caseTitle,
+      text: `進度落後（專案經理通知）：工作項目「${clip(l.title, 60)}」預計 ${formatTimeInZone(l.dueAt, input.timeZone ?? 'Asia/Taipei') ?? l.dueAt} 前完成`,
+      url: caseUrl(input.webBaseUrl, l.companyId, l.caseId),
     })
   }
 

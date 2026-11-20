@@ -2,10 +2,51 @@
   "schemaVersion": 1,
   "steps": 2,
   "stepMs": 300,
-  "options": 3,
+  "options": 0,
   "workItems": [
-    { "title": "工作項目 1：主要功能", "doneWhen": "功能可以操作、自動測試通過" },
-    { "title": "工作項目 2：畫面與說明", "doneWhen": "畫面與設計稿一致、操作說明寫好" }
+    {
+      "title": "介面版面與視覺風格",
+      "doneWhen": "手機與電腦兩種尺寸的可點原型，使用流程寫好",
+      "role": "ui-ux",
+      "priority": "must",
+      "estimateHours": 2,
+      "dueAfterHours": 2
+    },
+    {
+      "title": "互動與載入中／錯誤／空資料狀態",
+      "doneWhen": "每個畫面的互動回饋與各種狀態都有設計",
+      "role": "interaction",
+      "dependsOn": [1],
+      "priority": "important",
+      "estimateHours": 1,
+      "dueAfterHours": 3
+    },
+    {
+      "title": "資料表與 migration",
+      "doneWhen": "schema、migration、種子資料可以跑，查詢有測試",
+      "role": "db",
+      "priority": "must",
+      "estimateHours": 2,
+      "dueAfterHours": 2
+    },
+    {
+      "title": "API 與商業邏輯",
+      "doneWhen": "API 照架構文件的介面回應，權限檢查與單元測試通過",
+      "role": "backend",
+      "dependsOn": [3],
+      "priority": "must",
+      "estimateHours": 3,
+      "dueAfterHours": 5
+    },
+    {
+      "title": "畫面與串接 API",
+      "doneWhen": "畫面跟設計稿一致、串好 API，手機與電腦都能操作",
+      "role": "frontend",
+      "dependsOn": [1, 2, 4],
+      "priority": "must",
+      "estimateHours": 3,
+      "dueAfterHours": 8
+    }
   ],
   "rules": [
     {
@@ -29,13 +70,11 @@
     {
       "department": "requirements",
       "nth": 3,
-      "needsUi": true,
-      "requests": [
-        { "kind": "notify", "to": "design", "ask": "這個需求要有畫面，請準備參與規劃討論" }
-      ]
+      "needsUi": true
     },
     {
       "department": "planning",
+      "agent": "architect",
       "nth": 1,
       "requests": [
         {
@@ -44,14 +83,6 @@
           "agent": "tech-research",
           "ask": "查現成的套件、技術做法、費用與授權"
         }
-      ]
-    },
-    {
-      "department": "planning",
-      "nth": 2,
-      "when": "needsUi",
-      "requests": [
-        { "kind": "discuss", "to": "design", "ask": "一起討論畫面與互動，產出可以點的原型" }
       ]
     }
   ]

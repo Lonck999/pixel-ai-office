@@ -143,9 +143,12 @@ describe('claude 模式的部門設定（工作說明＋工具權限＋交付格
         expect(o, `${d.id}/${a.id}`).not.toBeNull()
         expect(claudeJobOptionsSchema.safeParse(o).success).toBe(true)
         expect(o!.appendSystemPrompt).toContain('# 共同規則')
-        expect(o!.appendSystemPrompt).toContain(`formatId = "${d.deliverableFormat}"`)
+        // #88：agent 自己的交付格式優先（架構師 architecture-doc、排程規劃師 schedule）
+        const formatId = a.deliverableFormat ?? d.deliverableFormat
+        expect(o!.appendSystemPrompt).toContain(`formatId = "${formatId}"`)
         expect(o!.appendSystemPrompt).toContain('剛好一個 ```json 區塊')
-        expect(o!.expectedFormatId).toBe(d.deliverableFormat)
+        expect(o!.expectedFormatId).toBe(formatId)
+        expect(o!.toolProfile?.id).toBe(a.toolProfile ?? d.toolProfile)
         expect(o!.canContactUser).toBe(d.permissions.canContactUser)
         expect(o!.appendSystemPrompt.length).toBeLessThan(80_000)
       }

@@ -4,7 +4,7 @@ import { NightModeController } from '../nightMode/controller.ts'
 import { CriticalAlertMonitor } from '../nightMode/criticalAlerts.ts'
 import { TelegramBot } from '../telegram/bot.ts'
 import { MockBotApi } from '../telegram/mockBotApi.ts'
-import { createHarness, script, settle } from './flowHarness.ts'
+import { TEMPLATE_DIR, createHarness, script, settle, until } from './flowHarness.ts'
 import type { Harness } from './flowHarness.ts'
 
 /**
@@ -140,6 +140,49 @@ describe('夜間通知與晨報（Telegram）', () => {
     expect(texts().some((x) => x.includes('白天的問題？'))).toBe(true)
     // 晨報只有一份
     expect(texts().filter((x) => x.includes('☀️ 晨報'))).toHaveLength(1)
+  })
+
+  it('#88 夜間的進度落後通知不送 Telegram（排著），09:00 晨報列出；白天的馬上送', async () => {
+    await h.companies.add('neo', { template: TEMPLATE_DIR })
+    // 資料庫工程師一直做不完
+    h.launcher.hold = (spec) =>
+      (spec.job.fake as { result?: { workItemTitle?: string } } | undefined)?.result
+        ?.workItemTitle === '資料表'
+    let c = await h.engine.createCase('neo', {
+      title: '新編制',
+      idea: '做一個記帳網頁',
+      fake: script([], {
+        options: 0,
+        workItems: [
+          { title: '資料表', doneWhen: 'ok', role: 'db', estimateHours: 1, dueAfterHours: 1 },
+          { title: 'API', doneWhen: 'ok', role: 'backend', dependsOn: [1], dueAfterHours: 12 },
+        ] as never,
+      }),
+    })
+    c = await settle(h, c.id)
+    await h.engine.approvePlan(c.id, {})
+    await until(h, () => h.engine.getCase(c.id).flowId === 'dispatch-to-done', '進圖 2')
+    // 23:30 + 2 小時 = 01:30，還在夜間
+    h.clock.hours(2)
+    await h.engine.tick()
+    await flush()
+    const texts = () => [...mock.sent.values()].map((m) => m.text)
+    expect(h.events.filter((e) => e.type === 'schedule.late')).toHaveLength(1)
+    expect(texts().some((x) => x.includes('進度落後通知'))).toBe(false)
+    expect(night.status().queuedCount).toBeGreaterThanOrEqual(1)
+    // 09:00 晨報列出落後的工作項目
+    h.clock.t = Date.parse('2026-11-27T01:00:00.000Z')
+    await night.tick()
+    await flush()
+    const report = texts().find((x) => x.includes('☀️ 晨報')) ?? ''
+    expect(report).toContain('進度落後（專案經理通知）：工作項目「資料表」')
+    // 白天：API 過了預計時間 → 馬上送
+    h.clock.hours(4)
+    await h.engine.tick()
+    await flush()
+    expect(texts().filter((x) => x.includes('進度落後通知'))).toHaveLength(1)
+    expect(texts().find((x) => x.includes('進度落後通知'))).toContain('API')
+    h.launcher.hold = () => false
   })
 
   it('重大失敗：夜間不排著，馬上送 Telegram（同一家公司同一種 60 分鐘一次），晨報的錯誤也列出', async () => {

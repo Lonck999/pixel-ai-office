@@ -164,6 +164,8 @@ const flowCase = {
   changeRequests: [],
   reassignments: [],
   mismatches: [],
+  scheduleHandoffId: null,
+  scheduleStartedAt: null,
   nextSeq: 2,
   createdAt: T,
   updatedAt: T,
@@ -294,6 +296,56 @@ describe('CasesView：需求變更、改派選項、版本紀錄', () => {
     await g.find('[data-test="decline-change"]').trigger('click')
     await flushPromises()
     expect(calls('POST', '/api/change-requests/case-1-cr7/decline')).toHaveLength(1)
+  })
+
+  it('#88 架構文件核准：顯示架構摘要；核准打 architecture/approve，要求修改要寫意見；進度落後通知', async () => {
+    const archGate: CaseGate & { companyName: string; caseTitle: string } = {
+      ...gate,
+      id: 'case-1-g20',
+      kind: 'architecture',
+      nodeId: 'confirm-architecture',
+      options: [],
+      detail: '系統架構：Vue＋Node.js＋SQLite',
+    }
+    const inbox: InboxResponse = {
+      questions: [],
+      gates: [archGate],
+      late: [
+        {
+          companyId: 'acme',
+          companyName: '測試公司',
+          caseId: 'case-1',
+          caseTitle: '記帳',
+          workItemId: 'wi-3',
+          title: '資料表與 migration',
+          role: 'db',
+          dueAt: '2026-11-26T03:00:00.000Z',
+          notifiedAt: '2026-11-26T03:10:00.000Z',
+        },
+      ],
+    }
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input) === '/api/inbox' ? json(inbox) : base(input, init),
+    )
+    const wrapper = mount(CasesView)
+    await flushPromises()
+    const g = wrapper.find('[data-test="gate"]')
+    expect(g.text()).toContain('架構文件等你核准')
+    expect(wrapper.find('[data-test="architecture-detail"]').text()).toContain('SQLite')
+    expect(wrapper.find('[data-test="late"]').text()).toContain('資料表與 migration')
+    // 要求修改沒寫意見不能按
+    const ret = wrapper.find('[data-test="return-architecture"]')
+    expect((ret.element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper.find('[data-test="approve-architecture"]').trigger('click')
+    await flushPromises()
+    const ap = calls('POST', '/api/cases/case-1/architecture/approve')
+    expect(JSON.parse(String(ap[0]?.[1]?.body))).toEqual({})
+    await g.find('input[size="30"]').setValue('資料庫改用 PostgreSQL')
+    await wrapper.find('[data-test="return-architecture"]').trigger('click')
+    await flushPromises()
+    const rt = calls('POST', '/api/cases/case-1/architecture/return')
+    expect(JSON.parse(String(rt[0]?.[1]?.body))).toEqual({ comment: '資料庫改用 PostgreSQL' })
   })
 
   it('案件頁顯示需求文件版本，並可以提出需求變更', async () => {

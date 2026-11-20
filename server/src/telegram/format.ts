@@ -136,6 +136,22 @@ export function formatQuestion(
   return { text: lines.join('\n'), keyboard: rows.length > 0 ? { inline_keyboard: rows } : null }
 }
 
+/** #88 專案經理追進度：工作項目落後的通知（不用回答） */
+export function formatScheduleLate(
+  e: { text: string; caseId: string; companyId: string },
+  ctx: { companyName: string; caseTitle: string; webBaseUrl: string },
+): string {
+  return [
+    '⏳ 進度落後通知（專案經理）',
+    `公司：${cleanText(ctx.companyName)}`,
+    `案件：${cleanText(ctx.caseTitle)}`,
+    '',
+    cleanText(e.text),
+    '',
+    `看案件：${ctx.webBaseUrl}/cases?company=${encodeURIComponent(e.companyId)}&case=${encodeURIComponent(e.caseId)}`,
+  ].join('\n')
+}
+
 /** gate.opened（與每日提醒） */
 export function formatGate(
   g: CaseGate,
@@ -166,6 +182,35 @@ export function formatGate(
     lines.push('')
     lines.push('按一個方案確認；要改就按「退回」再寫哪裡要改。')
     rows.push([button('退回', `pr:${ctx.ref}`)])
+  } else if (g.kind === 'architecture') {
+    lines.push(`🏗️ 架構文件等你核准【#${ctx.ref}】`)
+    header(lines, ctx, dept)
+    if (g.detail) {
+      lines.push('')
+      lines.push(cleanText(g.detail))
+    }
+    if (g.options.length > 0) {
+      lines.push('')
+      lines.push('方案：')
+      g.options.forEach((o, i) => {
+        const mark = o.recommended ? '（建議）' : ''
+        lines.push(`${i + 1}. ${cleanText(o.title)}${mark}`)
+        lines.push(`   ${cleanText(o.summary)}`)
+        rows.push([
+          button(
+            `核准並選 ${i + 1}. ${o.title}${o.recommended ? '（建議）' : ''}`,
+            `po:${ctx.ref}:${i}`,
+          ),
+        ])
+      })
+    } else {
+      rows.push([button('核准', `aa:${ctx.ref}`)])
+    }
+    lines.push('')
+    lines.push(
+      '核准後排程規劃師會排功能優先程度、時間軸與工作項目，平台檢查過就直接派工（不用再問你）。要改就按「要求修改」再寫意見。',
+    )
+    rows.push([button('要求修改', `pr:${ctx.ref}`)])
   } else if (g.kind === 'change') {
     lines.push(`✏️ 需求變更等你決定【#${ctx.ref}】`)
     header(lines, ctx, dept)

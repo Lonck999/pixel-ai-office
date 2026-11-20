@@ -241,6 +241,97 @@ export const planDetailsSchema = z
   })
   .strict()
 
+/* ───────── 規劃（#88）：架構文件（architecture-doc，架構師） ───────── */
+
+/** 工作項目的優先程度：must = 必要；important = 重要；nice = 加分 */
+export const WORK_ITEM_PRIORITIES = ['must', 'important', 'nice'] as const
+export type WorkItemPriority = (typeof WORK_ITEM_PRIORITIES)[number]
+export const WORK_ITEM_PRIORITY_NAMES: Record<WorkItemPriority, string> = {
+  must: '必要',
+  important: '重要',
+  nice: '加分',
+}
+
+const coverageSchema = z
+  .object({
+    security: nonEmpty(),
+    cost: nonEmpty(),
+    performance: nonEmpty(),
+    maintenance: nonEmpty(),
+    failure: nonEmpty(),
+  })
+  .strict()
+
+export const architectureDetailsSchema = z
+  .object({
+    /** 架構文件寫在哪（公司工作區，一定在 docs/architecture/ 下） */
+    docPath: nonEmpty(500),
+    /** 系統架構：分成哪幾塊、怎麼連、資料怎麼流 */
+    overview: nonEmpty(20_000),
+    techChoices: list(z.object({ choice: nonEmpty(), reason: nonEmpty() }).strict(), 50).min(1),
+    /** 模組切分 */
+    modules: list(
+      z.object({ id: idSchema, name: nonEmpty(200), responsibility: nonEmpty() }).strict(),
+      50,
+    ).min(1, { error: '要寫模組怎麼切' }),
+    /** 資料模型大綱 */
+    dataModel: list(
+      z
+        .object({
+          entity: nonEmpty(200),
+          fields: list(nonEmpty(200), 100).min(1),
+          notes: short.default(''),
+        })
+        .strict(),
+      100,
+    ).default([]),
+    /** 介面與 API */
+    interfaces: list(
+      z
+        .object({
+          name: nonEmpty(300),
+          kind: z.enum(['api', 'event', 'cli', 'ui', 'internal']),
+          description: nonEmpty(),
+        })
+        .strict(),
+      200,
+    ).default([]),
+    risks: list(z.object({ risk: nonEmpty(), mitigation: nonEmpty() }).strict(), 50).default([]),
+    /** 檢查過的層面（安全、費用、效能、維護、出錯時怎麼辦） */
+    coverage: coverageSchema,
+    /** 這個案件要不要畫面（要的話排程會有設計工作項目、畫面驗證員會參與） */
+    needsUi: z.boolean(),
+    /** 有給使用者選的方案（options）時：建議哪一個（要跟 options 裡 recommended 的一致） */
+    recommendedOptionId: idSchema.nullable().default(null),
+  })
+  .strict()
+
+/* ───────── 規劃（#88）：排程與工作項目（schedule，排程規劃師） ───────── */
+
+export const scheduleDetailsSchema = z
+  .object({
+    /** 排程文件寫在哪（公司工作區，一定在 docs/plans/ 下） */
+    docPath: nonEmpty(500),
+    /** 功能清單：分必要／重要／加分，依優先程度排（必要在最前面） */
+    features: list(
+      z
+        .object({
+          id: idSchema,
+          name: nonEmpty(200),
+          priority: z.enum(WORK_ITEM_PRIORITIES),
+          /** 這個功能由哪些工作項目完成 */
+          workItemIds: list(idSchema, 50).min(1),
+        })
+        .strict(),
+      100,
+    ).min(1, { error: '要列出功能與優先程度' }),
+    /** 時間軸：工作項目的先後順序（每個工作項目剛好一次，依賴的要排在前面） */
+    order: list(idSchema, 50).min(1),
+    /** 全部加起來估計幾小時 */
+    totalEstimateHours: z.number().min(0).max(100_000),
+  })
+  .strict()
+
 /* ───────── 設計：設計稿與設計說明（design-spec） ───────── */
 
 export const designDetailsSchema = z
@@ -418,6 +509,8 @@ export const FORMAT_DETAIL_SCHEMAS = {
   'requirements-doc': requirementsDetailsSchema,
   'research-report': researchDetailsSchema,
   plan: planDetailsSchema,
+  'architecture-doc': architectureDetailsSchema,
+  schedule: scheduleDetailsSchema,
   'design-spec': designDetailsSchema,
   skill: skillDetailsSchema,
   'change-note': changeNoteDetailsSchema,
@@ -485,8 +578,68 @@ interface DeliverableLike {
   decision: 'pass' | 'reject' | 'question'
   formatId: string
   details?: unknown
-  options?: ReadonlyArray<{ recommended: boolean }>
-  workItems?: ReadonlyArray<{ id: string }>
+  options?: ReadonlyArray<{ id?: string; recommended: boolean }>
+  workItems?: ReadonlyArray<ScheduleItemLike>
+}
+
+/** 排程檢查用的工作項目欄位（handoff.ts 的 workItemSpecSchema） */
+export interface ScheduleItemLike {
+  id: string
+  role?: string | undefined
+  dependsOn?: readonly string[] | undefined
+  priority?: WorkItemPriority | undefined
+  estimateHours?: number | undefined
+  dueAfterHours?: number | undefined
+}
+
+/**
+ * 找工作項目依賴裡的循環（例如 wi-1 → wi-2 → wi-1）；回傳循環的路徑，沒有回 null。
+ * 不存在的 id 不算（另外檢查）。
+ */
+export function findDependencyCycle(items: ReadonlyArray<ScheduleItemLike>): string[] | null {
+  const deps = new Map(items.map((w) => [w.id, w.dependsOn ?? []]))
+  const state = new Map<string, 1 | 2>()
+  const stack: string[] = []
+  const visit = (id: string): string[] | null => {
+    const s = state.get(id)
+    if (s === 2) return null
+    if (s === 1) return [...stack.slice(stack.indexOf(id)), id]
+    state.set(id, 1)
+    stack.push(id)
+    for (const d of deps.get(id) ?? []) {
+      if (!deps.has(d)) continue
+      const found = visit(d)
+      if (found) return found
+    }
+    stack.pop()
+    state.set(id, 2)
+    return null
+  }
+  for (const w of items) {
+    const found = visit(w.id)
+    if (found) return found
+  }
+  return null
+}
+
+/**
+ * 排程的工作項目跟公司設定對不對（#88，平台在派工前檢查）：role 要是公司裡有 agent 負責的角色。
+ * 回傳問題清單（空 = 沒問題）。
+ */
+export function checkScheduleRoles(
+  items: ReadonlyArray<ScheduleItemLike>,
+  knownRoles: ReadonlySet<string>,
+): string[] {
+  const out: string[] = []
+  for (const w of items) {
+    if (!w.role) out.push(`工作項目「${w.id}」沒有寫 role（交給哪種工程師）`)
+    else if (!knownRoles.has(w.role)) {
+      out.push(
+        `工作項目「${w.id}」的 role「${w.role}」沒有 agent 負責（可用：${[...knownRoles].join('、')}）`,
+      )
+    }
+  }
+  return out
 }
 
 /**
@@ -573,6 +726,100 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
       })
       // 2～3 個方案、剛好一個建議：交給使用者確認關卡時由 checkPlanForGate 檢查
       // （規劃部門回覆設計部門的討論時不一定附方案）
+      break
+    }
+    case 'architecture-doc': {
+      const a = v as FormatDetails<'architecture-doc'>
+      if (!/^docs\/architecture\/.+/.test(a.docPath.trim()))
+        add(['docPath'], '架構文件要寫在 docs/architecture/ 下')
+      if (a.recommendedOptionId !== null) {
+        const rec = (d.options ?? []).find((o) => o.recommended)
+        if (!rec || rec.id !== a.recommendedOptionId)
+          add(['recommendedOptionId'], '建議的方案要跟 options 裡標 recommended 的同一個')
+      }
+      break
+    }
+    case 'schedule': {
+      const s = v as FormatDetails<'schedule'>
+      if (!/^docs\/plans\/.+/.test(s.docPath.trim()))
+        add(['docPath'], '排程文件要寫在 docs/plans/ 下')
+      const items = d.workItems ?? []
+      if (d.decision === 'pass' && items.length === 0) {
+        issues.push({ path: ['workItems'], message: '排程要有工作項目' })
+        break
+      }
+      const ids = new Set(items.map((w) => w.id))
+      const due = new Map(items.map((w) => [w.id, w.dueAfterHours]))
+      items.forEach((w, i) => {
+        const at = (k: string) => ({ path: ['workItems', i, k], message: '' })
+        if (!w.role) issues.push({ ...at('role'), message: `工作項目「${w.id}」要寫 role` })
+        if (!w.priority)
+          issues.push({ ...at('priority'), message: `工作項目「${w.id}」要寫 priority` })
+        if (w.estimateHours === undefined)
+          issues.push({ ...at('estimateHours'), message: `工作項目「${w.id}」要寫估計工時` })
+        if (w.dueAfterHours === undefined)
+          issues.push({
+            ...at('dueAfterHours'),
+            message: `工作項目「${w.id}」要寫預計完成時間（開工後幾小時）`,
+          })
+        if (
+          w.estimateHours !== undefined &&
+          w.dueAfterHours !== undefined &&
+          w.dueAfterHours < w.estimateHours
+        ) {
+          issues.push({ ...at('dueAfterHours'), message: '預計完成時間不能早於估計工時' })
+        }
+        ;(w.dependsOn ?? []).forEach((dep, j) => {
+          const p = { path: ['workItems', i, 'dependsOn', j] }
+          if (dep === w.id) issues.push({ ...p, message: `工作項目「${w.id}」不能依賴自己` })
+          else if (!ids.has(dep))
+            issues.push({ ...p, message: `工作項目「${w.id}」依賴的「${dep}」不在工作項目清單` })
+          else {
+            const depDue = due.get(dep)
+            if (depDue !== undefined && w.dueAfterHours !== undefined && w.dueAfterHours < depDue)
+              issues.push({
+                ...p,
+                message: `工作項目「${w.id}」的預計完成時間早於它依賴的「${dep}」`,
+              })
+          }
+        })
+      })
+      const cycle = findDependencyCycle(items)
+      if (cycle) {
+        issues.push({ path: ['workItems'], message: `工作項目的依賴有循環：${cycle.join(' → ')}` })
+      }
+      const rank = (p: WorkItemPriority) => WORK_ITEM_PRIORITIES.indexOf(p)
+      s.features.forEach((f, i) => {
+        f.workItemIds.forEach((id, j) => {
+          if (!ids.has(id)) add(['features', i, 'workItemIds', j], `「${id}」不在工作項目清單`)
+        })
+        const prev = s.features[i - 1]
+        if (prev && rank(prev.priority) > rank(f.priority))
+          add(['features', i, 'priority'], '功能要依優先程度排（必要 → 重要 → 加分）')
+      })
+      const inFeature = new Set(s.features.flatMap((f) => f.workItemIds))
+      for (const w of items) {
+        if (!inFeature.has(w.id))
+          add(['features'], `工作項目「${w.id}」不屬於任何功能（每個工作項目都要對到功能）`)
+      }
+      const pos = new Map<string, number>()
+      s.order.forEach((id, i) => {
+        if (!ids.has(id)) add(['order', i], `時間軸裡的「${id}」不在工作項目清單`)
+        else if (pos.has(id)) add(['order', i], `時間軸裡「${id}」出現兩次`)
+        else pos.set(id, i)
+      })
+      for (const w of items) {
+        const p = pos.get(w.id)
+        if (p === undefined) {
+          add(['order'], `時間軸少了工作項目「${w.id}」`)
+          continue
+        }
+        for (const dep of w.dependsOn ?? []) {
+          const q = pos.get(dep)
+          if (q !== undefined && q > p)
+            add(['order'], `時間軸裡「${w.id}」排在它依賴的「${dep}」前面`)
+        }
+      }
       break
     }
     case 'design-spec': {
@@ -747,6 +994,39 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
     estimate: { hours: 16, cost: 0, currency: 'TWD' },
     order: ['wi-1'],
   },
+  'architecture-doc': {
+    docPath: 'docs/architecture/記帳網頁.md',
+    overview: '單頁網頁（Vue）呼叫 Node.js API，資料存 SQLite；前後端同一個容器、只聽本機',
+    techChoices: [{ choice: 'SQLite', reason: '單人使用、免架設' }],
+    modules: [
+      { id: 'api', name: '後端 API', responsibility: '記帳資料的新增、查詢、刪除與輸入檢查' },
+      { id: 'web', name: '前端畫面', responsibility: '清單頁與新增表單' },
+    ],
+    dataModel: [{ entity: 'Expense', fields: ['id', 'amount', 'note', 'spentAt'], notes: '' }],
+    interfaces: [
+      { name: 'GET /api/expenses', kind: 'api', description: '列出支出，依日期新到舊' },
+      { name: 'POST /api/expenses', kind: 'api', description: '新增一筆，金額要大於 0' },
+    ],
+    risks: [{ risk: '資料只存一台電腦', mitigation: '提供匯出 CSV 備份' }],
+    coverage: {
+      security: '只聽本機，不對外',
+      cost: '無雲端費用',
+      performance: '單人使用足夠',
+      maintenance: '套件版本固定',
+      failure: '存檔失敗時顯示錯誤並保留輸入',
+    },
+    needsUi: true,
+    recommendedOptionId: null,
+  },
+  schedule: {
+    docPath: 'docs/plans/記帳網頁-排程.md',
+    features: [
+      { id: 'f-record', name: '記一筆支出', priority: 'must', workItemIds: ['wi-1', 'wi-2'] },
+      { id: 'f-export', name: '匯出 CSV', priority: 'nice', workItemIds: ['wi-3'] },
+    ],
+    order: ['wi-1', 'wi-2', 'wi-3'],
+    totalEstimateHours: 10,
+  },
   'design-spec': {
     prototypePath: 'prototype/index.html',
     userFlow: ['打開首頁', '按「新增」', '填金額後儲存', '回到清單看到新的一筆'],
@@ -844,3 +1124,40 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
     updatedFiles: ['docs/交接.md', 'docs/進度紀錄.md'],
   },
 }
+
+/**
+ * 排程（schedule）交付的 workItems 範例（#88）：跟 details 範例對得上（features、order 用的 id），
+ * 工作說明裡給排程規劃師照著填；測試會確認範例本身通過檢查
+ */
+export const SCHEDULE_WORK_ITEMS_EXAMPLE = [
+  {
+    id: 'wi-1',
+    title: '支出資料表與 API',
+    doneWhen: '新增與查詢 API 可用、單元測試通過',
+    role: 'backend',
+    dependsOn: [],
+    priority: 'must',
+    estimateHours: 4,
+    dueAfterHours: 4,
+  },
+  {
+    id: 'wi-2',
+    title: '清單頁與新增表單',
+    doneWhen: '畫面可以新增一筆並在清單看到，手機與電腦都正常',
+    role: 'frontend',
+    dependsOn: ['wi-1'],
+    priority: 'must',
+    estimateHours: 4,
+    dueAfterHours: 8,
+  },
+  {
+    id: 'wi-3',
+    title: '匯出 CSV',
+    doneWhen: '按匯出會下載 CSV，內容與清單一致',
+    role: 'backend',
+    dependsOn: ['wi-1'],
+    priority: 'nice',
+    estimateHours: 2,
+    dueAfterHours: 10,
+  },
+] as const

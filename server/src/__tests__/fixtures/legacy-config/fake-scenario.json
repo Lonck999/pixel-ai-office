@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "steps": 2,
+  "stepMs": 300,
+  "options": 3,
+  "workItems": [
+    { "title": "工作項目 1：主要功能", "doneWhen": "功能可以操作、自動測試通過" },
+    { "title": "工作項目 2：畫面與說明", "doneWhen": "畫面與設計稿一致、操作說明寫好" }
+  ],
+  "rules": [
+    {
+      "department": "requirements",
+      "nth": 1,
+      "decision": "question",
+      "question": "這個功能主要是給誰用的？（一次只問一題）"
+    },
+    {
+      "department": "requirements",
+      "nth": 2,
+      "requests": [
+        {
+          "kind": "query",
+          "to": "research",
+          "agent": "requirement-research",
+          "ask": "找 2～3 個類似的產品，比較別人怎麼做、誰做得比較好"
+        }
+      ]
+    },
+    {
+      "department": "requirements",
+      "nth": 3,
+      "needsUi": true,
+      "requests": [
+        { "kind": "notify", "to": "design", "ask": "這個需求要有畫面，請準備參與規劃討論" }
+      ]
+    },
+    {
+      "department": "planning",
+      "nth": 1,
+      "requests": [
+        {
+          "kind": "query",
+          "to": "research",
+          "agent": "tech-research",
+          "ask": "查現成的套件、技術做法、費用與授權"
+        }
+      ]
+    },
+    {
+      "department": "planning",
+      "nth": 2,
+      "when": "needsUi",
+      "requests": [
+        { "kind": "discuss", "to": "design", "ask": "一起討論畫面與互動，產出可以點的原型" }
+      ]
+    }
+  ]
+}
