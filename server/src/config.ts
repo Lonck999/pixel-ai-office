@@ -83,6 +83,8 @@ export interface AgentSettings {
   localRunnerPath: string
   /** 取消後等多久還沒結束就強制結束（毫秒） */
   cancelGraceMs: number
+  /** 每次工作分的連接埠區段從哪裡開始（PAO_RUN_PORT_BASE，預設 20000；每段 20 個） */
+  runPortBase: number
   /** 開發用 API（設定假額度、設定等交付） */
   devRoutes: boolean
   /** claude 模式每件工作最多幾輪（SDK maxTurns；PAO_CLAUDE_MAX_TURNS，預設 30） */
@@ -496,6 +498,7 @@ export function loadServerConfig(
         1,
         50,
       ),
+      runPortBase: parseIntIn(env.PAO_RUN_PORT_BASE, 20_000, 'PAO_RUN_PORT_BASE', 1024, 60_000),
       quotaPausePercent: parseIntIn(
         env.PAO_QUOTA_PAUSE_PERCENT,
         DEFAULTS.quotaPausePercent,

@@ -144,7 +144,10 @@ describe('DockerExecLauncher', () => {
     })
     const call = sp.calls[0]!
     expect(call.cmd).toBe('docker')
-    expect(call.args).not.toContain('--env')
+    // 只帶工作 id（不是機密）；沒有任何 token
+    expect(call.args.filter((a) => a === '--env')).toHaveLength(1)
+    expect(call.args[call.args.indexOf('--env') + 1]).toMatch(/^PAO_RUN_ID=/)
+    expect(call.args).not.toContain('CLAUDE_CODE_OAUTH_TOKEN')
     expect(call.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined()
     expect(JSON.stringify(call)).not.toContain(TOKEN)
     expect(h.description).not.toContain(TOKEN)
