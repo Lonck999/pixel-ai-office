@@ -18,26 +18,21 @@ import type {
   CreateCompanyRequest,
   OfficeLayoutResponse,
   PlatformEvent,
+  UpgradePreviewResponse,
+  UpgradeResultResponse,
+  UpgradeRollbackResponse,
+  UpgradeStatusResponse,
 } from '@pixel-ai-office/shared'
 import { z } from 'zod'
 import { DockerError, MountSecurityError } from '../docker/dockerManager.ts'
 import type { DockerManager } from '../docker/dockerManager.ts'
 import type { CompanyStore } from './companyStore.ts'
 import { ConfigLoadError, loadCompanyConfigDir } from '../configLoader.ts'
+import { CompanyConfigUpgrader } from './companyUpgrade.ts'
+import type { UpgradeActivity } from './companyUpgrade.ts'
+import { ServiceError } from './serviceError.ts'
 
-/** 給 API 回應用的錯誤：HTTP 狀態碼＋代碼＋中文訊息 */
-export class ServiceError extends Error {
-  override name = 'ServiceError'
-  readonly statusCode: number
-  readonly code: string
-  readonly details: unknown
-  constructor(statusCode: number, code: string, message: string, details?: unknown) {
-    super(message)
-    this.statusCode = statusCode
-    this.code = code
-    this.details = details
-  }
-}
+export { ServiceError }
 
 export interface CompanyServiceOptions {
   store: CompanyStore
@@ -55,6 +50,17 @@ export interface CompanyServiceOptions {
    * 所有改公司的入口（REST API、之後的 Telegram 指令…）都經過 CompanyService，所以只在這裡發
    */
   bus?: { publish: (event: PlatformEvent) => unknown }
+  /** 一鍵升級部門分工（#89） */
+  upgrade?: CompanyUpgradeOptions
+}
+
+export interface CompanyUpgradeOptions {
+  /** 以前的預設版本（config/history），判斷哪些是使用者自己改的 */
+  historyDir?: string | null
+  /** 這家公司正在跑／排隊的工作與案件（判斷能不能升級） */
+  activity?: UpgradeActivity
+  /** 設定換了之後：丟掉快取的部門與流程、重讀 agent 清單 */
+  afterConfigChange?: (companyId: string) => Promise<void> | void
 }
 
 export interface CompanyLifecycleHooks {
@@ -83,6 +89,8 @@ export class CompanyService {
   private readonly generateId: () => string
   private readonly hooks: CompanyLifecycleHooks
   private readonly bus: CompanyServiceOptions['bus']
+  private readonly upgrader: CompanyConfigUpgrader
+  private readonly afterConfigChange: CompanyUpgradeOptions['afterConfigChange']
   private queue: Promise<unknown> = Promise.resolve()
 
   constructor(options: CompanyServiceOptions) {
@@ -94,6 +102,19 @@ export class CompanyService {
     this.generateId = options.generateId ?? (() => `c-${randomBytes(4).toString('hex')}`)
     this.hooks = options.hooks ?? {}
     this.bus = options.bus
+    this.upgrader = new CompanyConfigUpgrader({
+      store: options.store,
+      templateDir: options.templateDir,
+      historyDir: options.upgrade?.historyDir ?? null,
+      ...(options.upgrade?.activity ? { activity: options.upgrade.activity } : {}),
+      now: this.now,
+    })
+    this.afterConfigChange = options.upgrade?.afterConfigChange
+  }
+
+  /** 判斷能不能升級用的資料來源（index.ts 在流程引擎建好後接上） */
+  setUpgradeActivity(activity: UpgradeActivity): void {
+    this.upgrader.activity = activity
   }
 
   /** 發公司改變的事件；發不出去（訂閱者壞掉）不影響操作本身 */
@@ -192,6 +213,8 @@ export class CompanyService {
       }).catch((err: unknown) => {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       })
+      // 記下這家公司的部門分工是哪一版（#89：之後範本換了就顯示「有新版部門分工可升級」）
+      await this.upgrader.recordCreated(id)
       await mkdir(this.store.workspaceDir(id), { recursive: true })
       await this.store.save(record)
       await this.dockerStep(record, async () => {
@@ -354,6 +377,79 @@ export class CompanyService {
         name: d.name,
         agents: d.agents.map((a) => ({ id: a.id, name: a.name })),
       })),
+    }
+  }
+
+  /* ───────── 一鍵升級部門分工（#89） ───────── */
+
+  /** 每家公司（不含封存）要不要升級、能不能還原 */
+  async upgradeStatus(): Promise<UpgradeStatusResponse> {
+    const template = await this.upgrader.template()
+    const companies: UpgradeStatusResponse['companies'] = []
+    for (const c of (await this.store.list()).filter((x) => x.status !== 'archived')) {
+      try {
+        const s = await this.upgrader.quickState(c.id, template)
+        companies.push({
+          companyId: c.id,
+          state: s.state,
+          companyVersion: s.companyVersion,
+          rollbackAvailable: s.rollbackAvailable,
+          error: null,
+        })
+      } catch (err) {
+        companies.push({
+          companyId: c.id,
+          state: 'error',
+          companyVersion: null,
+          rollbackAvailable: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+    return { templateVersion: template.version, companies }
+  }
+
+  async previewUpgrade(id: string): Promise<UpgradePreviewResponse> {
+    const record = await this.require(id)
+    this.rejectArchived(record, '升級部門分工')
+    return this.upgrader.preview(id, record.name)
+  }
+
+  /** 升級：先檢查沒有在跑的工作與進行中的案件，備份設定，換成新版（已經是新版就什麼都不做） */
+  upgrade(id: string): Promise<UpgradeResultResponse> {
+    return this.serial(async () => {
+      const record = await this.require(id)
+      this.rejectArchived(record, '升級部門分工')
+      const result = await this.upgrader.upgrade(id)
+      if (result.changed) await this.configChanged(record, 'config-upgraded')
+      return result
+    })
+  }
+
+  /** 還原最近一次升級前的備份 */
+  rollbackUpgrade(id: string): Promise<UpgradeRollbackResponse> {
+    return this.serial(async () => {
+      const record = await this.require(id)
+      this.rejectArchived(record, '還原部門分工')
+      const result = await this.upgrader.rollback(id)
+      await this.configChanged(record, 'config-rolled-back')
+      return result
+    })
+  }
+
+  private async configChanged(
+    record: CompanyRecord,
+    change: 'config-upgraded' | 'config-rolled-back',
+  ): Promise<void> {
+    record.updatedAt = this.now().toISOString()
+    await this.store.save(record)
+    await this.afterConfigChange?.(record.id)
+    await this.emit(record, change)
+  }
+
+  private rejectArchived(record: CompanyRecord, what: string): void {
+    if (record.status === 'archived') {
+      throw new ServiceError(409, 'COMPANY_ARCHIVED', `公司「${record.name}」已封存，不能再${what}`)
     }
   }
 

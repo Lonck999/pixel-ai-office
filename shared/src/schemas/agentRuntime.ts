@@ -358,8 +358,18 @@ export interface QuotaStatus {
 
 /* ───────── 平台事件（SSE 送給畫面） ───────── */
 
-/** company.updated 的 change：created = 開新公司、paused／resumed = 暫停／恢復、priority = 改優先 */
-export const COMPANY_CHANGES = ['created', 'paused', 'resumed', 'priority'] as const
+/**
+ * company.updated 的 change：created = 開新公司、paused／resumed = 暫停／恢復、priority = 改優先、
+ * config-upgraded／config-rolled-back = 部門分工升級／還原（#89，辦公室畫面收到要重抓座位）
+ */
+export const COMPANY_CHANGES = [
+  'created',
+  'paused',
+  'resumed',
+  'priority',
+  'config-upgraded',
+  'config-rolled-back',
+] as const
 export type CompanyChange = (typeof COMPANY_CHANGES)[number]
 
 export const platformEventSchema = z.discriminatedUnion('type', [

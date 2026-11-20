@@ -8,6 +8,10 @@ import type {
   CompanyResponse,
   HealthResponse,
   OfficeLayoutResponse,
+  UpgradePreviewResponse,
+  UpgradeResultResponse,
+  UpgradeRollbackResponse,
+  UpgradeStatusResponse,
 } from '@pixel-ai-office/shared'
 import { ServiceError } from './companies/companyService.ts'
 import type { CompanyService } from './companies/companyService.ts'
@@ -122,6 +126,23 @@ export function buildApp(options: AppOptions): FastifyInstance {
     async (request): Promise<CompanyResponse> => ({
       company: await service.setPriority(request.params.id, request.body),
     }),
+  )
+
+  // 一鍵升級部門分工（#89）；靜態路徑優先於 /api/companies/:id 與 /api/companies/:id/:action
+  app.get('/api/companies/upgrade-status', async (): Promise<UpgradeStatusResponse> =>
+    service.upgradeStatus(),
+  )
+  app.get<{ Params: { id: string } }>(
+    '/api/companies/:id/upgrade/preview',
+    async (request): Promise<UpgradePreviewResponse> => service.previewUpgrade(request.params.id),
+  )
+  app.post<{ Params: { id: string } }>(
+    '/api/companies/:id/upgrade',
+    async (request): Promise<UpgradeResultResponse> => service.upgrade(request.params.id),
+  )
+  app.post<{ Params: { id: string } }>(
+    '/api/companies/:id/upgrade/rollback',
+    async (request): Promise<UpgradeRollbackResponse> => service.rollbackUpgrade(request.params.id),
   )
 
   // 刪除 = 封存：結束公司，資料保留、不再顯示（docs「大樓總覽第一版功能」⑥）

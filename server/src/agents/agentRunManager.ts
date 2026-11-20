@@ -715,6 +715,12 @@ export class AgentRunManager {
     await this.pump()
   }
 
+  /** 公司的部門設定換了（#89 升級／還原）：丟掉快取的部門清單，重讀並通知畫面 */
+  async companyConfigChanged(companyId: string): Promise<void> {
+    this.departments.delete(companyId)
+    await this.companiesChanged()
+  }
+
   async resumeCompany(companyId: string): Promise<void> {
     this.companyOverride.delete(companyId)
     await this.refreshCompanies()

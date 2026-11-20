@@ -1,0 +1,535 @@
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { FastifyInstance } from 'fastify'
+import type {
+  ApiErrorResponse,
+  CompanyRecord,
+  PlatformEvent,
+  RunStatus,
+  UpgradeBlockers,
+  UpgradePreviewResponse,
+  UpgradeResultResponse,
+  UpgradeRollbackResponse,
+  UpgradeStatusResponse,
+} from '@pixel-ai-office/shared'
+import { CONFIG_VERSION_FILE } from '@pixel-ai-office/shared'
+import { EventBus } from '../agents/eventBus.ts'
+import { buildApp } from '../app.ts'
+import { CompanyService } from '../companies/companyService.ts'
+import { CompanyStore } from '../companies/companyStore.ts'
+import { findBlockers } from '../companies/companyUpgrade.ts'
+import type { UpgradeActivity } from '../companies/companyUpgrade.ts'
+import { REPO_ROOT } from '../config.ts'
+import { loadCompanyConfigDir } from '../configLoader.ts'
+import { DockerManager } from '../docker/dockerManager.ts'
+import { FakeDocker } from './fakeDocker.ts'
+import { LEGACY_TEMPLATE_DIR, TEMPLATE_DIR, createHarness, script, settle } from './flowHarness.ts'
+import type { Harness } from './flowHarness.ts'
+
+/**
+ * 已開公司一鍵升級到新版部門分工（#89）：預覽差異、有工作在跑就擋、備份與還原（檔案一模一樣）、
+ * 保留使用者改的地方、已經是新版就什麼都不做、停在舊關卡的案件、API 錯誤。
+ */
+
+const HISTORY_DIR = join(REPO_ROOT, 'config', 'history')
+
+let tmp: string
+let store: CompanyStore
+let service: CompanyService
+let app: FastifyInstance
+let events: PlatformEvent[]
+let runs: ReturnType<UpgradeActivity['runs']>
+let cases: ReturnType<UpgradeActivity['cases']>
+let invalidated: string[]
+
+beforeEach(async () => {
+  tmp = await mkdtemp(join(tmpdir(), 'pao-upgrade-'))
+  store = new CompanyStore(join(tmp, 'data'))
+  const docker = new DockerManager(
+    {
+      enabled: false,
+      bin: 'docker',
+      image: 'x',
+      namePrefix: 'pao',
+      credentialsFile: null,
+      containerHome: '/home/node',
+      containerWorkspace: '/workspace',
+    },
+    new FakeDocker().runner,
+  )
+  const bus = new EventBus()
+  events = []
+  bus.subscribe((m) => events.push(m.event))
+  runs = []
+  cases = []
+  invalidated = []
+  let t = Date.parse('2026-11-20T01:00:00.000Z')
+  service = new CompanyService({
+    store,
+    docker,
+    template: await loadCompanyConfigDir(TEMPLATE_DIR),
+    templateDir: TEMPLATE_DIR,
+    bus,
+    // 每次呼叫往後 1 秒（備份資料夾名稱與 updatedAt 都不同）
+    now: () => new Date((t += 1000)),
+    upgrade: {
+      historyDir: HISTORY_DIR,
+      activity: { runs: () => runs, cases: () => cases },
+      afterConfigChange: (id) => {
+        invalidated.push(id)
+      },
+    },
+  })
+  app = buildApp({ service, version: '0.0.0-test', dockerEnabled: false })
+})
+
+afterEach(async () => {
+  await app.close()
+  await rm(tmp, { recursive: true, force: true })
+})
+
+/** 開一家公司，再把設定換成 #88 之前的舊版（模擬 #89 之前開的舊公司：沒有 config-version.json） */
+async function legacyCompany(id = 'old'): Promise<CompanyRecord> {
+  const rec = await service.create({ name: `舊公司 ${id}`, id })
+  await rm(store.configDir(id), { recursive: true, force: true })
+  await cp(LEGACY_TEMPLATE_DIR, store.configDir(id), { recursive: true })
+  return rec
+}
+
+/** 資料夾裡所有檔案（相對路徑 → 內容） */
+async function snapshot(dir: string, rel = ''): Promise<Map<string, Buffer>> {
+  const out = new Map<string, Buffer>()
+  for (const e of await readdir(join(dir, rel), { withFileTypes: true })) {
+    const p = rel ? `${rel}/${e.name}` : e.name
+    if (e.isDirectory()) for (const [k, v] of await snapshot(dir, p)) out.set(k, v)
+    else out.set(p, await readFile(join(dir, p)))
+  }
+  return out
+}
+
+async function readJson<T>(path: string): Promise<T> {
+  return JSON.parse(await readFile(path, 'utf8')) as T
+}
+
+function runOf(status: RunStatus) {
+  return { id: 'run-1', departmentId: 'development', agentId: 'development-1', status }
+}
+
+describe('預覽差異', () => {
+  it('舊公司（11 個 agent）→ 新版 16 個 agent：新增、拿掉、工具權限、關卡、座位', async () => {
+    await legacyCompany()
+    const p = await service.previewUpgrade('old')
+    expect(p.state).toBe('available')
+    expect(p.companyVersion).toBeNull()
+    expect(p.baseline).toBe('v1-11-agents')
+    expect(p.agentsBefore).toBe(11)
+    expect(p.agentsAfter).toBe(16)
+    expect(p.agents.added.map((a) => a.id).sort()).toEqual(
+      [
+        'architect',
+        'scheduler',
+        'ui-ux-designer',
+        'interaction-designer',
+        'db-engineer',
+        'backend-engineer',
+        'frontend-engineer',
+        'test-engineer',
+        'ui-verifier',
+      ].sort(),
+    )
+    expect(p.agents.removed.map((a) => a.id).sort()).toEqual(
+      ['design-1', 'development-1', 'planning-1', 'verification-1'].sort(),
+    )
+    expect(p.agents.renamed).toEqual([])
+    expect(p.toolProfiles.added.sort()).toEqual(['architecture', 'database', 'testing'])
+    expect(p.toolProfiles.changed.sort()).toEqual(['planning', 'verification'])
+    expect(p.agents.added.find((a) => a.id === 'db-engineer')?.toolProfile).toBe('database')
+    expect(p.deliverableFormats.added.sort()).toEqual(['architecture-doc', 'schedule'])
+    expect(p.gates.removed).toHaveLength(1)
+    expect(p.gates.before.map((g) => g.nodeId)).toEqual(['confirm-plan'])
+    expect(p.gates.after.map((g) => g.nodeId)).toEqual(['confirm-architecture'])
+    expect(p.flows.map((f) => f.flowId)).toContain('requirement-to-plan')
+    const dev = p.seats.find((s) => s.departmentId === 'development')
+    expect(dev).toMatchObject({ agentsBefore: 1, agentsAfter: 3 })
+    expect(dev!.seatsAfter).toBeGreaterThanOrEqual(3)
+    expect(p.prompts.added).toContain('prompts/architect.md')
+    expect(p.customised).toBe(false)
+    expect(p.conflicts).toEqual([])
+    expect(p.blockers.ok).toBe(true)
+    expect(p.rollback.available).toBe(false)
+    // 預覽不改任何檔案
+    expect(await snapshot(store.configDir('old'))).toEqual(await snapshot(LEGACY_TEMPLATE_DIR))
+  })
+
+  it('新開的公司已經是新版（state=current，沒有差異）', async () => {
+    await service.create({ name: '新公司', id: 'fresh' })
+    const v = await readJson<{ configVersion: string; source: string }>(
+      join(store.configDir('fresh'), CONFIG_VERSION_FILE),
+    )
+    expect(v.source).toBe('created')
+    const p = await service.previewUpgrade('fresh')
+    expect(p.state).toBe('current')
+    expect(p.companyVersion).toBe(p.templateVersion)
+    expect(p.agents.added).toEqual([])
+    expect(p.agents.removed).toEqual([])
+  })
+})
+
+describe('升級與還原', () => {
+  it('有 agent 工作在跑或排隊就擋下（409），不備份也不改檔案', async () => {
+    await legacyCompany()
+    const before = await snapshot(store.companyDir('old'))
+    for (const status of ['running', 'queued', 'paused'] as const) {
+      runs = [runOf(status)]
+      const p = await service.previewUpgrade('old')
+      expect(p.blockers.ok).toBe(false)
+      expect(p.blockers.runs).toEqual([
+        { runId: 'run-1', departmentId: 'development', agentId: 'development-1', status },
+      ])
+      await expect(service.upgrade('old')).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'UPGRADE_BLOCKED',
+      })
+    }
+    expect(await snapshot(store.companyDir('old'))).toEqual(before)
+    // 做完的工作不擋
+    runs = [runOf('succeeded'), { ...runOf('failed'), id: 'run-2' }]
+    expect((await service.previewUpgrade('old')).blockers.ok).toBe(true)
+  })
+
+  it('升級前備份；還原後設定資料夾跟升級前一模一樣（逐位元組）；可以再升級', async () => {
+    await legacyCompany()
+    const configDir = store.configDir('old')
+    const before = await snapshot(configDir)
+
+    const r = await service.upgrade('old')
+    expect(r.changed).toBe(true)
+    expect(r.agentsAfter).toBe(16)
+    expect(r.backupId).toBeTruthy()
+    expect(invalidated).toEqual(['old'])
+    const office = await service.office('old')
+    expect(office.departments.flatMap((d) => d.agents)).toHaveLength(16)
+    const v = await readJson<{ configVersion: string; source: string; upgradedFrom: null }>(
+      join(configDir, CONFIG_VERSION_FILE),
+    )
+    expect(v).toMatchObject({
+      configVersion: r.configVersion,
+      source: 'upgraded',
+      upgradedFrom: null,
+    })
+    // 備份就是升級前的檔案
+    const backupDir = join(store.companyDir('old'), 'config-backups', r.backupId!)
+    expect(await snapshot(join(backupDir, 'config'))).toEqual(before)
+    expect((await service.previewUpgrade('old')).state).toBe('current')
+    expect((await service.previewUpgrade('old')).rollback).toMatchObject({
+      available: true,
+      backupId: r.backupId,
+      toVersion: null,
+    })
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'company.updated' && e.change === 'config-upgraded' && e.company.id === 'old',
+      ),
+    ).toBe(true)
+
+    const back = await service.rollbackUpgrade('old')
+    expect(back).toMatchObject({ backupId: r.backupId, configVersion: null, agentsAfter: 11 })
+    const after = await snapshot(configDir)
+    expect([...after.keys()].sort()).toEqual([...before.keys()].sort())
+    for (const [k, buf] of before) expect(after.get(k)!.equals(buf), k).toBe(true)
+    expect((await service.office('old')).departments.flatMap((d) => d.agents)).toHaveLength(11)
+    expect(
+      events.some((e) => e.type === 'company.updated' && e.change === 'config-rolled-back'),
+    ).toBe(true)
+    expect((await service.previewUpgrade('old')).state).toBe('available')
+    // 同一份備份不能還原兩次
+    await expect(service.rollbackUpgrade('old')).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'ALREADY_ROLLED_BACK',
+    })
+
+    // 再升級：新的備份
+    const again = await service.upgrade('old')
+    expect(again.changed).toBe(true)
+    expect(again.backupId).not.toBe(r.backupId)
+    expect((await service.office('old')).departments.flatMap((d) => d.agents)).toHaveLength(16)
+  })
+
+  it('還原時如果有工作在跑也擋下', async () => {
+    await legacyCompany()
+    await service.upgrade('old')
+    runs = [runOf('running')]
+    await expect(service.rollbackUpgrade('old')).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'ROLLBACK_BLOCKED',
+    })
+  })
+
+  it('已經是新版：升級什麼都不做（不備份、不發事件）；升級過的再按一次也一樣', async () => {
+    await service.create({ name: '新公司', id: 'fresh' })
+    const before = await snapshot(store.companyDir('fresh'))
+    const n = events.length
+    const r = await service.upgrade('fresh')
+    expect(r).toMatchObject({ changed: false, backupId: null })
+    expect(await snapshot(store.companyDir('fresh'))).toEqual(before)
+    expect(events.length).toBe(n)
+
+    await legacyCompany()
+    await service.upgrade('old')
+    const upgraded = await snapshot(store.companyDir('old'))
+    expect((await service.upgrade('old')).changed).toBe(false)
+    expect(await snapshot(store.companyDir('old'))).toEqual(upgraded)
+  })
+
+  it('沒有版本紀錄、但設定跟新版一樣的公司（#89 之前用新版開的）算是新版', async () => {
+    await service.create({ name: '新公司', id: 'fresh' })
+    await rm(join(store.configDir('fresh'), CONFIG_VERSION_FILE))
+    expect((await service.previewUpgrade('fresh')).state).toBe('current')
+    expect((await service.upgrade('fresh')).changed).toBe(false)
+  })
+})
+
+describe('保留使用者改的地方', () => {
+  it('名稱、說明、新版沒改過的工具權限、用的人沒換工作的說明檔保留；保留不了的列出來', async () => {
+    await legacyCompany()
+    const dir = store.configDir('old')
+    const deps = await readJson<{
+      toolProfiles: Array<{ id: string; allowedTools?: string[] }>
+      departments: Array<{
+        id: string
+        name: string
+        agents: Array<{ id: string; name: string; role: string }>
+      }>
+    }>(join(dir, 'departments.json'))
+    const agent = (id: string) =>
+      deps.departments.flatMap((d) => d.agents).find((a) => a.id === id)!
+    agent('pm-1').name = '阿明經理'
+    agent('requirements-1').role = '只做記帳類需求'
+    agent('planning-1').name = '老規劃'
+    deps.departments.find((d) => d.id === 'review')!.name = '品質審查'
+    const devProfile = deps.toolProfiles.find((p) => p.id === 'development')!
+    devProfile.allowedTools = [...(devProfile.allowedTools ?? []), 'Bash(npm run lint)']
+    const verProfile = deps.toolProfiles.find((p) => p.id === 'verification')! as {
+      description?: string
+    }
+    verProfile.description = '我改過的驗證權限'
+    await writeFile(join(dir, 'departments.json'), JSON.stringify(deps, null, 2))
+    await writeFile(join(dir, 'prompts', 'pm.md'), '# 我自己的專案經理說明\n')
+    await writeFile(join(dir, 'prompts', 'planning.md'), '# 我自己的規劃說明\n')
+    await writeFile(join(dir, 'prompts', 'my-notes.md'), '# 我的筆記\n')
+    const layout = await readJson<{ grid: object; zones: unknown[] }>(join(dir, 'layout.json'))
+    await writeFile(join(dir, 'layout.json'), JSON.stringify({ ...layout }, null, 4) + '\n// x')
+    // ↑ 不是合法 JSON：先確認會被擋下，再換成合法但改過的格局
+    await expect(service.previewUpgrade('old')).rejects.toMatchObject({ code: 'CONFIG_INVALID' })
+    const zones = layout.zones as Array<{ id: string; name: string }>
+    zones[0]!.name = '我改的區域名稱'
+    await writeFile(join(dir, 'layout.json'), JSON.stringify(layout, null, 2))
+
+    const p = await service.previewUpgrade('old')
+    expect(p.customised).toBe(true)
+    const kept = p.customisations.filter((c) => c.preserved).map((c) => `${c.kind}:${c.target}`)
+    const lost = p.conflicts.map((c) => `${c.kind}:${c.target}`)
+    expect(kept).toEqual(
+      expect.arrayContaining([
+        'agent-name:pm-1',
+        'agent-role:requirements-1',
+        'department-field:review',
+        'tool-profile:development',
+        'prompt:prompts/pm.md',
+        'prompt:prompts/my-notes.md',
+      ]),
+    )
+    expect(lost).toEqual(
+      expect.arrayContaining([
+        'agent-name:planning-1',
+        'tool-profile:verification',
+        'prompt:prompts/planning.md',
+        'file:layout.json',
+      ]),
+    )
+    expect(p.conflicts.every((c) => c.reason)).toBe(true)
+    // 名稱保留 → 不算改名
+    expect(p.agents.renamed).toEqual([])
+
+    const r = await service.upgrade('old')
+    expect(r.changed).toBe(true)
+    expect(r.notPreserved.map((c) => c.target)).toContain('planning-1')
+    const cfg = await loadCompanyConfigDir(dir)
+    const agents = cfg.departments.departments.flatMap((d) => d.agents)
+    expect(agents).toHaveLength(16)
+    expect(agents.find((a) => a.id === 'pm-1')?.name).toBe('阿明經理')
+    expect(agents.find((a) => a.id === 'requirements-1')?.role).toBe('只做記帳類需求')
+    expect(cfg.departments.departments.find((d) => d.id === 'review')?.name).toBe('品質審查')
+    expect(
+      cfg.departments.toolProfiles.find((t) => t.id === 'development')?.allowedTools,
+    ).toContain('Bash(npm run lint)')
+    const tplCfg = await loadCompanyConfigDir(TEMPLATE_DIR)
+    expect(cfg.departments.toolProfiles.find((t) => t.id === 'verification')).toEqual(
+      tplCfg.departments.toolProfiles.find((t) => t.id === 'verification'),
+    )
+    expect(await readFile(join(dir, 'prompts', 'pm.md'), 'utf8')).toBe('# 我自己的專案經理說明\n')
+    expect(await readFile(join(dir, 'prompts', 'planning.md'))).toEqual(
+      await readFile(join(TEMPLATE_DIR, 'prompts', 'planning.md')),
+    )
+    expect(await readFile(join(dir, 'prompts', 'my-notes.md'), 'utf8')).toBe('# 我的筆記\n')
+    expect(await readFile(join(dir, 'layout.json'))).toEqual(
+      await readFile(join(TEMPLATE_DIR, 'layout.json')),
+    )
+    // 升級後是新版（自己改的名稱不會讓它一直顯示「可升級」）
+    expect((await service.previewUpgrade('old')).state).toBe('current')
+  })
+})
+
+describe('案件停在關卡時（每個案件不記自己的流程版本，停在新版沒有的關卡就擋下）', () => {
+  let h: Harness
+  afterEach(async () => {
+    await h?.close()
+  })
+
+  it('舊流程：停在規劃書確認 → 擋；確認後停在結案確認 → 可以；進行中 → 擋；結案 → 可以', async () => {
+    h = await createHarness()
+    await h.companies.add('acme', {
+      fakeScenario: script([], { steps: 1 }),
+    })
+    const legacy = await loadCompanyConfigDir(LEGACY_TEMPLATE_DIR)
+    const next = await loadCompanyConfigDir(TEMPLATE_DIR)
+    const check = (): UpgradeBlockers =>
+      findBlockers({
+        runs: [],
+        cases: h.engine.allCases(),
+        currentFlows: legacy.flows,
+        targetFlows: next.flows,
+        action: 'upgrade',
+      })
+    let c = await h.engine.createCase('acme', {
+      title: '記帳小工具',
+      idea: '做一個記帳的小工具',
+      fake: script([]),
+    })
+    // 剛開案：專案經理、需求還在做 → 進行中
+    expect(check().cases[0]?.reason).toContain('案件進行中')
+    c = await settle(h, c.id)
+    expect(c.status).toBe('waiting_plan_approval')
+    const atPlan = check()
+    expect(atPlan.ok).toBe(false)
+    expect(atPlan.cases).toEqual([
+      expect.objectContaining({ caseId: c.id, status: 'waiting_plan_approval' }),
+    ])
+    expect(atPlan.cases[0]!.reason).toContain('規劃書確認')
+    expect(atPlan.reasons[0]).toContain('記帳小工具')
+
+    await h.engine.approvePlan(c.id, {})
+    c = await settle(h, c.id)
+    expect(c.status).toBe('waiting_close_approval')
+    // 結案確認在新舊流程都有（dispatch-to-done 的終點），沒有還沒做完的工作 → 可以升級
+    expect(check()).toEqual({ ok: true, reasons: [], runs: [], cases: [] })
+
+    await h.engine.approveClose(c.id)
+    c = await settle(h, c.id)
+    expect(c.status).toBe('closed')
+    expect(check().ok).toBe(true)
+  })
+
+  it('新流程：停在架構文件核准 → 升級（同版）可以，還原成舊流程會擋', async () => {
+    h = await createHarness()
+    await h.companies.add('acme', { template: TEMPLATE_DIR })
+    const legacy = await loadCompanyConfigDir(LEGACY_TEMPLATE_DIR)
+    const next = await loadCompanyConfigDir(TEMPLATE_DIR)
+    let c = await h.engine.createCase('acme', {
+      title: '新流程案件',
+      idea: '做一個記帳的小工具',
+      fake: script([]),
+    })
+    c = await settle(h, c.id)
+    expect(c.status).toBe('waiting_architecture_approval')
+    const same = findBlockers({
+      runs: [],
+      cases: [c],
+      currentFlows: next.flows,
+      targetFlows: next.flows,
+      action: 'upgrade',
+    })
+    expect(same.ok).toBe(true)
+    const back = findBlockers({
+      runs: [],
+      cases: [c],
+      currentFlows: next.flows,
+      targetFlows: legacy.flows,
+      action: 'rollback',
+    })
+    expect(back.ok).toBe(false)
+    expect(back.cases[0]!.reason).toContain('架構文件核准')
+    expect(back.cases[0]!.reason).toContain('還原')
+  })
+})
+
+describe('API', () => {
+  it('upgrade-status、preview、upgrade、rollback 走 HTTP', async () => {
+    await legacyCompany('old')
+    await service.create({ name: '新公司', id: 'fresh' })
+    let res = await app.inject({ method: 'GET', url: '/api/companies/upgrade-status' })
+    expect(res.statusCode).toBe(200)
+    const status = res.json<UpgradeStatusResponse>()
+    expect(status.companies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ companyId: 'old', state: 'available', rollbackAvailable: false }),
+        expect.objectContaining({ companyId: 'fresh', state: 'current' }),
+      ]),
+    )
+    res = await app.inject({ method: 'GET', url: '/api/companies/old/upgrade/preview' })
+    expect(res.statusCode).toBe(200)
+    expect(res.json<UpgradePreviewResponse>().agentsAfter).toBe(16)
+
+    runs = [runOf('running')]
+    res = await app.inject({ method: 'POST', url: '/api/companies/old/upgrade' })
+    expect(res.statusCode).toBe(409)
+    const err = res.json<ApiErrorResponse>().error
+    expect(err.code).toBe('UPGRADE_BLOCKED')
+    expect(err.message).toContain('agent 工作在跑或排隊')
+    expect((err.details as UpgradeBlockers).runs).toHaveLength(1)
+
+    runs = []
+    res = await app.inject({ method: 'POST', url: '/api/companies/old/upgrade' })
+    expect(res.statusCode).toBe(200)
+    expect(res.json<UpgradeResultResponse>()).toMatchObject({ changed: true, agentsAfter: 16 })
+    res = await app.inject({ method: 'GET', url: '/api/companies/old/office' })
+    expect(
+      res
+        .json<{ departments: Array<{ agents: unknown[] }> }>()
+        .departments.flatMap((d) => d.agents),
+    ).toHaveLength(16)
+    res = await app.inject({ method: 'POST', url: '/api/companies/old/upgrade/rollback' })
+    expect(res.statusCode).toBe(200)
+    expect(res.json<UpgradeRollbackResponse>().agentsAfter).toBe(11)
+  })
+
+  it('錯誤：找不到公司 404、沒有備份 404、已封存 409、設定壞掉 409', async () => {
+    let res = await app.inject({ method: 'GET', url: '/api/companies/nope/upgrade/preview' })
+    expect(res.statusCode).toBe(404)
+    expect(res.json<ApiErrorResponse>().error.code).toBe('COMPANY_NOT_FOUND')
+    res = await app.inject({ method: 'POST', url: '/api/companies/nope/upgrade' })
+    expect(res.statusCode).toBe(404)
+
+    await legacyCompany('old')
+    res = await app.inject({ method: 'POST', url: '/api/companies/old/upgrade/rollback' })
+    expect(res.statusCode).toBe(404)
+    expect(res.json<ApiErrorResponse>().error.code).toBe('NO_BACKUP')
+
+    await writeFile(join(store.configDir('old'), 'flows.json'), '{ 壞掉')
+    res = await app.inject({ method: 'GET', url: '/api/companies/old/upgrade/preview' })
+    expect(res.statusCode).toBe(409)
+    expect(res.json<ApiErrorResponse>().error.code).toBe('CONFIG_INVALID')
+    res = await app.inject({ method: 'GET', url: '/api/companies/upgrade-status' })
+    expect(
+      res.json<UpgradeStatusResponse>().companies.find((c) => c.companyId === 'old')?.state,
+    ).toBe('error')
+
+    await service.act('old', 'archive')
+    res = await app.inject({ method: 'POST', url: '/api/companies/old/upgrade' })
+    expect(res.statusCode).toBe(409)
+    expect(res.json<ApiErrorResponse>().error.code).toBe('COMPANY_ARCHIVED')
+  })
+})

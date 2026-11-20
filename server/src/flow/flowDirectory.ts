@@ -60,6 +60,11 @@ export class StoreFlowDirectory implements FlowDirectory {
     this.store = store
   }
 
+  /** 公司設定換了（#89 升級／還原）：下次重讀 */
+  invalidate(companyId: string): void {
+    this.cache.delete(companyId)
+  }
+
   async load(companyId: string): Promise<FlowCompanyConfig | null> {
     const rec = await this.store.get(companyId)
     if (!rec) return null
