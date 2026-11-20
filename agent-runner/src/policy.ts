@@ -102,7 +102,11 @@ export function matchesAny(rel: string, globs: readonly string[]): boolean {
   return globs.some((g) => globToRegExp(g).test(rel))
 }
 
+/** 放假值給人照著填的範例檔：不是機密，工程師要寫、審查要看（跟成品匯出的機密掃描同一組例外） */
+const ENV_EXAMPLE_PATTERN = /(^|\/)\.env\.(example|sample|template)$/i
+
 function isSecretPath(abs: string): boolean {
+  if (ENV_EXAMPLE_PATTERN.test(abs)) return false
   return SECRET_PATH_PATTERNS.some((re) => re.test(abs))
 }
 

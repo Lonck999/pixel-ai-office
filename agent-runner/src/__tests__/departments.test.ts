@@ -255,6 +255,15 @@ describe('PreToolUse hook 的規則（policy.ts）', () => {
     expect(checkToolUse(p, '/workspace', 'Read', { file_path: '/workspace/.env' }).allow).toBe(
       false,
     )
+    // .env.local 這類還是機密；.env.example／.sample／.template 是放假值的範例檔，可以讀（審查要檢查它）
+    expect(
+      checkToolUse(p, '/workspace', 'Read', { file_path: '/workspace/.env.local' }).allow,
+    ).toBe(false)
+    for (const name of ['.env.example', '.env.sample', '.env.template']) {
+      expect(checkToolUse(p, '/workspace', 'Read', { file_path: `/workspace/${name}` }).allow).toBe(
+        true,
+      )
+    }
     expect(
       checkToolUse(p, '/workspace', 'Grep', { pattern: 'CLAUDE_CODE_OAUTH_TOKEN' }).allow,
     ).toBe(false)
