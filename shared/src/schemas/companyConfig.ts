@@ -253,6 +253,26 @@ function checkFlow(
           message: `${where}的節點「${node.id}」引用的 agent「${node.agent}」不在部門「${dep.id}」裡`,
         })
       }
+      // #88 照工作項目角色派工：預設角色要有 agent 負責
+      if (node.defaultRole !== undefined) {
+        const known = [...departments.values()].some((d) =>
+          d.agents.some((a) => (a.workRoles ?? []).includes(node.defaultRole!)),
+        )
+        if (!known) {
+          errors.push({
+            file: f,
+            path: `${p}.defaultRole`,
+            message: `${where}的節點「${node.id}」的預設角色「${node.defaultRole}」沒有 agent 負責（departments.json 的 agents[].workRoles）`,
+          })
+        }
+      }
+      if (node.defaultRole !== undefined && node.assign !== 'role') {
+        errors.push({
+          file: f,
+          path: `${p}.defaultRole`,
+          message: `${where}的節點「${node.id}」有 defaultRole 但不是照角色派工（assign 要是 role）`,
+        })
+      }
     }
     if (node.type === 'end' && node.next !== undefined && !flowIds.has(node.next)) {
       errors.push({

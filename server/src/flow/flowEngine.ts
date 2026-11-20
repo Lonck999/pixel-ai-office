@@ -6,6 +6,7 @@ import {
   approvePlanRequestSchema,
   changeRequestCreateSchema,
   checkArchitectureForGate,
+  checkDeliverableDetails,
   checkPlanForGate,
   checkScheduleRoles,
   createCaseRequestSchema,
@@ -3394,7 +3395,11 @@ export class FlowEngine {
     // #88 排程：格式（依賴循環、時間軸…）runner 已經檢查過；平台再檢查角色有沒有人負責。
     // 不合格退回排程規劃師重做（算一次退件）；合格就是開工的依據，不用使用者同意、直接往下派工
     if (d.formatId === 'schedule' && node.type === 'department') {
-      const problems = checkScheduleRoles(d.workItems, knownWorkRoles(cfg.departments))
+      // runner 已經照格式檢查過；平台再檢查一次（假 agent、舊的 runner 不會擋），加上角色有沒有人負責
+      const problems = [
+        ...checkDeliverableDetails(d).map((i) => i.message),
+        ...checkScheduleRoles(d.workItems, knownWorkRoles(cfg.departments)),
+      ]
       if (problems.length > 0) {
         const reason = `平台檢查排程不合格：${problems.join('；')}`
         const back = this.addHandoff(c, {

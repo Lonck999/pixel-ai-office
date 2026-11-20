@@ -179,6 +179,23 @@ describe('錯誤的設定', () => {
     expect(msgs.some((m) => m.includes('不認得的公司設定「alwaysYes」'))).toBe(true)
   })
 
+  it('#88 照角色派工的預設角色要有 agent 負責；agent 自己的工具權限設定與交付格式要存在', () => {
+    const raw = loadDefaults()
+    const dev = (raw.flows as Loose).flows[1].nodes.find((n: Loose) => n.id === 'dev')
+    dev.defaultRole = 'devops'
+    const planning = (raw.departments as Loose).departments.find((d: Loose) => d.id === 'planning')
+    planning.agents[0].toolProfile = 'nope'
+    planning.agents[1].deliverableFormat = 'nope-format'
+    const msgs = messages(raw)
+    expect(msgs.some((m) => m.includes('預設角色「devops」沒有 agent 負責'))).toBe(true)
+    expect(msgs.some((m) => m.includes('agent「architect」的工具權限設定「nope」不存在'))).toBe(
+      true,
+    )
+    expect(msgs.some((m) => m.includes('agent「scheduler」的交付格式「nope-format」不存在'))).toBe(
+      true,
+    )
+  })
+
   it('節點從起點走不到', () => {
     const raw = loadDefaults()
     ;(raw.flows as Loose).flows[1].nodes.push({

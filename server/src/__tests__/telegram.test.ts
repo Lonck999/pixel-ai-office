@@ -5,7 +5,7 @@ import { TelegramBot } from '../telegram/bot.ts'
 import { TelegramApi, redactSecret } from '../telegram/botApi.ts'
 import { MockBotApi } from '../telegram/mockBotApi.ts'
 import type { MockSentMessage } from '../telegram/mockBotApi.ts'
-import { createHarness, script, settle } from './flowHarness.ts'
+import { TEMPLATE_DIR, createHarness, script, settle } from './flowHarness.ts'
 import type { Harness, RuleInput } from './flowHarness.ts'
 
 /**
@@ -213,6 +213,67 @@ describe('送出（平台事件 → Telegram）', () => {
     const after = h.engine.getCase(c.id)
     expect(after.gates[0]).toMatchObject({ status: 'returned', comment: '方案太貴，要便宜一點' })
     expect(sentWith('已退回規劃書')).toBeTruthy()
+  })
+
+  it('#88 架構文件等核准：寫出架構摘要，「核准」→ approvePlan；回覆的訊息改成結果', async () => {
+    await h.companies.add('neo', { template: TEMPLATE_DIR })
+    let c = await h.engine.createCase('neo', {
+      title: '新編制',
+      idea: '做一個記帳網頁',
+      fake: script([], { options: 0 }),
+    })
+    c = await settle(h, c.id)
+    expect(c.status).toBe('waiting_architecture_approval')
+    await waitFor(() => !!sentWith('架構文件等你核准'), '架構訊息')
+    const msg = sentWith('架構文件等你核准')!
+    expect(msg.text).toContain('系統架構：')
+    expect(msg.text).toContain('不用再問你')
+    expect(buttons(msg).map((b) => b.text)).toEqual(['核准', '要求修改'])
+    mock.press(USER, msg.message_id, buttons(msg)[0]!.callback_data)
+    await deliver()
+    expect(mock.callsOf('answerCallbackQuery').at(-1)!.params.text).toBe('已核准架構文件')
+    const after = h.engine.getCase(c.id)
+    expect(after.gates[0]).toMatchObject({ kind: 'architecture', status: 'approved' })
+    await waitFor(() => mock.sent.get(msg.message_id)!.edits.length > 0, '改訊息')
+    expect(mock.sent.get(msg.message_id)!.text).toContain('已核准')
+  })
+
+  it('#88 架構文件「要求修改」：要求回覆 → 回覆的文字就是意見（退回架構師）', async () => {
+    await h.companies.add('neo', { template: TEMPLATE_DIR })
+    let c = await h.engine.createCase('neo', {
+      title: '新編制',
+      idea: '做一個記帳網頁',
+      fake: script([], { options: 0 }),
+    })
+    c = await settle(h, c.id)
+    await waitFor(() => !!sentWith('架構文件等你核准'), '架構訊息')
+    const msg = sentWith('架構文件等你核准')!
+    mock.press(USER, msg.message_id, buttons(msg)[1]!.callback_data)
+    await deliver()
+    const prompt = mock.lastSent()!
+    expect(prompt.text).toContain('請寫架構文件哪裡要改')
+    mock.userText(USER, '資料庫改用 SQLite', prompt.message_id)
+    await deliver()
+    const after = h.engine.getCase(c.id)
+    expect(after.gates[0]).toMatchObject({ status: 'returned', comment: '資料庫改用 SQLite' })
+    expect(sentWith('已退回架構文件')).toBeTruthy()
+  })
+
+  it('#88 進度落後（schedule.late）：白天馬上送一則通知', async () => {
+    h.bus.publish({
+      type: 'schedule.late',
+      companyId: 'acme',
+      caseId: 'case-x',
+      workItemId: 'wi-1',
+      title: '資料表',
+      dueAt: '2026-11-26T03:00:00.000Z',
+      text: '專案經理追進度：工作項目「資料表」已經晚了 30 分鐘',
+      at: '2026-11-26T03:30:00.000Z',
+    })
+    await waitFor(() => !!sentWith('進度落後通知'), '落後訊息')
+    const m = sentWith('進度落後通知')!
+    expect(m.text).toContain('工作項目「資料表」已經晚了 30 分鐘')
+    expect(m.text).toContain(`${WEB}/cases?company=acme&case=case-x`)
   })
 
   it('需求變更：影響評估＋同意／不同意；按不同意 → declineChange', async () => {
