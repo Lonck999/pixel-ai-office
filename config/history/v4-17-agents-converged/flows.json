@@ -1,0 +1,303 @@
+{
+  "schemaVersion": 1,
+  "entryFlow": "requirement-to-plan",
+  "flows": [
+    {
+      "id": "requirement-to-plan",
+      "name": "需求到排程",
+      "description": "對應 docs 圖 1（#88 版）。專案經理只開案；需求 → 架構師寫架構文件（要你核准）→ 排程規劃師排功能優先程度、時間軸與工作項目（不用你同意，平台檢查過直接派工）。技能部門任何部門都能直接找、文件部門每一關都收到一份，由部門權限處理，不畫在圖上。",
+      "nodes": [
+        {
+          "type": "start",
+          "id": "start",
+          "label": "你提出一個想法或工作"
+        },
+        {
+          "type": "department",
+          "id": "pm-intake",
+          "label": "專案經理：收件、開案",
+          "department": "pm"
+        },
+        {
+          "type": "department",
+          "id": "req",
+          "label": "需求部門：了解需求、反向追問細節",
+          "department": "requirements"
+        },
+        {
+          "type": "department",
+          "id": "req-research",
+          "label": "需求資料蒐集：別人怎麼做、比較誰好",
+          "department": "research",
+          "agent": "requirement-research"
+        },
+        {
+          "type": "user",
+          "id": "user-answer",
+          "label": "你回答：要不要照別人的做法、其他細節"
+        },
+        {
+          "type": "department",
+          "id": "architecture",
+          "label": "架構師：系統架構、技術選擇、模組、資料模型、介面、風險",
+          "department": "planning",
+          "agent": "architect"
+        },
+        {
+          "type": "department",
+          "id": "tech-research",
+          "label": "技術資料蒐集：技術做法、現成工具、費用",
+          "department": "research",
+          "agent": "tech-research"
+        },
+        {
+          "type": "userGate",
+          "id": "confirm-architecture",
+          "label": "你核准架構文件（每家公司可設定，預設要核准）",
+          "settingKey": "requireUserConfirmPlan"
+        },
+        {
+          "type": "department",
+          "id": "schedule",
+          "label": "排程規劃師：功能優先程度、時間軸、工作項目（不用你同意）",
+          "department": "planning",
+          "agent": "scheduler"
+        },
+        {
+          "type": "end",
+          "id": "to-dispatch",
+          "label": "接圖 2：分派與開發",
+          "next": "dispatch-to-done"
+        }
+      ],
+      "edges": [
+        {
+          "id": "e-submit",
+          "from": "start",
+          "to": "pm-intake",
+          "kind": "handoff"
+        },
+        {
+          "id": "e-open",
+          "from": "pm-intake",
+          "to": "req",
+          "kind": "handoff",
+          "label": "開案"
+        },
+        {
+          "id": "e-req-research",
+          "from": "req",
+          "to": "req-research",
+          "kind": "query",
+          "label": "查詢單：別人怎麼做；比較報告交回",
+          "bidirectional": true
+        },
+        {
+          "id": "e-ask-user",
+          "from": "req",
+          "to": "user-answer",
+          "kind": "query",
+          "label": "反向追問（一次一題）",
+          "bidirectional": true
+        },
+        {
+          "id": "e-req-arch",
+          "from": "req",
+          "to": "architecture",
+          "kind": "handoff",
+          "label": "需求文件"
+        },
+        {
+          "id": "e-arch-reject",
+          "from": "architecture",
+          "to": "req",
+          "kind": "reject",
+          "label": "有缺，退回"
+        },
+        {
+          "id": "e-arch-tech-research",
+          "from": "architecture",
+          "to": "tech-research",
+          "kind": "query",
+          "label": "查詢單：技術做法；技術報告交回",
+          "bidirectional": true
+        },
+        {
+          "id": "e-arch-confirm",
+          "from": "architecture",
+          "to": "confirm-architecture",
+          "kind": "handoff",
+          "label": "架構文件（經專案經理轉給你核准）"
+        },
+        {
+          "id": "e-confirm-revise",
+          "from": "confirm-architecture",
+          "to": "architecture",
+          "kind": "revise",
+          "label": "要改（寫意見）"
+        },
+        {
+          "id": "e-confirm-ok",
+          "from": "confirm-architecture",
+          "to": "schedule",
+          "kind": "approve",
+          "label": "核准"
+        },
+        {
+          "id": "e-schedule-reject",
+          "from": "schedule",
+          "to": "architecture",
+          "kind": "reject",
+          "label": "架構文件有缺，退回"
+        },
+        {
+          "id": "e-schedule-tech-research",
+          "from": "schedule",
+          "to": "tech-research",
+          "kind": "query",
+          "label": "查詢單：工時、工具",
+          "bidirectional": true
+        },
+        {
+          "id": "e-schedule-dispatch",
+          "from": "schedule",
+          "to": "to-dispatch",
+          "kind": "handoff",
+          "label": "排程與工作項目（平台檢查過直接派工）"
+        }
+      ]
+    },
+    {
+      "id": "dispatch-to-done",
+      "name": "分派到完成",
+      "description": "對應 docs 圖 2（#94 版）：排程的工作項目由平台以專案經理的名義變成工作單（不派 agent）；每個工作項目照 role 交給對應的人（設計、資料庫、後端、前端、測試…），依賴的合併進 main 才開工；驗證挑測試工程師或畫面驗證員；審查通過就由審查部門合併。所有工作項目都合併後，驗證部門在 main 上做一次整體驗收（跑完整測試、逐項檢查需求文件的驗收條件；有畫面再加畫面驗證員），不過就開修正工作項目、修好再驗；驗收結束後文件部門寫最終交接文件（整個案件第二次、也是最後一次），再由專案經理寫完成報告。資安、部署部門之後才加（加在審查與整體驗收之間）。",
+      "nodes": [
+        {
+          "type": "start",
+          "id": "start",
+          "label": "接圖 1：排程已通過平台檢查"
+        },
+        {
+          "type": "department",
+          "id": "pm-dispatch",
+          "label": "專案經理：工作單、分派（平台照排程開，不派 agent）",
+          "department": "pm",
+          "workItems": "split",
+          "byPlatform": true
+        },
+        {
+          "type": "department",
+          "id": "dev",
+          "label": "照角色做：設計／資料庫／後端／前端／測試／優化",
+          "department": "development",
+          "assign": "role",
+          "defaultRole": "backend"
+        },
+        {
+          "type": "department",
+          "id": "verify",
+          "label": "驗證：測試工程師或畫面驗證員",
+          "department": "verification",
+          "assign": "verifier"
+        },
+        {
+          "type": "department",
+          "id": "review",
+          "label": "審查部門：寫得好嗎、有安全問題嗎",
+          "department": "review"
+        },
+        {
+          "type": "department",
+          "id": "acceptance",
+          "label": "整體驗收：在 main 跑完整測試、逐項檢查驗收條件",
+          "department": "verification",
+          "agent": "test-engineer",
+          "workItems": "join",
+          "acceptance": true
+        },
+        {
+          "type": "department",
+          "id": "pm-report",
+          "label": "專案經理：完成報告",
+          "department": "pm"
+        },
+        {
+          "type": "end",
+          "id": "done",
+          "label": "完成（你點頭結案）"
+        }
+      ],
+      "edges": [
+        {
+          "id": "e-start",
+          "from": "start",
+          "to": "pm-dispatch",
+          "kind": "handoff"
+        },
+        {
+          "id": "e-dispatch",
+          "from": "pm-dispatch",
+          "to": "dev",
+          "kind": "handoff",
+          "label": "工作單"
+        },
+        {
+          "id": "e-dev-verify",
+          "from": "dev",
+          "to": "verify",
+          "kind": "handoff",
+          "label": "改動與說明"
+        },
+        {
+          "id": "e-verify-reject",
+          "from": "verify",
+          "to": "dev",
+          "kind": "reject",
+          "label": "不過"
+        },
+        {
+          "id": "e-verify-review",
+          "from": "verify",
+          "to": "review",
+          "kind": "handoff",
+          "label": "過"
+        },
+        {
+          "id": "e-review-reject",
+          "from": "review",
+          "to": "dev",
+          "kind": "reject",
+          "label": "不過：改完回到驗證重測"
+        },
+        {
+          "id": "e-review-merge",
+          "from": "review",
+          "to": "acceptance",
+          "kind": "handoff",
+          "label": "過：審查部門合併進正式版本"
+        },
+        {
+          "id": "e-acceptance-fix",
+          "from": "acceptance",
+          "to": "dev",
+          "kind": "reject",
+          "label": "有不過的：平台開修正工作項目，修好再驗一次"
+        },
+        {
+          "id": "e-acceptance-report",
+          "from": "acceptance",
+          "to": "pm-report",
+          "kind": "handoff",
+          "label": "整體驗收通過（無法驗證的項目列給你）"
+        },
+        {
+          "id": "e-report",
+          "from": "pm-report",
+          "to": "done",
+          "kind": "handoff",
+          "label": "完成報告"
+        }
+      ]
+    }
+  ]
+}
