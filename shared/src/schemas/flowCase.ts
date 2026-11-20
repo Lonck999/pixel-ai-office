@@ -607,6 +607,21 @@ export const fakeRuleSchema = z
     optimizationRequests: z.array(optimizationRequestSchema).max(10).optional(),
     /** #92 優化工程師這次的數據：ok（預設，有改善）／missing（沒附）／not-improved（沒有改善） */
     metrics: z.enum(['ok', 'missing', 'not-improved']).optional(),
+    /**
+     * #95：假 agent 這次另外寫的檔案（相對這次工作的工作目錄；`../../x` = 主線工作樹的 x）。
+     * 用來測「工程師動到主線工作樹 → 平台還原、退件」；只有平台開著假 agent 的檔案動作時才會真的寫
+     */
+    fakeWrites: z
+      .array(
+        z
+          .object({
+            path: z.string().trim().min(1).max(500),
+            content: z.string().max(20_000).default('假 agent 寫的\n'),
+          })
+          .strict(),
+      )
+      .max(20)
+      .optional(),
   })
   .strict()
 export type FakeRule = z.infer<typeof fakeRuleSchema>

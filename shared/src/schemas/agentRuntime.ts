@@ -7,6 +7,7 @@ import {
   TOOL_KINDS,
   agentEventSchema,
   claudeJobOptionsSchema,
+  fakeActionSchema,
   fakeScriptSchema,
 } from './agentEvent.ts'
 import { fakeResultSpecSchema } from './handoff.ts'
@@ -456,6 +457,8 @@ export const startRunRequestSchema = z
         question: z.string().trim().min(1).max(4000).optional(),
         jitter: z.boolean().optional(),
         result: fakeResultSpecSchema.optional(),
+        /** #95：假 agent 真的在工作目錄做的事（只能寫公司工作區裡面，runner 會擋） */
+        actions: z.array(fakeActionSchema).max(50).optional(),
       })
       .strict()
       .optional(),
