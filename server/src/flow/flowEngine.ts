@@ -36,6 +36,7 @@ import type {
   Deliverable,
   DeliverableFormat,
   DepartmentConfig,
+  FakeAction,
   FakeResultSpec,
   FlowCase,
   FlowConfig,
@@ -93,7 +94,15 @@ import type { DocumentStore } from '../library/documentStore.ts'
 import type { ResearchIndex } from '../library/researchIndex.ts'
 import { SkillLibraryError } from '../library/skillLibrary.ts'
 import type { SkillLibrary } from '../library/skillLibrary.ts'
-import type { CommitResult, WorkspaceGitApi } from './workspaceGit.ts'
+import type { CommitResult, TreeState, WorkspaceGitApi } from './workspaceGit.ts'
+import { WORKSPACE_DOC_DIR } from '../library/documentStore.ts'
+import {
+  changedDirtyPaths,
+  describeFindings,
+  findViolations,
+  hasViolation,
+} from './worktreeGuard.ts'
+import type { GuardSnapshot, MainWriter } from './worktreeGuard.ts'
 
 /**
  * 流程引擎（#64）：照各公司的 flows.json＋departments.json 推動案件。
@@ -124,6 +133,11 @@ export interface FlowEngineSettings {
    * 用完了驗證／審查再提出的優化需求與整體優化就不開，只記在時間軸
    */
   maxOptimizationItems?: number
+  /**
+   * #95：假 agent 真的在工作目錄寫檔、commit、合併（假劇本的 actions）。只有 git 在主機上跑
+   * （PAO_WORKSPACE_GIT=host，沒有 Docker 的假模式端到端）才開；舊的容器映像檔裡的 runner 不認得 actions
+   */
+  fakeGitActions?: boolean
 }
 
 /** #92 優化工程師負責的工作項目角色 */
@@ -220,6 +234,18 @@ export class FlowEngine {
   /** 流程引擎設過等待狀態的 agent */
   private readonly touchedAgents = new Map<string, AgentKey>()
   private readonly dirty = new Set<string>()
+  /** #95：每次「可以跑任意指令」的工作開始前記下的主線工作樹狀態（run id → 狀態；重新啟動後就沒有了） */
+  private readonly guardSnapshots = new Map<string, GuardSnapshot>()
+  /** #95：在主線工作樹工作的部門（公司 id → 這段時間誰在、能寫哪裡、審查在合併哪個分支） */
+  private readonly mainWriters = new Map<
+    string,
+    Array<MainWriter & { merge: { branch: string; base: string | null } | null }>
+  >()
+  /** #95：平台自己在 main 上做的 commit（docs／verification 進版控） */
+  private readonly platformCommits = new Map<string, Set<string>>()
+  /** #95：每個 worktree 最後一次有工作開始的順序（公司|路徑 → 順序） */
+  private readonly worktreeUse = new Map<string, number>()
+  private guardSeq = 0
   /** #88：已經在時間軸記過「等依賴」的步驟（案件|步驟|在等的工作項目），不重複記 */
   private readonly depWaitNoted = new Set<string>()
   /** run id → 案件 id（工作紀錄、用量用；包含已經結束的工作） */
@@ -1176,6 +1202,10 @@ export class FlowEngine {
       if (ev.run.status === 'running') this.lastProgress.set(ev.run.id, this.now().getTime())
       if (TERMINAL_RUN.has(ev.run.status)) {
         const id = ev.run.id
+        // #95：這次工作不在主線工作樹工作了（別的工作的檢查要知道它什麼時候結束）
+        for (const w of this.mainWriters.get(ev.run.companyId) ?? []) {
+          if (w.runId === id && w.end === null) w.end = ++this.guardSeq
+        }
         void this.serial(async () => {
           await this.processRun(id)
           await this.flushDeferredCommits()
@@ -1203,8 +1233,10 @@ export class FlowEngine {
     this.touch(c)
     const d = this.deliverables.get(runId) ?? (await this.readDeliverable(runId))
     this.deliverables.delete(runId)
-    if (step.status === 'cancelled') return
     const cfg = await this.cfgSafe(c.companyId)
+    // #95：這次工作有沒有動到主線工作樹或別人的 worktree（有就先還原）
+    const guard = await this.guardFinish(c, cfg, step, run)
+    if (step.status === 'cancelled') return
     if (!cfg) return
     this.resolveStuckQuestions(c, step)
     if (step.redispatchAfterCancel) {
@@ -1234,6 +1266,7 @@ export class FlowEngine {
           `沒有交出規定格式的交付內容${run.summary?.startsWith('沒有有效的交付') ? `（${run.summary}）` : ''}`,
         )
       }
+      if (guard && d.decision !== 'question') return this.rejectForGuard(c, cfg, step, run, guard)
       return await this.onDeliverable(c, cfg, step, run, d)
     }
     return this.onFailure(
@@ -1533,6 +1566,7 @@ export class FlowEngine {
       r = { committed: false, commit: null, error: String(err) }
     }
     if (r.committed) {
+      if (!run.workdir && r.commit) this.recordPlatformCommit(c.companyId, r.commit)
       this.note(
         c,
         'outputs.committed',
@@ -1591,6 +1625,7 @@ export class FlowEngine {
       } catch (err) {
         r = { committed: false, commit: null, error: String(err) }
       }
+      if (r.committed && r.commit) this.recordPlatformCommit(companyId, r.commit)
       for (const id of new Set(list.map((x) => x.caseId))) {
         const c = this.cases.get(id)
         if (!c) continue
@@ -1641,6 +1676,280 @@ export class FlowEngine {
         }),
       )
       .catch(() => undefined)
+  }
+
+  /* ───────── #95 工程師只能改自己的 worktree：平台在工作前後比對主線工作樹 ───────── */
+
+  private recordPlatformCommit(companyId: string, commit: string): void {
+    const set = this.platformCommits.get(companyId) ?? new Set<string>()
+    set.add(commit)
+    this.platformCommits.set(companyId, set)
+  }
+
+  private toolProfileOf(cfg: FlowCompanyConfig, dept: DepartmentConfig, agent: AgentConfig) {
+    return cfg.departments.toolProfiles.find((p) => p.id === agentToolProfileId(dept, agent))
+  }
+
+  /** 這一步在主線工作樹可以寫的範圍（在自己的 worktree 做的是空的） */
+  private mainWriteGlobs(
+    cfg: FlowCompanyConfig,
+    dept: DepartmentConfig,
+    agent: AgentConfig,
+    s: FlowStep,
+    workdir: string | null,
+  ): string[] {
+    if (workdir) return []
+    void s
+    return [...(this.toolProfileOf(cfg, dept, agent)?.writePaths ?? [])]
+  }
+
+  /** 派工作前：這次工作可以跑任意指令（Bash 政策 any）就記下主線工作樹與沒人在用的其他 worktree */
+  private async guardBegin(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    dept: DepartmentConfig,
+    agent: AgentConfig,
+    s: FlowStep,
+    workdir: string | null,
+  ): Promise<GuardSnapshot | null> {
+    const git = this.o.git
+    if (!git?.captureState) return null
+    if (this.toolProfileOf(cfg, dept, agent)?.bash.policy !== 'any') return null
+    let main: TreeState | null
+    try {
+      main = await git.captureState(c.companyId, null)
+    } catch {
+      main = null
+    }
+    if (!main) return null
+    const idleWorktrees: Record<string, TreeState> = {}
+    const busy = new Set<string>()
+    const all = new Set<string>()
+    for (const other of this.cases.values()) {
+      if (other.companyId !== c.companyId) continue
+      for (const w of other.workItems) {
+        if (w.worktree?.status !== 'active') continue
+        all.add(w.worktree.path)
+        const running = other.steps.some(
+          (x) => x.workItemId === w.id && x.status === 'dispatched' && x.kind === 'main',
+        )
+        if (running) busy.add(w.worktree.path)
+      }
+    }
+    for (const path of all) {
+      if (path === workdir || busy.has(path)) continue
+      const st = await git.captureState(c.companyId, path).catch(() => null)
+      if (st) idleWorktrees[path] = st
+    }
+    return {
+      seq: ++this.guardSeq,
+      main,
+      ownWorkdir: workdir,
+      ownMainGlobs: this.mainWriteGlobs(cfg, dept, agent, s, workdir),
+      idleWorktrees,
+    }
+  }
+
+  /** 工作派出去了：記下快照、誰在主線工作樹工作（別人的檢查要知道）、哪個 worktree 有人在用 */
+  private guardStarted(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    dept: DepartmentConfig,
+    agent: AgentConfig,
+    s: FlowStep,
+    runId: string,
+    workdir: string | null,
+    snap: GuardSnapshot | null,
+  ): void {
+    if (!this.o.git?.captureState) return
+    if (snap) this.guardSnapshots.set(runId, snap)
+    const seq = snap?.seq ?? ++this.guardSeq
+    if (workdir) {
+      this.worktreeUse.set(`${c.companyId}|${workdir}`, seq)
+      return
+    }
+    const item = this.mergeTarget(c, dept, s)
+    const globs = this.mainWriteGlobs(cfg, dept, agent, s, null)
+    if (globs.length === 0 && !item?.worktree) return
+    const list = this.mainWriters.get(c.companyId) ?? []
+    list.push({
+      runId,
+      globs,
+      start: seq,
+      end: null,
+      merge: item?.worktree ? { branch: item.worktree.branch, base: item.worktree.base } : null,
+    })
+    this.mainWriters.set(c.companyId, list)
+  }
+
+  /**
+   * 一次工作結束：跟開始前比，主線工作樹（或沒人在用的別的 worktree）有沒有被它動到。
+   * 有的話還原（只還原變動的路徑，不碰 .worktrees/），回傳退件原因；沒有回 null
+   */
+  private async guardFinish(
+    c: FlowCase,
+    cfg: FlowCompanyConfig | null,
+    step: FlowStep,
+    run: AgentRun,
+  ): Promise<string | null> {
+    const git = this.o.git
+    const companyId = c.companyId
+    const endSeq = ++this.guardSeq
+    const writers = this.mainWriters.get(companyId) ?? []
+    for (const w of writers) if (w.runId === run.id && w.end === null) w.end = endSeq
+    const snap = this.guardSnapshots.get(run.id)
+    this.guardSnapshots.delete(run.id)
+    // 還有別的工作的快照比它早的紀錄才留著
+    const oldest = Math.min(endSeq, ...[...this.guardSnapshots.values()].map((x) => x.seq))
+    this.mainWriters.set(
+      companyId,
+      writers.filter((w) => w.end === null || w.end >= oldest),
+    )
+    if (!snap || !git?.captureState) return null
+    let after: TreeState | null
+    try {
+      after = await git.captureState(companyId, null)
+    } catch {
+      after = null
+    }
+    if (!after) return null
+    // 這段時間在主線工作樹工作的其他部門：它們能寫的範圍不算；審查合併的工作分支改到的檔案也不算
+    const others = (this.mainWriters.get(companyId) ?? []).filter(
+      (w) => w.runId !== run.id && (w.end === null || w.end > snap.seq),
+    )
+    const merges = others.flatMap((w) => (w.merge ? [w.merge] : []))
+    const allowedPaths = new Set<string>()
+    for (const m of merges) {
+      if (!m.base || !git.changedFiles) continue
+      for (const f of await git.changedFiles(companyId, m.base, m.branch).catch(() => [])) {
+        allowedPaths.add(f)
+      }
+    }
+    const moved = snap.main.head && after.head && snap.main.head !== after.head
+    const commits =
+      moved && git.mainCommitsSince
+        ? await git.mainCommitsSince(companyId, snap.main.head!).catch(() => null)
+        : []
+    const platform = this.platformCommits.get(companyId) ?? new Set<string>()
+    const legit = new Set<string>()
+    for (const k of commits ?? []) {
+      if (platform.has(k.commit)) {
+        legit.add(k.commit)
+        continue
+      }
+      // 審查的合併：合併進來的那一邊（或快轉進來的 commit 本身）在審查中的工作分支上
+      const sides = k.parents.length >= 2 ? k.parents.slice(1) : [k.commit]
+      for (const m of merges) {
+        let ok = false
+        for (const side of sides) {
+          if (
+            git.isAncestor &&
+            (await git.isAncestor(companyId, side, m.branch).catch(() => false))
+          ) {
+            ok = true
+          }
+        }
+        if (ok) legit.add(k.commit)
+      }
+    }
+    const found = findViolations({
+      before: snap.main,
+      after,
+      allowedGlobs: [
+        ...snap.ownMainGlobs,
+        ...others.flatMap((w) => w.globs),
+        // 平台自己寫的交接文件
+        `${WORKSPACE_DOC_DIR}/**`,
+      ],
+      allowedPaths,
+      commits,
+      legit: (k) => legit.has(k.commit),
+    })
+    const who = `「${this.deptName(cfg, step.departmentId)}${step.agentId ? `／${step.agentId}` : ''}」`
+    const problems: string[] = []
+    const fixes: string[] = []
+    if (hasViolation(found)) {
+      problems.push(describeFindings(found))
+      if (found.gitFiles.length > 0 && snap.main.gitFiles && git.restoreGitFiles) {
+        const back = await git.restoreGitFiles(companyId, snap.main.gitFiles).catch(() => [])
+        fixes.push(`還原主線的 .git（${back.join('、') || '沒有成功'}）`)
+      }
+      if (found.resetTo && git.resetKeep) {
+        const err = await git.resetKeep(companyId, null, found.resetTo).catch((e) => String(e))
+        fixes.push(
+          err
+            ? `main 沒有退回（${err}），請手動檢查`
+            : `main 退回 ${found.resetTo.slice(0, 7)}（拿掉多出來的 commit）`,
+        )
+      } else if (found.resetBlocked) {
+        fixes.push('多出來的 commit 後面還有平台或審查的 commit，沒辦法自動退回，請手動檢查 main')
+      }
+      if (found.paths.length > 0 && git.restorePaths) {
+        const r = await git
+          .restorePaths(companyId, null, found.paths)
+          .catch(() => ({ restored: [] as string[], failed: [...found.paths] }))
+        fixes.push(
+          `還原主線工作樹 ${r.restored.length} 個檔案${r.failed.length > 0 ? `（${r.failed.length} 個沒有成功：${r.failed.slice(0, 5).join('、')}）` : ''}`,
+        )
+      }
+    }
+    // 開始時沒人在用、這段時間也沒有別的工作進去的其他 worktree：有變就是被這次工作動到
+    for (const [path, before] of Object.entries(snap.idleWorktrees)) {
+      if ((this.worktreeUse.get(`${companyId}|${path}`) ?? 0) > snap.seq) continue
+      const now = await git.captureState(companyId, path).catch(() => null)
+      if (!now) continue
+      const paths = changedDirtyPaths(before, now)
+      const headMoved = before.head !== now.head
+      if (paths.length === 0 && !headMoved) continue
+      problems.push(
+        `動了別的工作項目的 worktree ${path}（${headMoved ? '分支多了 commit' : ''}${headMoved && paths.length > 0 ? '、' : ''}${paths.length > 0 ? `改了 ${paths.slice(0, 5).join('、')}` : ''}）`,
+      )
+      if (headMoved && before.head && git.resetKeep) {
+        await git.resetKeep(companyId, path, before.head).catch(() => undefined)
+      }
+      if (paths.length > 0 && git.restorePaths) {
+        await git.restorePaths(companyId, path, paths).catch(() => undefined)
+      }
+      fixes.push(`還原 ${path}`)
+    }
+    if (problems.length === 0) return null
+    const reason = `平台檢查：${who}這次工作${problems.join('；')}。只能改自己工作項目的 worktree（${snap.ownWorkdir ? git.pathOf(snap.ownWorkdir) : `主線工作樹的 ${snap.ownMainGlobs.join('、') || '（不能寫）'}`}）。平台已經${fixes.join('、')}`
+    this.note(c, 'guard.violation', reason, { stepId: step.id, runId: run.id })
+    this.touch(c)
+    return reason
+  }
+
+  /** 動到主線工作樹的那次交付不算數：退回同一個人重做（算一次退件）；不在流程圖主線上的步驟改問使用者 */
+  private rejectForGuard(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    reason: string,
+  ): void {
+    const flow = step.flowId ? findFlow(cfg.flows, step.flowId) : undefined
+    const node = flow && step.nodeId ? findNode(flow, step.nodeId) : undefined
+    if (!flow || node?.type !== 'department' || step.kind !== 'main') {
+      return this.onFailure(c, cfg, step, run, reason)
+    }
+    const h = this.addHandoff(c, {
+      kind: 'reject',
+      from: PLATFORM,
+      to: this.stepParty(step),
+      decision: 'reject',
+      done: '平台檢查這次工作有沒有動到自己工作目錄以外的地方：有，這次交付不算',
+      rejectReason: reason,
+      workItemId: step.workItemId,
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    step.status = 'done'
+    const again = this.sendBack(c, cfg, flow, node, step.workItemId, h, reason)
+    // 重做的人也要看到原本收到的交接單（工作單、上一關的交付）
+    again.inputHandoffIds = [
+      ...step.inputHandoffIds.filter((id) => id !== h.id),
+      ...again.inputHandoffIds,
+    ]
   }
 
   /** 派工作前：這一步要用工作項目的 worktree 就先建好；回傳工作目錄（null = 主線工作樹），失敗回 false */
@@ -1695,6 +2004,8 @@ export class FlowEngine {
           '## 工作目錄（這個工作項目自己的 git worktree）',
           `- 你的工作目錄是 \`${git.pathOf(workdir)}\`，分支 \`${item.worktree.branch}\`（平台從 main 開好的）。所有改動都在這裡做、commit 到這個分支。`,
           '- **不要切換分支**（不要 `git switch`／`git checkout`、不要 `git init`、不要開別的分支），也**不要動主線工作樹（/workspace）或其他工作項目的 worktree**：別的 agent 可能同時在用。',
+          '- **指令（Bash）只能在這個目錄裡跑**：不能 `cd`／`pushd` 到這個目錄以外、不能 `git -C <別的路徑>`、不能用 `--git-dir`／`--work-tree`／`GIT_DIR`、不能碰 `.git`，導向與寫檔指令（`>`、rm、mv、cp、tee、sed -i…）的目標也只能在這個目錄裡（暫存可以用 /tmp）。要讀主線的文件用 Read 或寫完整路徑。',
+          '- **平台會檢查**：這次工作結束後平台會比對主線工作樹與其他工作項目的 worktree，被動到的會還原，而且這次交付不算、退回重做（算一次退件）。',
           '- 寫在 `docs/`、`verification/` 的檔案，平台會在你交出後自動 commit 到這個分支（審查合併時一起進 main）。',
         ].join('\n'),
       ]
@@ -4510,10 +4821,12 @@ export class FlowEngine {
     if (workdir) body.workdir = workdir
     let countKey: string | null = null
     if (c.mode === 'fake') {
-      const f = this.fakeFor(c, s, dept, format, flow, node, agentId)
+      const f = this.fakeFor(c, s, dept, format, flow, node, agentId, workdir)
       body.fake = f.fake
       countKey = f.countKey
     }
+    // #95：可以跑任意指令的工作開始前，記下主線工作樹（與沒人在用的其他 worktree）的狀態
+    const guardSnap = await this.guardBegin(c, cfg, dept, agent, s, workdir)
     let run: AgentRun
     try {
       run = await this.o.manager.startRun(key, body)
@@ -4538,6 +4851,7 @@ export class FlowEngine {
     this.runIndex.set(run.id, { caseId: c.id, stepId: s.id })
     this.runCases.set(run.id, c.id)
     this.lastProgress.set(run.id, this.now().getTime())
+    this.guardStarted(c, cfg, dept, agent, s, run.id, workdir, guardSnap)
     this.note(c, 'step.dispatched', `派給「${dept.name}／${agent.name}」：${task}`, {
       stepId: s.id,
       runId: run.id,
@@ -4777,6 +5091,7 @@ export class FlowEngine {
     flow: FlowConfig | undefined,
     node: FlowNode | undefined,
     agentId: string,
+    workdir: string | null = null,
   ): { fake: Record<string, unknown>; countKey: string } {
     const script = c.fake ?? fakeCaseScriptSchema.parse({})
     // 主線、請求、副本照舊算次數；需求變更、文件對不上這些另外算（不影響原本劇本的 nth）
@@ -4889,15 +5204,57 @@ export class FlowEngine {
       result.impact = this.fakeImpact(c, rule?.impact)
     }
     if (s.kind === 'mismatch-triage') result.classification = rule?.classify ?? 'doc-wrong'
+    const actions = this.fakeActions(c, s, dept, agentId, workdir, result.decision, nth, rule)
     return {
       fake: {
         outcome: rule?.fail ? 'fail' : 'success',
         steps: script.steps,
         stepMs: script.stepMs,
         result,
+        ...(actions.length > 0 ? { actions } : {}),
       },
       countKey,
     }
+  }
+
+  /**
+   * #95 假 agent 真的動檔案（只有 fakeGitActions 開著才有；沒有 Docker 的假模式端到端用）：
+   * 在自己的 worktree 做的工程師寫一個檔並 commit、設計寫 docs/design、驗證寫 verification/（平台 commit）、
+   * 審查在主線工作樹 merge 工作分支；假劇本的 fakeWrites 是「想寫到別的地方」的檔案（測平台會不會還原、退件）
+   */
+  private fakeActions(
+    c: FlowCase,
+    s: FlowStep,
+    dept: DepartmentConfig,
+    agentId: string,
+    workdir: string | null,
+    decision: FakeResultSpec['decision'],
+    nth: number,
+    rule: { fakeWrites?: Array<{ path: string; content: string }> | undefined } | undefined,
+  ): FakeAction[] {
+    const out: FakeAction[] = []
+    if (!this.o.git || !this.o.settings.fakeGitActions) return out
+    for (const w of rule?.fakeWrites ?? []) out.push({ kind: 'write', ...w })
+    if (decision !== 'pass' || s.kind !== 'main' || !s.workItemId) return out
+    const item = c.workItems.find((w) => w.id === s.workItemId)
+    if (!item) return out
+    const cfgDept = dept
+    const agent = cfgDept.agents.find((a) => a.id === agentId)
+    const format = agentFormatId(cfgDept, agent)
+    const body = `${item.title}\n（假 agent ${agentId} 第 ${nth} 次；案件 ${c.id}）\n`
+    if (workdir) {
+      if (format === 'verification-report') {
+        out.push({ kind: 'write', path: `verification/${item.id}.md`, content: body })
+      } else if (format === 'design-spec') {
+        out.push({ kind: 'write', path: `docs/design/${item.id}.md`, content: body })
+      } else {
+        out.push({ kind: 'write', path: `src/${item.id}.txt`, content: body })
+        out.push({ kind: 'commit', message: `功能：${item.title.slice(0, 80)}（假 agent）` })
+      }
+    } else if (this.mergeTarget(c, cfgDept, s) && item.worktree) {
+      out.push({ kind: 'merge', branch: item.worktree.branch })
+    }
+    return out
   }
 
   /** 假的影響評估：圖 1 是回到規劃重做；圖 2 是劇本指定（或全部）的工作項目重做 */
