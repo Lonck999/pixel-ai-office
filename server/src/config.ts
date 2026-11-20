@@ -1,7 +1,8 @@
 import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { PLATFORM_RULES } from '@pixel-ai-office/shared'
+import { CRITICAL_ALERT_MODES, PLATFORM_RULES } from '@pixel-ai-office/shared'
+import type { CriticalAlertMode } from '@pixel-ai-office/shared'
 import { isValidTimeZone, parseClock } from './nightMode/window.ts'
 
 /**
@@ -149,6 +150,11 @@ export interface NightModeSettings {
    * 用來模擬 22:59→23:00→09:00。預設 false；NODE_ENV=production 或關掉開發用 API 時不能開
    */
   devClock: boolean
+  /**
+   * 重大失敗通知（PAO_CRITICAL_ALERTS）：on = 馬上送 Telegram（夜間同一家公司同一種 60 分鐘最多一次）；
+   * morning = 不馬上送，只寫進晨報（網頁照樣顯示）。不給當成 on
+   */
+  criticalAlerts?: CriticalAlertMode
 }
 
 export interface ServerConfig {
@@ -315,6 +321,12 @@ export function loadNightModeSettings(
       600_000,
     ),
     devClock,
+    criticalAlerts: parseEnum(
+      env.PAO_CRITICAL_ALERTS,
+      CRITICAL_ALERT_MODES,
+      'on',
+      'PAO_CRITICAL_ALERTS',
+    ),
   }
 }
 

@@ -11,6 +11,7 @@ import {
 } from './agentEvent.ts'
 import { fakeResultSpecSchema } from './handoff.ts'
 import { flowPlatformEventSchemas } from './flowCase.ts'
+import { criticalAlertSchema } from './nightMode.ts'
 import { companyRecordSchema } from '../api.ts'
 
 /**
@@ -254,31 +255,65 @@ export function quotaPauseResets(
 /** 額度時間的顯示時區（台灣時間） */
 export const QUOTA_TIME_ZONE = 'Asia/Taipei'
 
-const taipeiFormat = new Intl.DateTimeFormat('en-US', {
-  timeZone: QUOTA_TIME_ZONE,
-  month: 'numeric',
-  day: 'numeric',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-})
+const zoneFormats = new Map<string, Intl.DateTimeFormat>()
 
-/** ISO → 台灣時間「M/D HH:mm」；不合法或沒有回 null */
-export function formatTaipeiTime(iso: string | null | undefined): string | null {
+function zoneFormat(timeZone: string): Intl.DateTimeFormat | null {
+  let f = zoneFormats.get(timeZone)
+  if (!f) {
+    try {
+      f = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        month: 'numeric',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      })
+    } catch {
+      return null
+    }
+    zoneFormats.set(timeZone, f)
+  }
+  return f
+}
+
+/** ISO → 指定時區的「M/D HH:mm」；不合法或沒有回 null（時區名稱不對時用台灣時間） */
+export function formatTimeInZone(iso: string | null | undefined, timeZone: string): string | null {
   if (!iso) return null
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return null
-  const parts = Object.fromEntries(taipeiFormat.formatToParts(d).map((p) => [p.type, p.value]))
+  const f = zoneFormat(timeZone) ?? zoneFormat(QUOTA_TIME_ZONE)
+  if (!f) return null
+  const parts = Object.fromEntries(f.formatToParts(d).map((p) => [p.type, p.value]))
   return `${parts.month}/${parts.day} ${parts.hour}:${parts.minute}`
 }
 
-/** 「每週額度 11/19 18:00（台灣時間）」這種重置時間說明；都不知道回 null */
-export function quotaResetsText(pause: Pick<QuotaPause, 'hardLimit' | 'snapshot'>): string | null {
+/** ISO → 台灣時間「M/D HH:mm」；不合法或沒有回 null */
+export function formatTaipeiTime(iso: string | null | undefined): string | null {
+  return formatTimeInZone(iso, QUOTA_TIME_ZONE)
+}
+
+/** 時區的顯示名稱：Asia/Taipei 寫「台灣時間」，其他直接寫時區名稱（例如「Asia/Tokyo 時間」） */
+export function timeZoneLabel(timeZone: string): string {
+  return timeZone === QUOTA_TIME_ZONE ? '台灣時間' : `${timeZone} 時間`
+}
+
+/**
+ * 「每週額度 11/19 18:00（台灣時間）」這種重置時間說明；都不知道回 null。
+ * timeZone 不給 = 台灣時間（夜間自動模式的暫停原因用 PAO_NIGHT_TZ）
+ */
+export function quotaResetsText(
+  pause: Pick<QuotaPause, 'hardLimit' | 'snapshot'>,
+  timeZone: string = QUOTA_TIME_ZONE,
+): string | null {
   const parts = quotaPauseResets(pause).map((r) => {
-    const t = formatTaipeiTime(r.resetsAt)
-    return `${quotaWindowLabel(r.id)} ${t ? `${t}（台灣時間）` : '不知道'}`
+    const t = formatTimeInZone(r.resetsAt, timeZone)
+    return `${quotaWindowLabel(r.id)} ${t ? `${t}（${timeZoneLabel(timeZone)}）` : '不知道'}`
   })
-  if (parts.length === 0 || quotaPauseResets(pause).every((r) => !formatTaipeiTime(r.resetsAt)))
+  if (
+    parts.length === 0 ||
+    quotaPauseResets(pause).every((r) => !formatTimeInZone(r.resetsAt, timeZone))
+  )
     return null
   return parts.join('、')
 }
@@ -365,6 +400,20 @@ export const platformEventSchema = z.discriminatedUnion('type', [
     .strict(),
   /** 公司被結束（封存）：畫面拿掉這一層；company 是封存後的資料（status = archived） */
   z.object({ type: z.literal('company.archived'), company: companyRecordSchema }).strict(),
+  /**
+   * 夜間自動模式（docs/12）：換時段（白天↔夜間）、排好／取消自動恢復、晨報產生時發；
+   * 畫面收到就重讀 GET /api/night-mode（仍保留 30 秒輪詢當備援）
+   */
+  z
+    .object({
+      type: z.literal('night_mode.updated'),
+      mode: z.enum(['day', 'night']),
+      scheduledResumeAt: z.iso.datetime().nullable(),
+      at: z.iso.datetime(),
+    })
+    .strict(),
+  /** 重大失敗（容器掛了、一直失敗、runner 一直當掉、存不了檔）：網頁顯示橫幅 */
+  z.object({ type: z.literal('alert.critical'), alert: criticalAlertSchema }).strict(),
   // 流程引擎（#64）：案件、交接單、問題、確認關卡、每日提醒
   ...flowPlatformEventSchemas,
 ])
