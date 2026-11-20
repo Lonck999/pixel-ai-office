@@ -5,7 +5,7 @@ import { StoreCompanyDirectory } from './agents/companyDirectory.ts'
 import { EventBus } from './agents/eventBus.ts'
 import { ClaudeEventsQuotaProvider, FakeQuotaProvider, claudeQuotaFile } from './agents/quota.ts'
 import type { QuotaProvider } from './agents/quota.ts'
-import { DockerExecLauncher, LocalLauncher } from './agents/runnerLauncher.ts'
+import { DockerExecLauncher, LocalLauncher, RUN_PORT_COUNT } from './agents/runnerLauncher.ts'
 import type { RunnerLauncher } from './agents/runnerLauncher.ts'
 import { RuntimeStore } from './agents/runtimeStore.ts'
 import { buildApp } from './app.ts'
@@ -109,6 +109,7 @@ async function main(): Promise<void> {
       quotaPausePercent: agentCfg.quotaPausePercent,
       quotaPollMs: agentCfg.quotaPollMs,
       cancelGraceMs: agentCfg.cancelGraceMs,
+      ports: { base: agentCfg.runPortBase, count: RUN_PORT_COUNT },
       defaultMode: agentCfg.defaultMode,
       auth: agentCfg.auth,
       containerWorkspace: config.docker.containerWorkspace,

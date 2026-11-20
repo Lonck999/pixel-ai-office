@@ -388,6 +388,15 @@ describe('CasesView：需求變更、改派選項、版本紀錄', () => {
         dependsOn: ['wi-2'],
         priority: null,
         estimateHours: null,
+        estimateMinutes: 12,
+        scaffold: true,
+        covers: ['ac-1', 'ac-2'],
+        mergeConflict: {
+          files: ['src/shared.ts'],
+          withWorkItemIds: ['wi-2'],
+          at: '2026-11-20T01:00:00.000Z',
+        },
+        syncedMain: null,
         dueAt: null,
         lateNotifiedAt: null,
         skipReason: null,
@@ -427,6 +436,11 @@ describe('CasesView：需求變更、改派選項、版本紀錄', () => {
       expect(wrapper.find('[data-test="work-item-optimization"]').text()).toBe(
         '驗證提出的優化：清單 API 200 ms 內（有改善：回應時間 840→120 ms）',
       )
+      // 專案骨架、涵蓋的驗收條件、估計分鐘、合併衝突都看得到
+      expect(wrapper.find('[data-test="work-item-scaffold"]').exists()).toBe(true)
+      expect(wrapper.find('[data-test="work-item-covers"]').text()).toBe('驗收條件：ac-1、ac-2')
+      expect(row.text()).toContain('估 12 分鐘')
+      expect(wrapper.find('[data-test="work-item-conflict"]').text()).toContain('src/shared.ts')
     } finally {
       fc.workItems = saved
     }

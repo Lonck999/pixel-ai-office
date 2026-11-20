@@ -93,6 +93,34 @@ export interface MainCommit {
   parents: string[]
 }
 
+/** 不算「專案」的最上層資料夾：文件、驗證結果、原型、技能草稿（只有這些與點開頭的檔案 = 還沒有專案） */
+export const NON_PROJECT_DIRS = ['docs', 'verification', 'prototype', 'skills'] as const
+
+/** main 上追蹤的檔案裡有沒有「專案」的檔案（不在 docs/、verification/、prototype/、skills/，也不是點開頭） */
+export function isProjectPath(path: string): boolean {
+  const first = path.replace(/\\/g, '/').split('/')[0] ?? ''
+  if (first === '' || first.startsWith('.')) return false
+  return !(NON_PROJECT_DIRS as readonly string[]).includes(first)
+}
+
+/** 只改到文件與驗證結果（不會影響程式與測試）的路徑 */
+function isDocsOnlyPath(path: string): boolean {
+  const first = path.replace(/\\/g, '/').split('/')[0] ?? ''
+  return (COMMITTED_OUTPUT_DIRS as readonly string[]).includes(first)
+}
+
+/**
+ * 平台把 main 併進工作分支的結果：
+ * up-to-date = 工作分支已經有 main 的全部；merged = 併進去了、沒有衝突（codeChanged = main 新的部分有動到程式，
+ * 只動文件與驗證結果是 false）；conflict = 有衝突，合併留在 worktree 裡等工程師解（pending = 這是上一次還沒解完的）；
+ * error = 合併做不了（已經還原）
+ */
+export type SyncResult =
+  | { kind: 'up-to-date' }
+  | { kind: 'merged'; commit: string; codeChanged: boolean; files: string[] }
+  | { kind: 'conflict'; files: string[]; pending: boolean }
+  | { kind: 'error'; error: string }
+
 export interface WorkspaceGitOptions {
   run: GitRunner
   /** 主機上公司工作區資料夾（寫 .git/info/exclude、檢查資料夾在不在） */
@@ -143,6 +171,21 @@ export interface WorkspaceGitApi {
   resetKeep?(companyId: string, workdir: string | null, commit: string): Promise<string | null>
   /** 把主線的 .git/config、hooks 還原成 before；回被還原的檔名 */
   restoreGitFiles?(companyId: string, before: Record<string, string>): Promise<string[]>
+  /* ─── 合併衝突與專案骨架（沒實作的話流程引擎就不做這些事） ─── */
+  /** main 上有沒有專案（除了 docs/、verification/、prototype/、skills/ 與點開頭以外的追蹤檔案） */
+  hasProject?(companyId: string): Promise<boolean>
+  /** 在工作項目的 worktree 裡把 main 併進工作分支（平台自己跑 git merge main） */
+  updateFromMain?(companyId: string, wt: WorkItemWorktree): Promise<SyncResult>
+  /** 工作樹有沒有還沒結束的合併：沒有回 null；有回還沒解的檔案（空 = 都解了但還沒 commit） */
+  mergeInProgress?(companyId: string, workdir: string | null): Promise<string[] | null>
+  /** 這些檔案在 HEAD 裡還留著衝突標記的 */
+  conflictMarkers?(
+    companyId: string,
+    workdir: string | null,
+    files: readonly string[],
+  ): Promise<string[]>
+  /** 放棄進行中的合併（git merge --abort：工作樹回到合併前）；回錯誤原因或 null */
+  abortMerge?(companyId: string, workdir: string | null): Promise<string | null>
 }
 
 export class WorkspaceGit implements WorkspaceGitApi {
@@ -595,6 +638,116 @@ export class WorkspaceGit implements WorkspaceGitApi {
         changed.push(key)
       }
       return changed
+    })
+  }
+
+  /* ───────── 合併衝突與專案骨架 ───────── */
+
+  hasProject(companyId: string): Promise<boolean> {
+    return this.serial(companyId, async () => {
+      if (!existsSync(join(this.o.hostWorkspaceDir(companyId), '.git'))) return false
+      const r = await this.git(companyId, ['ls-tree', '-r', '--name-only', '-z', 'main'])
+      if (r.code !== 0) return false
+      return r.stdout.split('\0').some((p) => p !== '' && isProjectPath(p))
+    })
+  }
+
+  private async unmerged(companyId: string, workdir: string | null): Promise<string[]> {
+    const r = await this.git(companyId, ['diff', '--name-only', '--diff-filter=U', '-z'], workdir)
+    return r.code === 0 ? [...new Set(r.stdout.split('\0').filter((x) => x !== ''))] : []
+  }
+
+  mergeInProgress(companyId: string, workdir: string | null): Promise<string[] | null> {
+    return this.serial(companyId, async () => {
+      if (!existsSync(this.hostDir(companyId, workdir))) return null
+      const head = await this.git(
+        companyId,
+        ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
+        workdir,
+      )
+      if (head.code !== 0) return null
+      return this.unmerged(companyId, workdir)
+    })
+  }
+
+  conflictMarkers(
+    companyId: string,
+    workdir: string | null,
+    files: readonly string[],
+  ): Promise<string[]> {
+    return this.serial(companyId, async () => {
+      if (files.length === 0) return []
+      const r = await this.git(
+        companyId,
+        ['grep', '-I', '-l', '-z', '-E', '-e', '^(<<<<<<<|>>>>>>>)( |$)', 'HEAD', '--', ...files],
+        workdir,
+      )
+      if (r.code !== 0) return []
+      return r.stdout
+        .split('\0')
+        .filter((x) => x !== '')
+        .map((x) => x.replace(/^HEAD:/, ''))
+    })
+  }
+
+  abortMerge(companyId: string, workdir: string | null): Promise<string | null> {
+    return this.serial(companyId, async () => {
+      const r = await this.git(companyId, ['merge', '--abort'], workdir)
+      return r.code === 0 ? null : (r.stderr || r.stdout).trim().slice(0, 300)
+    })
+  }
+
+  updateFromMain(companyId: string, wt: WorkItemWorktree): Promise<SyncResult> {
+    return this.serial<SyncResult>(companyId, async () => {
+      const dir = wt.path
+      if (!existsSync(join(this.hostDir(companyId, dir), '.git'))) {
+        return { kind: 'error', error: `找不到工作項目的 worktree（${dir}）` }
+      }
+      // 上一次的合併還沒結束（衝突沒解完、或解了沒 commit）：不能再合併
+      const pending = await this.git(
+        companyId,
+        ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
+        dir,
+      )
+      if (pending.code === 0) {
+        return { kind: 'conflict', files: await this.unmerged(companyId, dir), pending: true }
+      }
+      const anc = await this.git(companyId, ['merge-base', '--is-ancestor', 'main', 'HEAD'], dir)
+      if (anc.code === 0) return { kind: 'up-to-date' }
+      if (anc.code !== 1) {
+        return { kind: 'error', error: (anc.stderr || anc.stdout).trim().slice(0, 300) }
+      }
+      // main 在分岔之後改了哪些檔案
+      const diff = await this.git(companyId, ['diff', '--name-only', '-z', 'HEAD...main'], dir)
+      const files = diff.code === 0 ? diff.stdout.split('\0').filter((x) => x !== '') : []
+      const merge = await this.git(
+        companyId,
+        [
+          ...PLATFORM_IDENTITY,
+          'merge',
+          '--no-ff',
+          '--no-edit',
+          '--no-verify',
+          '-m',
+          `合併：把 main 的最新進度併進 ${wt.branch}（平台）`,
+          'main',
+        ],
+        dir,
+      )
+      if (merge.code === 0) {
+        const head = await this.git(companyId, ['rev-parse', 'HEAD'], dir)
+        return {
+          kind: 'merged',
+          commit: head.stdout.trim(),
+          codeChanged: files.length === 0 || files.some((f) => !isDocsOnlyPath(f)),
+          files,
+        }
+      }
+      const conflicts = await this.unmerged(companyId, dir)
+      if (conflicts.length > 0) return { kind: 'conflict', files: conflicts, pending: false }
+      // 不是衝突（例如沒 commit 的改動會被蓋掉）：還原，回報原因
+      await this.git(companyId, ['merge', '--abort'], dir)
+      return { kind: 'error', error: (merge.stderr || merge.stdout).trim().slice(0, 300) }
     })
   }
 

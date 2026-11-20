@@ -293,7 +293,7 @@
     {
       "id": "review",
       "name": "審查（只讀＋git 檢視與合併）",
-      "description": "讀程式與改動差異、讀規劃書與驗證報告；在主線工作樹（一直在 main）裡 git merge --no-ff 工作分支；Bash 只能跑唯讀 git 指令與 git merge",
+      "description": "讀程式與改動差異、讀架構文件、排程與驗證報告；在主線工作樹（一直在 main）裡 git merge --no-ff 工作分支；Bash 只能跑唯讀 git 指令與 git merge",
       "tools": ["Read", "Glob", "Grep", "Bash"],
       "allowedTools": [
         "Read",
@@ -424,7 +424,9 @@
         "技術選擇與理由",
         "模組切分",
         "資料模型大綱",
-        "介面與 API",
+        "介面與 API（方法、路徑、輸入、輸出、錯誤）",
+        "專案的指令與目錄配置",
+        "驗收條件對應的模組、非功能目標與測試策略",
         "風險與對策",
         "方案（有需要選才附，2～3 個並標出建議）",
         "做了什麼",
@@ -437,8 +439,8 @@
       "name": "排程與工作項目",
       "sections": [
         "功能清單（必要／重要／加分）",
-        "時間軸（先後順序與估計工時，從開工起算）",
-        "工作項目（角色、依賴、完成條件、優先程度）",
+        "時間軸（先後順序與估計時間，分鐘，從開工起算）",
+        "工作項目（角色、依賴、完成條件、優先程度、涵蓋的驗收條件）",
         "做了什麼",
         "還缺什麼",
         "要注意什麼"
@@ -475,7 +477,16 @@
     {
       "id": "change-note",
       "name": "程式改動說明",
-      "sections": ["改了什麼", "為什麼", "怎麼測", "還沒做的", "做了什麼", "還缺什麼", "要注意什麼"]
+      "sections": [
+        "改了什麼",
+        "為什麼",
+        "怎麼測",
+        "怎麼跑起來",
+        "還沒做的",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
     },
     {
       "id": "optimization-report",
@@ -547,13 +558,13 @@
     {
       "id": "pm",
       "name": "專案經理",
-      "description": "收件、開案、把排程的工作項目變成工作單派給對應角色、照排程追進度（落後就通知你）、最後回報；退件 3 次或卡住 30 分鐘就找使用者",
+      "description": "開案與完成報告；使用者中途改需求、文件與實際對不上時做判斷。照排程開工作單與派工、追進度、退件 3 次或卡住 30 分鐘找使用者，由平台照規則以專案經理的名義處理",
       "agents": [
         {
           "id": "pm-1",
           "skill": "project-management",
           "name": "專案經理",
-          "role": "收件開案、把排程的工作項目變成工作單派給對應的工程師、照排程追進度（落後就通知你）、回報使用者"
+          "role": "開案、寫完成報告回報使用者；評估需求變更的影響、判斷文件與實際對不上"
         }
       ],
       "tools": [
@@ -573,13 +584,13 @@
     {
       "id": "requirements",
       "name": "需求",
-      "description": "反向追問使用者細節（一次一題）、請需求資料蒐集查別人怎麼做、判斷需求夠不夠清楚",
+      "description": "反向追問使用者細節（一次一題）、請需求資料蒐集查別人怎麼做；寫出可以逐項檢查的「怎樣算做好」",
       "agents": [
         {
           "id": "requirements-1",
           "skill": "requirements-analysis",
           "name": "需求分析",
-          "role": "了解需求、追問細節、寫需求文件交給規劃部門"
+          "role": "了解需求、追問細節（含非功能目標、執行環境、要接的既有系統）、寫需求文件交給架構師"
         }
       ],
       "tools": ["user:message", "requirements-doc:read-write", "query:research"],
@@ -600,7 +611,7 @@
           "id": "architect",
           "skill": "architecture",
           "name": "架構師",
-          "role": "寫架構文件：系統架構、技術選擇、模組切分、資料模型大綱、介面與 API、風險；有需要選的才附 2～3 個方案並標出建議；寫在 docs/architecture/",
+          "role": "寫架構文件：系統架構、技術選擇、模組切分、資料模型大綱、介面與 API（方法、路徑、輸入、輸出、錯誤）、專案的指令與目錄配置、驗收條件對應的模組、風險；有需要選的才附 2～3 個方案並標出建議；寫在 docs/architecture/",
           "prompt": "prompts/architect.md",
           "toolProfile": "architecture",
           "deliverableFormat": "architecture-doc"
@@ -609,7 +620,7 @@
           "id": "scheduler",
           "skill": "scheduling",
           "name": "排程規劃師",
-          "role": "照核准過的架構文件排功能優先程度（必要／重要／加分）、時間軸與工作項目（角色、依賴、完成條件）；寫在 docs/plans/",
+          "role": "照核准過的架構文件排功能優先程度（必要／重要／加分）、時間軸與工作項目（角色、依賴、完成條件、涵蓋的驗收條件、估計分鐘；還沒有專案時排專案骨架）；寫在 docs/plans/",
           "prompt": "prompts/scheduler.md",
           "toolProfile": "planning",
           "deliverableFormat": "schedule"
@@ -624,7 +635,7 @@
     {
       "id": "research",
       "name": "資料蒐集",
-      "description": "兩個 agent 各自交回（第一版沒有部門主管）；查不到就寫查不到，每項說法附來源",
+      "description": "需求資料蒐集與技術資料蒐集各自交回發查詢單的人；查不到就寫查不到，每項說法附來源",
       "agents": [
         {
           "id": "requirement-research",
@@ -650,7 +661,7 @@
     {
       "id": "design",
       "name": "設計",
-      "description": "UI/UX 設計師與互動設計師；案件需要畫面才派，各自做排程裡 role 是 ui-ux／interaction 的工作項目，產出可以點的網頁原型",
+      "description": "UI/UX 設計師與互動設計師；案件需要畫面才派，各自做排程裡 role 是 ui-ux／interaction 的工作項目，產出可以點的網頁原型與給前端沿用的樣式變數",
       "agents": [
         {
           "id": "ui-ux-designer",
@@ -700,7 +711,7 @@
     {
       "id": "development",
       "name": "開發",
-      "description": "資料庫、後端、前端工程師，加上需要時才派的優化工程師；照工作項目的角色派，依賴的工作項目合併進 main 才開工，每項在自己的 worktree（從當時的 main 開），自己先跑過測試再交出",
+      "description": "資料庫、後端、前端工程師，加上需要時才派的優化工程師；照工作項目的角色派，依賴的工作項目合併進 main 才開工，每項在自己的 worktree（從當時的 main 開），自己先跑過測試再交出；合併有衝突時由做那一項的工程師解",
       "agents": [
         {
           "id": "db-engineer",
@@ -715,7 +726,7 @@
           "id": "backend-engineer",
           "skill": "backend",
           "name": "後端工程師",
-          "role": "API、商業邏輯、權限，附單元測試",
+          "role": "API、商業邏輯、權限，照架構文件的介面實作，附單元測試",
           "prompt": "prompts/backend-engineer.md",
           "workRoles": ["backend"]
         },
@@ -723,7 +734,7 @@
           "id": "frontend-engineer",
           "skill": "frontend",
           "name": "前端工程師",
-          "role": "畫面、元件、串接 API，照設計稿做",
+          "role": "畫面、元件、串接 API，照設計稿與樣式變數做",
           "prompt": "prompts/frontend-engineer.md",
           "workRoles": ["frontend"]
         },
@@ -747,13 +758,13 @@
     {
       "id": "verification",
       "name": "驗證",
-      "description": "測試工程師（單元／整合測試）與畫面驗證員（瀏覽器操作＋截圖，案件有畫面才派）；過了交審查，不過退回做的人",
+      "description": "測試工程師（單元／整合測試）與畫面驗證員（瀏覽器操作＋截圖，案件有畫面才派）；每個工作項目過了交審查、不過退回做的人；所有工作項目合併後在 main 做整體驗收",
       "agents": [
         {
           "id": "test-engineer",
           "skill": "testing",
           "name": "測試工程師",
-          "role": "寫與跑單元、整合測試，驗證資料庫、後端與優化工作項目",
+          "role": "照完成條件自己想測試情況（邊界、錯的輸入）、寫與跑單元與整合測試，驗證資料庫、後端與優化工作項目",
           "prompt": "prompts/test-engineer.md",
           "toolProfile": "testing",
           "workRoles": ["test"],
@@ -763,7 +774,7 @@
           "id": "ui-verifier",
           "skill": "ui-verification",
           "name": "畫面驗證員",
-          "role": "用瀏覽器實際操作畫面、手機與電腦截圖、比對設計稿",
+          "role": "用瀏覽器實際操作畫面、手機與電腦截圖、比對設計稿，檢查主控台錯誤與基本的無障礙",
           "prompt": "prompts/ui-verifier.md",
           "workRoles": ["ui-verify"],
           "verifiesRoles": ["frontend", "ui-ux", "interaction"],
@@ -781,7 +792,7 @@
     {
       "id": "review",
       "name": "審查",
-      "description": "看程式寫法、架構、常見安全問題、測試夠不夠、技能有無危險指令；各關都過後由審查部門合併",
+      "description": "看程式有沒有照架構文件、寫法、常見安全問題、有沒有 commit 機密、測試夠不夠、改動有沒有超出範圍、技能有無危險指令；通過就由審查部門合併進 main",
       "agents": [
         {
           "id": "review-1",

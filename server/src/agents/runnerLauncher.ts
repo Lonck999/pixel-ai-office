@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import type { RunnerJob } from '@pixel-ai-office/shared'
 import type { ClaudeAuthMode } from '../config.ts'
@@ -19,6 +19,116 @@ export const SECRET_ENV_NAMES = [
 ] as const
 export const OAUTH_TOKEN_ENV = 'CLAUDE_CODE_OAUTH_TOKEN'
 
+/** 一次工作可以用的連接埠區段有幾個（PAO_PORT_COUNT） */
+export const RUN_PORT_COUNT = 20
+
+/**
+ * 給這次工作的環境變數（都不是機密）：PAO_RUN_ID（平台用它找這次工作留下的程序）、
+ * PAO_PORT_BASE／PAO_PORT_COUNT（這次工作可以用的連接埠區段）、PORT（= 區段的第一個）
+ */
+export function runEnv(job: RunnerJob): Record<string, string> {
+  const env: Record<string, string> = { PAO_RUN_ID: job.runId }
+  if (job.ports) {
+    env.PAO_PORT_BASE = String(job.ports.base)
+    env.PAO_PORT_COUNT = String(job.ports.count)
+    env.PORT = String(job.ports.base)
+  }
+  return env
+}
+
+/** 工作結束後清掉它留下的程序的結果 */
+export interface CleanupResult {
+  /** 被結束的程序數（不知道就 null） */
+  killed: number | null
+  /** 怎麼清的、或為什麼沒清（給紀錄看） */
+  note: string
+}
+
+/**
+ * 在公司容器裡找出環境變數有 PAO_RUN_ID=<這次工作> 的程序並結束（node -e 跑；容器裡一定有 node）。
+ * 子程序會繼承環境變數，所以 agent 用 Bash 啟動後忘了關的伺服器、背景程序（含 nohup／setsid 的）都找得到；
+ * 自己把環境變數清掉的程序找不到
+ */
+export const CONTAINER_CLEANUP_SCRIPT = [
+  "const fs=require('fs');const id='PAO_RUN_ID='+process.argv[1];let n=0;",
+  "for(const p of fs.readdirSync('/proc')){if(!/^[0-9]+$/.test(p)||Number(p)===process.pid)continue;",
+  "try{if(fs.readFileSync('/proc/'+p+'/environ','utf8').split('\\0').includes(id)){process.kill(Number(p),'SIGKILL');n++}}catch{}}",
+  'console.log(n)',
+].join('')
+
+/** netstat -ano 的輸出裡，在 [base, base+count) 這段連接埠上聽的程序（Windows；連接埠 → PID） */
+export function parseNetstatListeners(
+  out: string,
+  base: number,
+  count: number,
+): Map<number, number> {
+  const found = new Map<number, number>()
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^\s*TCP\s+\S*:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i.exec(line)
+    if (!m) continue
+    const port = Number(m[1])
+    const pid = Number(m[2])
+    if (port >= base && port < base + count && pid > 0) found.set(port, pid)
+  }
+  return found
+}
+
+/** 列出 Windows 上每個程序的「pid 父程序 pid 建立時間（UTC 毫秒）」，一行一個 */
+export const WINDOWS_PROCESS_TABLE_ARGS = [
+  '-NoProfile',
+  '-NonInteractive',
+  '-Command',
+  "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }",
+]
+
+export interface ProcessRow {
+  pid: number
+  ppid: number
+  createdAt: number
+}
+
+/** 解析 WINDOWS_PROCESS_TABLE_ARGS 的輸出；看不懂的行跳過 */
+export function parseProcessTable(out: string): ProcessRow[] {
+  const rows: ProcessRow[] = []
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line)
+    if (!m) continue
+    rows.push({ pid: Number(m[1]), ppid: Number(m[2]), createdAt: Number(m[3]) })
+  }
+  return rows
+}
+
+/**
+ * rootPid 開出來的所有程序（子、孫…），不含 rootPid 自己。
+ * 只算建立時間不早於 since 的程序：早於它的一定不是這次工作開的（父程序的 pid 被重複使用）。
+ */
+export function descendantPids(
+  rows: readonly ProcessRow[],
+  rootPid: number,
+  since: number,
+): Set<number> {
+  const out = new Set<number>()
+  const queue = [rootPid]
+  while (queue.length > 0) {
+    const parent = queue.pop()!
+    for (const r of rows) {
+      if (r.ppid !== parent || r.pid === rootPid || out.has(r.pid)) continue
+      if (r.createdAt < since) continue
+      out.add(r.pid)
+      queue.push(r.pid)
+    }
+  }
+  return out
+}
+
+function execText(bin: string, args: string[]): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(bin, args, { windowsHide: true, timeout: 20_000 }, (_err, stdout) =>
+      resolve(String(stdout ?? '')),
+    )
+  })
+}
+
 export interface LaunchSpec {
   job: RunnerJob
   companyId: string
@@ -36,6 +146,8 @@ export interface RunnerHandle {
   requestCancel(): void
   /** 強制結束 */
   kill(): Promise<void>
+  /** runner 結束後：把這次工作留下的程序（忘了關的伺服器等）結束掉。沒有實作 = 不清 */
+  cleanup?(): Promise<CleanupResult>
   /** 給紀錄看的啟動說明（不含任何機密） */
   readonly description: string
 }
@@ -52,6 +164,8 @@ export interface ExecArgsOptions {
   workdir: string
   /** true 時加上 `--env CLAUDE_CODE_OAUTH_TOKEN`（只有名稱，值由 docker 從自己的環境變數讀） */
   passOauthToken: boolean
+  /** 給這次工作的環境變數（不是機密：工作 id、連接埠區段）；名稱只能是 PAO_*／PORT，值只能是英數與連字號 */
+  env?: Record<string, string>
 }
 
 /** 產生 docker exec 參數（純函式；機密值絕不會出現在參數裡） */
@@ -62,6 +176,12 @@ export function buildExecArgs(o: ExecArgsOptions): string[] {
   if (!/^[a-z0-9-]{1,100}$/.test(o.runId)) throw new Error(`工作 id 格式不對：${o.runId}`)
   const args = ['exec', '-i', '--workdir', o.workdir]
   if (o.passOauthToken) args.push('--env', OAUTH_TOKEN_ENV)
+  for (const [k, v] of Object.entries(o.env ?? {})) {
+    if (!/^(PAO_[A-Z_]+|PORT)$/.test(k) || !/^[A-Za-z0-9-]{1,100}$/.test(v)) {
+      throw new Error(`工作的環境變數格式不對：${k}`)
+    }
+    args.push('--env', `${k}=${v}`)
+  }
   args.push(o.containerName, 'node', o.runnerPath, '--run-id', o.runId)
   return args
 }
@@ -126,6 +246,7 @@ export function wrapChild(
   job: RunnerJob,
   description: string,
   forceKill: () => Promise<void>,
+  cleanup?: () => Promise<CleanupResult>,
 ): RunnerHandle {
   child.stdout.setEncoding('utf8')
   child.stderr.setEncoding('utf8')
@@ -164,6 +285,7 @@ export function wrapChild(
       await forceKill().catch(() => undefined)
       child.kill('SIGKILL')
     },
+    ...(cleanup ? { cleanup } : {}),
   }
 }
 
@@ -201,6 +323,7 @@ export class DockerExecLauncher implements RunnerLauncher {
       runnerPath: this.o.runnerPath,
       workdir: containerWorkdir(this.o.workdir, spec.job.cwd),
       passOauthToken,
+      env: runEnv(spec.job),
     })
     const env = buildChildEnv(baseEnv, { passOauthToken })
     assertNoSecretsInArgs(args, baseEnv)
@@ -229,7 +352,22 @@ export class DockerExecLauncher implements RunnerLauncher {
         `--run-id ${spec.job.runId}`,
       ])
     }
-    return wrapChild(child, spec.job, description, forceKill)
+    // runner 結束後：容器裡環境變數帶著這次工作 id 的程序（agent 啟動後沒關的伺服器等）全部結束
+    const cleanup = async (): Promise<CleanupResult> => {
+      const r = await this.o.run(this.o.dockerBin, [
+        'exec',
+        spec.containerName,
+        'node',
+        '-e',
+        CONTAINER_CLEANUP_SCRIPT,
+        spec.job.runId,
+      ])
+      const n = Number.parseInt(r.stdout.trim(), 10)
+      return r.code === 0 && Number.isFinite(n)
+        ? { killed: n, note: `容器裡帶 PAO_RUN_ID=${spec.job.runId} 的程序結束了 ${n} 個` }
+        : { killed: null, note: `清不了（${(r.stderr || r.stdout).trim().slice(0, 200)}）` }
+    }
+    return wrapChild(child, spec.job, description, forceKill, cleanup)
   }
 }
 
@@ -252,8 +390,75 @@ export class LocalLauncher implements RunnerLauncher {
     if (spec.job.mode !== 'fake') throw new Error('主機上（local）只能跑 fake 模式')
     const node = this.o.nodeBin ?? process.execPath
     const args = [this.o.runnerPath, '--run-id', spec.job.runId]
-    const env = buildChildEnv(this.o.baseEnv ?? process.env, { passOauthToken: false })
-    const child = spawn(node, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-    return wrapChild(child, spec.job, `${node} ${args.join(' ')}`, async () => undefined)
+    const env = {
+      ...buildChildEnv(this.o.baseEnv ?? process.env, { passOauthToken: false }),
+      ...runEnv(spec.job),
+    }
+    const win = process.platform === 'win32'
+    const ports = spec.job.ports
+    // Windows：開始前先記下這段連接埠上原本就在聽的程序（不是這次工作開的，不能動）
+    const before =
+      win && ports
+        ? execText('netstat', ['-ano', '-p', 'TCP']).then((out) =>
+            parseNetstatListeners(out, ports.base, ports.count),
+          )
+        : Promise.resolve(new Map<number, number>())
+    // 其他系統：runner 自己一個程序群組，結束後整組結束
+    const startedAt = Date.now() - 2000
+    const child = spawn(node, args, {
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: !win,
+    })
+    const cleanup = async (): Promise<CleanupResult> => {
+      if (!win) {
+        if (child.pid === undefined) return { killed: null, note: 'runner 沒有啟動' }
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+          return { killed: null, note: `結束 runner 的程序群組（${child.pid}）` }
+        } catch {
+          return { killed: 0, note: '程序群組裡沒有留下的程序' }
+        }
+      }
+      if (!ports) return { killed: 0, note: '這次工作沒有連接埠區段，不清' }
+      const was = await before
+      const now = parseNetstatListeners(
+        await execText('netstat', ['-ano', '-p', 'TCP']),
+        ports.base,
+        ports.count,
+      )
+      // 只結束「這次 runner 開出來的程序」：光看連接埠會誤殺剛好在這段連接埠上聽的別人的程序
+      // （主機上跑的其他程式）。Windows 的程序結束後，子程序的 ParentProcessId 不會變，所以從 runner 的
+      // pid 往下找得到它留下的程序；建立時間早於 runner 的不算（pid 被重複使用）。
+      let mine: Set<number>
+      try {
+        mine =
+          child.pid === undefined
+            ? new Set<number>()
+            : descendantPids(
+                parseProcessTable(await execText('powershell', WINDOWS_PROCESS_TABLE_ARGS)),
+                child.pid,
+                startedAt,
+              )
+      } catch {
+        return { killed: 0, note: '讀不到程序清單，為了不誤殺別的程序，這次不清' }
+      }
+      const pids = new Set<number>()
+      let skipped = 0
+      for (const [port, pid] of now) {
+        if (was.get(port) === pid || pid === process.pid) continue
+        if (mine.has(pid)) pids.add(pid)
+        else skipped += 1
+      }
+      for (const pid of pids) await execText('taskkill', ['/F', '/T', '/PID', String(pid)])
+      return {
+        killed: pids.size,
+        note:
+          `連接埠 ${ports.base}～${ports.base + ports.count - 1} 上這次工作留下的程序結束了 ${pids.size} 個` +
+          (skipped > 0 ? `；另有 ${skipped} 個在這段連接埠上聽的程序不是這次工作開的，沒有動` : ''),
+      }
+    }
+    return wrapChild(child, spec.job, `${node} ${args.join(' ')}`, async () => undefined, cleanup)
   }
 }

@@ -17,6 +17,11 @@ import {
   optimizationKey,
   OPTIMIZATION_SCOPE_NAMES,
   checkScheduleRoles,
+  checkScheduleCoverage,
+  checkScheduleScaffold,
+  applyCommandsPatch,
+  dueAfterMinutesOf,
+  estimateMinutesOf,
   createCaseRequestSchema,
   parseDetails,
   skillDecisionRequestSchema,
@@ -56,6 +61,7 @@ import type {
   LateWorkItem,
   MismatchReport,
   PlatformEvent,
+  ProjectCommands,
   QuestionChoice,
   QuestionKind,
   Reassignment,
@@ -99,7 +105,7 @@ import type { DocumentStore } from '../library/documentStore.ts'
 import type { ResearchIndex } from '../library/researchIndex.ts'
 import { SkillLibraryError } from '../library/skillLibrary.ts'
 import type { SkillLibrary } from '../library/skillLibrary.ts'
-import type { CommitResult, TreeState, WorkspaceGitApi } from './workspaceGit.ts'
+import type { CommitResult, SyncResult, TreeState, WorkspaceGitApi } from './workspaceGit.ts'
 import { WORKSPACE_DOC_DIR } from '../library/documentStore.ts'
 import {
   changedDirtyPaths,
@@ -267,6 +273,8 @@ export class FlowEngine {
   /** #95：每個 worktree 最後一次有工作開始的順序（公司|路徑 → 順序） */
   private readonly worktreeUse = new Map<string, number>()
   private guardSeq = 0
+  /** 排程規劃師開工前、交出排程時，公司工作區是不是還沒有專案（案件 id → 要不要專案骨架） */
+  private readonly scaffoldNeeded = new Map<string, boolean>()
   /** #88：已經在時間軸記過「等依賴」的步驟（案件|步驟|在等的工作項目），不重複記 */
   private readonly depWaitNoted = new Set<string>()
   /** run id → 案件 id（工作紀錄、用量用；包含已經結束的工作） */
@@ -1273,6 +1281,8 @@ export class FlowEngine {
     const cfg = await this.cfgSafe(c.companyId)
     // #95：這次工作有沒有動到主線工作樹或別人的 worktree（有就先還原）
     const guard = await this.guardFinish(c, cfg, step, run)
+    // 審查在主線工作樹的合併卡在衝突：平台放棄那次合併、把 main 還原（審查自己不能 abort）
+    await this.abortStuckReviewMerge(c, cfg, step, run)
     if (step.status === 'cancelled') return
     if (!cfg) return
     this.resolveStuckQuestions(c, step)
@@ -1461,6 +1471,10 @@ export class FlowEngine {
         )
       }
     }
+    // 排程：檢查前先看公司工作區現在有沒有專案（要不要專案骨架）
+    if (d.formatId === 'schedule') await this.refreshScaffoldNeeded(c)
+    // 解合併衝突的工程師交出來了：合併要真的結束（沒有沒解的檔案、沒有衝突標記、commit 了）
+    if (await this.rejectUnresolvedMerge(c, cfg, step, run, d)) return
     // #92 優化工作項目：數據沒有改善，審查交 pass 也不算數，退回優化工程師（算一次退件）
     if (this.rejectNotImproved(c, cfg, step, run, d)) return
     // 審查通過：平台確認工作分支真的合併進 main，沒有就退回審查重做（算一次退件）
@@ -1516,6 +1530,13 @@ export class FlowEngine {
       return false
     }
     if (!flow || node?.type !== 'department') return false
+    // 審查沒合併成功：先把 main 併進工作分支看看——有衝突交給工程師解、main 有新的程式就重新驗證
+    if (
+      check.kind === 'not-merged' &&
+      (await this.syncWithMain(c, cfg, flow, node, step, item, 'after-review'))
+    ) {
+      return true
+    }
     const branch = item.worktree.branch
     // 工作分支根本沒有新提交：審查合併不了，退回開發（審查的退件邊）把改動 commit 上去
     const rejectEdge = outEdges(flow, node.id, 'reject')[0]
@@ -1524,7 +1545,7 @@ export class FlowEngine {
     const target = toDev && devNode?.type === 'department' ? devNode : node
     const reason = toDev
       ? `審查交了「通過」，但${check.reason}。開發要在 ${this.o.git.pathOf(item.worktree.path)} 把改動 commit 到 ${branch}，再交給驗證、審查`
-      : `審查交了「通過」，但${check.reason}。請在主線工作樹（${this.o.git.pathOf(null)}，一直在 main 上）執行 git merge --no-ff ${branch}，再交一次；合併有衝突就 decision=reject 退回開發`
+      : `審查交了「通過」，但${check.reason}。請在主線工作樹（${this.o.git.pathOf(null)}，一直在 main 上）執行 git merge --no-ff ${branch}，再交一次；合併出現衝突就不要自己解，照常交出（details.merge.merged 寫 false），平台會交給做這個工作項目的工程師處理`
     const h = this.addHandoff(c, {
       kind: 'reject',
       from: PLATFORM,
@@ -1713,6 +1734,494 @@ export class FlowEngine {
         }),
       )
       .catch(() => undefined)
+  }
+
+  /* ───────── 合併衝突：平台把 main 併進工作分支，有衝突交給做這一項的工程師解 ───────── */
+
+  /** 審查那一步結束時，主線工作樹還有沒結束的合併（衝突）：平台放棄那次合併，main 回到合併前 */
+  private async abortStuckReviewMerge(
+    c: FlowCase,
+    cfg: FlowCompanyConfig | null,
+    step: FlowStep,
+    run: AgentRun,
+  ): Promise<void> {
+    const git = this.o.git
+    if (!cfg || !git?.mergeInProgress || !git.abortMerge) return
+    const dept = findDepartment(cfg.departments, step.departmentId)
+    if (!this.mergeTarget(c, dept, step)) return
+    // 還有別的審查正在主線工作樹合併：那個合併不是這一步的，不動
+    for (const other of this.cases.values()) {
+      if (other.companyId !== c.companyId) continue
+      for (const x of other.steps) {
+        if (x === step || x.status !== 'dispatched' || !x.currentRunId) continue
+        if (this.mergeTarget(other, findDepartment(cfg.departments, x.departmentId), x)) return
+      }
+    }
+    const left = await git.mergeInProgress(c.companyId, null).catch(() => null)
+    if (left === null) return
+    const err = await git.abortMerge(c.companyId, null).catch((e: unknown) => String(e))
+    this.note(
+      c,
+      'merge.aborted',
+      err
+        ? `審查在主線工作樹的合併沒有結束（${left.length} 個檔案有衝突），平台放棄合併失敗：${err}，請手動檢查 main`
+        : `審查在主線工作樹的合併有衝突（${left.slice(0, 10).join('、') || '沒有列出檔案'}）：平台放棄那次合併，main 回到合併前`,
+      { stepId: step.id, runId: run.id },
+    )
+    this.touch(c)
+  }
+
+  /**
+   * 審查前（派出審查之前）與審查交出通過但沒合併時：平台在工作項目的 worktree 把 main 併進工作分支。
+   * - 已經是最新的：照常（回 false）
+   * - 併進去了、沒有衝突：main 新的部分有動到程式 → 回到驗證在更新後的分支再驗一次（回 true）；只動文件就照常
+   * - 有衝突：合併留在 worktree 裡，開「解決合併衝突」的工作單給做這一項的工程師（回 true）；不算退件
+   */
+  private async syncWithMain(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    node: DepartmentNode,
+    s: FlowStep,
+    item: WorkItem,
+    when: 'before-review' | 'after-review',
+  ): Promise<boolean> {
+    const git = this.o.git
+    const wt = item.worktree
+    if (!git?.updateFromMain || !wt || wt.status !== 'active') return false
+    let r: SyncResult
+    try {
+      r = await git.updateFromMain(c.companyId, wt)
+    } catch (err) {
+      r = { kind: 'error', error: String(err) }
+    }
+    // 平台動了這個 worktree：別的工作結束時的檢查不要把它當成被那次工作動到
+    this.worktreeUse.set(`${c.companyId}|${wt.path}`, ++this.guardSeq)
+    if (r.kind === 'up-to-date') return false
+    if (r.kind === 'error') {
+      this.note(
+        c,
+        'merge.sync-failed',
+        `平台沒辦法把 main 併進工作項目「${item.title}」的分支 ${wt.branch}：${r.error}（照常交給審查）`,
+        { stepId: s.id },
+      )
+      return false
+    }
+    if (r.kind === 'merged') {
+      item.syncedMain = r.commit
+      item.updatedAt = this.iso()
+      this.note(
+        c,
+        'merge.synced',
+        `平台把 main 的最新進度併進工作項目「${item.title}」的分支 ${wt.branch}（${r.commit.slice(0, 7)}，沒有衝突；main 那邊改了 ${r.files.length} 個檔案${r.codeChanged ? '' : '，都是文件與驗證結果，不用重新驗證'}）`,
+        { stepId: s.id },
+      )
+      if (!r.codeChanged) return false
+      return this.reverifyAfterSync(c, cfg, flow, node, s, item, r.files, when)
+    }
+    return await this.startConflictResolution(c, cfg, flow, node, s, item, r, when)
+  }
+
+  /** main 併進來之後程式變了：這個工作項目回到驗證，在更新後的分支再驗一次，過了再審查 */
+  private reverifyAfterSync(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    node: DepartmentNode,
+    s: FlowStep,
+    item: WorkItem,
+    files: string[],
+    when: 'before-review' | 'after-review',
+  ): boolean {
+    const edge = flow.edges.find(
+      (e) =>
+        e.kind === 'handoff' && e.to === node.id && findNode(flow, e.from)?.type === 'department',
+    )
+    const vNode = edge ? findNode(flow, edge.from) : undefined
+    if (vNode?.type !== 'department' || vNode.workItems === 'split') return false
+    const branch = item.worktree?.branch ?? ''
+    const h = this.addHandoff(c, {
+      kind: 'handoff',
+      from: PLATFORM,
+      to: this.nodeParty(vNode),
+      decision: 'pass',
+      done: `平台把 main 的最新進度併進 ${branch}（沒有衝突）。上次驗證之後這個分支的程式變了，請在更新後的分支重新驗證一次：跑全部測試、照完成條件再測。過了才交給審查合併`,
+      notes: '這不是退件：別的工作項目先合併進 main 了，所以要在合起來之後的程式上再確認一次',
+      sections: [
+        {
+          title: 'main 那邊改了的檔案',
+          body: files.slice(0, 50).join('\n') || '（沒有列出）',
+        },
+      ],
+      workItemId: item.id,
+    })
+    const last = c.steps
+      .filter((x) => x.workItemId === item.id && x.nodeId === vNode.id && x.agentId)
+      .at(-1)
+    s.status = when === 'before-review' ? 'cancelled' : 'done'
+    s.updatedAt = this.iso()
+    this.createStep(c, {
+      kind: 'main',
+      flowId: flow.id,
+      node: vNode,
+      workItemId: item.id,
+      agentId: last?.agentId ?? null,
+      inputHandoffIds: [h.id],
+    })
+    this.note(
+      c,
+      'merge.reverify',
+      `工作項目「${item.title}」的分支併進了 main 新的程式，回到「${this.deptName(cfg, vNode.department)}」再驗一次，過了再審查`,
+      { handoffId: h.id, stepId: s.id },
+    )
+    this.touch(c)
+    return true
+  }
+
+  /** 併 main 有衝突：開「解決合併衝突」的工作單給做這個工作項目的工程師（不算退件） */
+  private async startConflictResolution(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    node: DepartmentNode,
+    s: FlowStep,
+    item: WorkItem,
+    r: Extract<SyncResult, { kind: 'conflict' }>,
+    when: 'before-review' | 'after-review',
+  ): Promise<boolean> {
+    const git = this.o.git
+    const wt = item.worktree
+    const edge = outEdges(flow, node.id, 'reject')[0]
+    const devNode = edge ? findNode(flow, edge.to) : undefined
+    if (!git || !wt || devNode?.type !== 'department') return false
+    // main 那一邊：已經合併、也改到這些檔案的工作項目
+    const others: WorkItem[] = []
+    if (git.changedFiles && r.files.length > 0) {
+      const mine = new Set(r.files)
+      for (const other of this.cases.values()) {
+        if (other.companyId !== c.companyId) continue
+        for (const w of other.workItems) {
+          if (w.id === item.id && other.id === c.id) continue
+          if (w.status === 'cancelled' || !w.worktree?.base) continue
+          // 看 git（分支已經在 main 上），不看工作項目的狀態：審查剛合併、平台還沒處理到它的交付時也算
+          const merged = git.isAncestor
+            ? await git.isAncestor(c.companyId, w.worktree.branch, 'main').catch(() => false)
+            : w.status === 'done'
+          if (!merged) continue
+          const files = await git
+            .changedFiles(c.companyId, w.worktree.base, w.worktree.branch)
+            .catch(() => [] as string[])
+          if (files.some((f) => mine.has(f))) others.push(w)
+        }
+      }
+    }
+    item.mergeConflict = {
+      files: r.files.slice(0, 500),
+      withWorkItemIds: others.map((w) => w.id).slice(0, 50),
+      at: this.iso(),
+    }
+    item.updatedAt = this.iso()
+    const path = git.pathOf(wt.path)
+    const fileList =
+      r.files.length > 0
+        ? r.files.map((f) => `- ${f}`).join('\n')
+        : '（都解了但合併還沒 commit：git status 看一下，再 git commit）'
+    const h = this.addHandoff(c, {
+      kind: 'work-order',
+      from: PLATFORM,
+      to: this.nodeParty(devNode),
+      done: `工作單：解決合併衝突（${item.title}）`,
+      notes: '這不是退件：別的工作項目先合併進 main，跟你這一項改到同樣的地方。解完照常驗證、審查',
+      sections: [
+        {
+          title: '做什麼',
+          body: `平台把 main 的最新進度併進你的工作分支 ${wt.branch}（${path}）時有衝突。合併還在進行中，衝突標記（<<<<<<<、=======、>>>>>>>）留在檔案裡，請在這個 worktree 把衝突解掉`,
+        },
+        { title: '衝突的檔案', body: fileList },
+        {
+          title: '兩邊的工作項目',
+          body: [
+            `你這一邊：${item.id}「${item.title}」（做完：${item.doneWhen || '照工作單'}）`,
+            others.length > 0
+              ? `main 那一邊（已經合併、也改到這些檔案）：${others.map((w) => `${w.id}「${w.title}」（做完：${w.doneWhen || '照工作單'}）`).join('；')}`
+              : 'main 那一邊：平台找不到是哪個工作項目，用 git log main -- <檔案> 看是誰改的',
+          ].join('\n'),
+        },
+        {
+          title: '怎麼解',
+          body: [
+            '1. 打開每個衝突的檔案，把兩邊的內容整理成**兩邊的功能都保留**的版本（對照兩邊的完成條件；不要整段丟掉別人的改動），拿掉衝突標記。',
+            '2. 每個檔案解完就 git add <檔案>。',
+            '3. 全部解完後 git commit（這個 commit 會結束合併）。',
+            '4. 跑全部測試，都過才交出（交付照常是程式改動說明）。',
+            '不能用 git merge、git rebase、git merge --abort、git reset --hard（平台會擋）；真的解不了就 decision=question 說明卡在哪',
+          ].join('\n'),
+        },
+        {
+          title: '什麼時候算做完',
+          body: '檔案裡沒有衝突標記、合併已經 commit、全部測試通過',
+        },
+      ],
+      workItemId: item.id,
+    })
+    const lastDev = c.steps
+      .filter((x) => x.workItemId === item.id && x.nodeId === devNode.id && x.agentId)
+      .at(-1)
+    s.status = when === 'before-review' ? 'cancelled' : 'done'
+    s.updatedAt = this.iso()
+    this.createStep(c, {
+      kind: 'main',
+      flowId: flow.id,
+      node: devNode,
+      workItemId: item.id,
+      agentId: lastDev?.agentId ?? null,
+      inputHandoffIds: [h.id],
+    })
+    this.note(
+      c,
+      'merge.conflict',
+      `平台把 main 併進工作項目「${item.title}」的分支 ${wt.branch} 時有衝突（${r.files.slice(0, 10).join('、') || '合併還沒 commit'}）${others.length > 0 ? `，跟已經合併的 ${others.map((w) => `「${w.title}」`).join('、')}改到同樣的地方` : ''}：交給做這一項的工程師解，解完照常驗證、審查（不算退件）`,
+      { handoffId: h.id, stepId: s.id },
+    )
+    this.touch(c)
+    return true
+  }
+
+  /** 解合併衝突的工程師交出通過：合併要真的結束了才往下走；沒有就退回同一個人（算一次退件） */
+  private async rejectUnresolvedMerge(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): Promise<boolean> {
+    if (d.decision !== 'pass' || step.kind !== 'main' || !step.workItemId) return false
+    const item = c.workItems.find((w) => w.id === step.workItemId)
+    const git = this.o.git
+    if (!item?.mergeConflict || !item.worktree || !git?.mergeInProgress) return false
+    const dept = findDepartment(cfg.departments, step.departmentId)
+    if (!dept || !this.usesWorktree(dept, step)) return false
+    const path = item.worktree.path
+    const left = await git.mergeInProgress(c.companyId, path).catch(() => null)
+    const marks =
+      left === null && git.conflictMarkers
+        ? await git
+            .conflictMarkers(c.companyId, path, item.mergeConflict.files)
+            .catch(() => [] as string[])
+        : []
+    if (left === null && marks.length === 0) {
+      item.mergeConflict = null
+      item.updatedAt = this.iso()
+      this.note(
+        c,
+        'merge.conflict-resolved',
+        `工作項目「${item.title}」的合併衝突解完了（合併已經 commit），照常驗證、審查`,
+        { stepId: step.id, runId: run.id },
+      )
+      return false
+    }
+    const flow = step.flowId ? findFlow(cfg.flows, step.flowId) : undefined
+    const node = flow && step.nodeId ? findNode(flow, step.nodeId) : undefined
+    if (!flow || node?.type !== 'department') return false
+    const reason =
+      left !== null
+        ? left.length > 0
+          ? `平台檢查：合併還沒結束，這些檔案的衝突還沒解（解完要 git add）：${left.slice(0, 20).join('、')}`
+          : '平台檢查：衝突都 git add 了，但合併還沒 commit（在 worktree 裡 git commit 結束合併）'
+        : `平台檢查：這些檔案 commit 進去了，但裡面還留著衝突標記（<<<<<<<／>>>>>>>）：${marks.slice(0, 20).join('、')}`
+    const h = this.addHandoff(c, {
+      kind: 'reject',
+      from: PLATFORM,
+      to: this.stepParty(step),
+      decision: 'reject',
+      done: '平台檢查合併衝突有沒有解完：沒有',
+      rejectReason: reason,
+      workItemId: item.id,
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    step.status = 'done'
+    const again = this.sendBack(c, cfg, flow, node, item.id, h, reason)
+    again.inputHandoffIds = [
+      ...step.inputHandoffIds.filter((id) => id !== h.id),
+      ...again.inputHandoffIds,
+    ]
+    return true
+  }
+
+  /* ───────── 專案骨架、驗收條件、專案的指令 ───────── */
+
+  /** 公司工作區現在是不是還沒有專案（排程要不要專案骨架）；沒有 git 就不要求 */
+  private async refreshScaffoldNeeded(c: FlowCase): Promise<boolean> {
+    const git = this.o.git
+    let needed = false
+    if (git?.hasProject) {
+      try {
+        needed = !(await git.hasProject(c.companyId))
+      } catch {
+        needed = false
+      }
+    }
+    this.scaffoldNeeded.set(c.id, needed)
+    return needed
+  }
+
+  /** 這個角色的工作項目要不要用到專案（寫程式、測試、優化要；只交設計稿的不用） */
+  private roleNeedsProject(cfg: FlowCompanyConfig, role: string | null | undefined): boolean {
+    if (!role) return true
+    const who = roleCandidates(cfg.departments, role, true)
+    if (who.length === 0) return true
+    return who.some((x) => {
+      const dept = findDepartment(cfg.departments, x.departmentId)
+      return !dept || agentFormatId(dept, x.agent) !== 'design-spec'
+    })
+  }
+
+  /** 平台檢查排程：專案骨架、驗收條件有沒有都排到 */
+  private scheduleGapProblems(c: FlowCase, cfg: FlowCompanyConfig, d: Deliverable): string[] {
+    const crit = this.acceptanceCriteria(c)
+    return [
+      ...checkScheduleScaffold(d.workItems, {
+        required: this.scaffoldNeeded.get(c.id) ?? false,
+        needsProject: (w) => this.roleNeedsProject(cfg, w.role),
+      }),
+      ...(crit.version === null
+        ? []
+        : checkScheduleCoverage(
+            d.workItems,
+            crit.criteria,
+            (w) => !!w.role && !c.needsUi && roleNeedsUi(cfg.departments, w.role),
+          )),
+    ]
+  }
+
+  /** 架構師與排程規劃師的工作內容：驗收條件的編號；排程另外寫要不要專案骨架、估計時間的單位 */
+  private planningSection(c: FlowCase, formatId: string): string[] {
+    if (formatId !== 'architecture-doc' && formatId !== 'schedule') return []
+    const crit = this.acceptanceCriteria(c)
+    const out: string[] = []
+    if (crit.version !== null) {
+      out.push(
+        [
+          `## 驗收條件（平台照需求文件 v${crit.version} 編號）`,
+          ...crit.criteria.map((x) => `- \`${x.id}\`：${x.text}`),
+          formatId === 'schedule'
+            ? '每一項都要寫在至少一個工作項目的 `covers`（只能用上面的編號；會被略過的設計、畫面驗證工作項目不算）。少一項平台會退回請你重排。'
+            : '每一項由哪些模組完成，寫在 `details.criteriaModules`（criterion 用上面的編號）。',
+        ].join('\n'),
+      )
+    }
+    if (formatId === 'schedule') {
+      const needed = this.scaffoldNeeded.get(c.id) ?? false
+      out.push(
+        [
+          '## 專案骨架與估計時間',
+          needed
+            ? '- 公司工作區**還沒有專案**：排程要有**剛好一個** `scaffold: true` 的工作項目（套件設定與安裝／測試／建置／啟動指令、測試工具、資料夾配置照架構文件、.gitignore、README），交給寫程式的角色；其他開發、測試、優化的工作項目都要直接或間接依賴它（`dependsOn`）。沒有平台會退回。'
+            : '- 公司工作區已經有專案：不用排專案骨架（不要寫 `scaffold: true`）。',
+          '- 估計時間用**分鐘**（`estimateMinutes`、`dueAfterMinutes`、`details.totalEstimateMinutes`）：做事的是 agent，一個工作項目大約是一次幾分鐘的工作，加上驗證與審查。',
+        ].join('\n'),
+      )
+    }
+    return out
+  }
+
+  /** 案件目前的專案指令：架構文件定的，被已經合併（或這個工作項目自己）的程式改動說明更新 */
+  private currentCommands(
+    c: FlowCase,
+    forItemId: string | null,
+  ): {
+    commands: ProjectCommands | null
+    howToRun: { start: string; env: string; seed: string } | null
+  } {
+    const arch = c.handoffs.find((h) => h.id === c.approvedPlanHandoffId)
+    const a = arch ? parseDetails('architecture-doc', arch.details) : null
+    let commands: ProjectCommands | null = a?.commands ?? null
+    let howToRun: { start: string; env: string; seed: string } | null = null
+    for (const h of c.handoffs) {
+      if (h.kind !== 'handoff' || h.formatId !== 'change-note' || !h.workItemId) continue
+      const w = c.workItems.find((x) => x.id === h.workItemId)
+      if (!w || (w.status !== 'done' && w.id !== forItemId)) continue
+      const d = parseDetails('change-note', h.details)
+      if (!d) continue
+      commands = applyCommandsPatch(commands, d.commandsChanged)
+      if (d.howToRun) howToRun = d.howToRun
+    }
+    return { commands, howToRun }
+  }
+
+  /** 工作內容裡的「專案的指令」：做工作項目的人、驗證、審查、整體驗收、最終文件都會看到 */
+  private commandsSection(c: FlowCase, s: FlowStep): string[] {
+    const onItem = s.kind === 'main' && !!s.workItemId
+    if (!onItem && s.kind !== 'acceptance' && !this.isFinalDocs(s)) return []
+    const item = s.workItemId ? c.workItems.find((w) => w.id === s.workItemId) : undefined
+    const { commands, howToRun } = this.currentCommands(c, s.workItemId)
+    if (!commands && !howToRun && !item?.scaffold) return []
+    const lines = ['## 專案的指令（平台整理的目前版本）']
+    if (commands) {
+      lines.push(
+        `- 安裝：\`${commands.install}\``,
+        `- 測試：\`${commands.test}\``,
+        `- 建置：${commands.build ? `\`${commands.build}\`` : '（沒有）'}`,
+        `- 啟動：${commands.start ? `\`${commands.start}\`` : '（沒有要啟動的服務）'}`,
+        `- 連接埠怎麼決定：${commands.port || '（沒寫）'}`,
+      )
+    } else {
+      lines.push('- 架構文件沒有寫指令。')
+    }
+    if (howToRun) {
+      lines.push(
+        `- 最近一次改動說明寫的啟動方式：\`${howToRun.start}\`${howToRun.env ? `；環境：${howToRun.env}` : ''}${howToRun.seed ? `；測試資料：${howToRun.seed}` : ''}`,
+      )
+    }
+    lines.push(
+      item?.scaffold
+        ? '- 你做的是**專案骨架**：把上面的指令真的建起來，實際的指令寫在 `details.commandsChanged`（至少 install、test；有的話 build、start、port）。沒寫平台會退回。'
+        : '- 照這些指令做。指令跑不起來、或跟實際不一樣：工程師改好後寫在 `details.commandsChanged`／`details.howToRun`，其他人寫在交付的 notes 或退件原因。',
+    )
+    return [lines.join('\n')]
+  }
+
+  /** 專案骨架的程式改動說明一定要附指令（至少 install、test）：沒有就退回同一個人（算一次退件） */
+  private checkScaffoldReport(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+    flow: FlowConfig | undefined,
+    node: FlowNode | undefined,
+  ): boolean {
+    if (d.formatId !== 'change-note' || d.decision !== 'pass') return false
+    const item = c.workItems.find((w) => w.id === step.workItemId)
+    if (!item?.scaffold || !flow || node?.type !== 'department') return false
+    const details = parseDetails('change-note', d.details)
+    if (details && applyCommandsPatch(null, details.commandsChanged)) return false
+    const reason =
+      '平台檢查專案骨架的交付不合格：details.commandsChanged 要寫專案實際的指令（至少 install、test；有的話 build、start，以及 port 怎麼決定），後面的工程師、驗證與文件都照這份指令做'
+    const h = this.addHandoff(c, {
+      kind: 'reject',
+      from: PLATFORM,
+      to: this.nodeParty(node),
+      decision: 'reject',
+      done: '平台檢查專案骨架有沒有附專案的指令：沒有',
+      rejectReason: reason,
+      workItemId: item.id,
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    step.status = 'done'
+    this.note(c, 'scaffold.commands-missing', `工作項目「${item.title}」${reason}`, {
+      stepId: step.id,
+      runId: run.id,
+      handoffId: h.id,
+    })
+    const again = this.sendBack(c, cfg, flow, node, item.id, h, reason)
+    again.inputHandoffIds = [
+      ...step.inputHandoffIds.filter((id) => id !== h.id),
+      ...again.inputHandoffIds,
+    ]
+    return true
   }
 
   /* ───────── #95 工程師只能改自己的 worktree：平台在工作前後比對主線工作樹 ───────── */
@@ -2059,7 +2568,7 @@ export class FlowEngine {
           '## 要合併的工作分支',
           `- 工作項目 ${item.id} 的分支是 \`${b}\`；開發與驗證在 \`${git.pathOf(item.worktree.path)}\` 做（那裡的檔案可以讀）。看改動：\`git diff main...${b}\`、\`git log main..${b}\`。`,
           `- 你的工作目錄 \`${git.pathOf(null)}\` 是主線工作樹，**一直停在 main**，不用也不要切分支。沒有「一定要改」：直接 \`git merge --no-ff ${b} -m "合併：${item.title.replace(/"/g, '')}"\`，再 \`git rev-parse HEAD\`，寫在 details.merge（merged=true、commit）。`,
-          `- **平台會檢查**：decision=pass 時 ${b} 一定要已經在 main 上（git merge-base --is-ancestor），沒合併會被退回重做。合併有衝突就不要自己解，decision=reject 退回開發。`,
+          `- **平台會檢查**：decision=pass 時 ${b} 一定要已經在 main 上（git merge-base --is-ancestor），沒合併會被退回重做。平台派給你之前已經把 main 併進這個分支，照理不會有衝突；真的出現衝突就**不要自己解、也不要再試**，照常交出審查意見、details.merge.merged 寫 false、notes 寫合併有衝突，平台會把 main 還原、交給做這個工作項目的工程師處理。`,
         ].join('\n'),
       ]
     }
@@ -2209,6 +2718,8 @@ export class FlowEngine {
     if (step.kind === 'main' && step.workItemId) {
       // #92：優化工程師的報告沒附優化前後數據 → 平台退回（算一次退件）；有的話記在工作項目上
       if (this.checkOptimizerReport(c, cfg, step, run, d, flow, node)) return
+      // 專案骨架的交付沒附專案的指令 → 平台退回（算一次退件）
+      if (this.checkScaffoldReport(c, cfg, step, run, d, flow, node)) return
       // #92：驗證、審查提出的優化需求 → 開工作項目給優化工程師（同樣的目標只開一次）
       this.onOptimizationRequests(c, cfg, step, run, d)
     }
@@ -3821,6 +4332,7 @@ export class FlowEngine {
       const problems = [
         ...checkDeliverableDetails(d).map((i) => i.message),
         ...checkScheduleRoles(d.workItems, knownWorkRoles(cfg.departments)),
+        ...this.scheduleGapProblems(c, cfg, d),
       ]
       if (problems.length > 0) {
         const reason = `平台檢查排程不合格：${problems.join('；')}`
@@ -3829,7 +4341,7 @@ export class FlowEngine {
           from: PLATFORM,
           to: this.nodeParty(node),
           decision: 'reject',
-          done: '平台檢查排程的工作項目角色，不合格',
+          done: '平台檢查排程（角色、專案骨架、驗收條件），不合格',
           rejectReason: reason,
           runId: run.id,
           attachments: [this.runAttachment(run)],
@@ -4017,10 +4529,12 @@ export class FlowEngine {
       item.dependsOn = (spec.dependsOn ?? []).map((x) => idMap.get(x) ?? x)
       item.priority = spec.priority ?? null
       item.estimateHours = spec.estimateHours ?? null
+      item.estimateMinutes = estimateMinutesOf(spec) ?? null
+      item.scaffold = spec.scaffold === true
+      item.covers = [...(spec.covers ?? [])]
+      const dueMin = dueAfterMinutesOf(spec)
       item.dueAt =
-        spec.dueAfterHours !== undefined && schedule
-          ? new Date(start + spec.dueAfterHours * 3_600_000).toISOString()
-          : null
+        dueMin !== undefined && schedule ? new Date(start + dueMin * 60_000).toISOString() : null
       // #92 排程排的優化工作項目：記下目標與範圍（去重、驗證人選、提示用）
       if (item.role === OPTIMIZATION_ROLE) {
         const target = spec.optimization?.target ?? spec.title
@@ -4108,7 +4622,16 @@ export class FlowEngine {
 
   /** 工作單裡的排程資訊（#88）：依賴、優先程度、預計完成時間 */
   private scheduleSections(c: FlowCase, item: WorkItem): Array<{ title: string; body: string }> {
-    if (!item.role && item.dependsOn.length === 0 && !item.priority && !item.dueAt) return []
+    if (
+      !item.role &&
+      item.dependsOn.length === 0 &&
+      !item.priority &&
+      !item.dueAt &&
+      !item.scaffold &&
+      item.covers.length === 0
+    )
+      return []
+    const crit = item.covers.length > 0 ? this.acceptanceCriteria(c).criteria : []
     const deps = item.dependsOn.map((id) => {
       const w = c.workItems.find((x) => x.id === id)
       return w ? `${id}「${w.title}」` : id
@@ -4121,8 +4644,26 @@ export class FlowEngine {
       },
       {
         title: '優先程度與預計完成',
-        body: `${item.priority ? pri[item.priority] : '未定'}；估計 ${item.estimateHours ?? '?'} 小時；預計 ${item.dueAt ?? '（沒有）'} 前完成`,
+        body: `${item.priority ? pri[item.priority] : '未定'}；估計 ${item.estimateMinutes ?? '?'} 分鐘；預計 ${item.dueAt ?? '（沒有）'} 前完成`,
       },
+      ...(item.covers.length > 0
+        ? [
+            {
+              title: '這一項要完成的驗收條件',
+              body: item.covers
+                .map((id) => `${id}：${crit.find((x) => x.id === id)?.text ?? '（見需求文件）'}`)
+                .join('\n'),
+            },
+          ]
+        : []),
+      ...(item.scaffold
+        ? [
+            {
+              title: '專案骨架',
+              body: '這一項是專案骨架：套件設定與安裝／測試／建置／啟動指令、測試工具（至少一個會過的測試）、照架構文件的資料夾配置、.gitignore、README。其他工作項目都等它合併才開工。實際的指令寫在 details.commandsChanged',
+            },
+          ]
+        : []),
     ]
   }
 
@@ -5191,7 +5732,7 @@ export class FlowEngine {
     const others = r.verifiers.filter((v) => v.agentId !== s.agentId)
     return [
       [
-        `## 整體驗收（第 ${r.round} 輪，#94）`,
+        `## 整體驗收（第 ${r.round} 輪）`,
         `- 你的工作目錄是主線工作樹 \`${this.o.git?.pathOf(null) ?? '/workspace'}\`（main，所有工作項目都合併了）。**不要改程式、不要 commit、不要切分支**；只能寫 \`verification/\` 底下（報告、腳本、截圖），交出後平台會 commit 進 main。寫到別的地方平台會還原並退回這次交付。`,
         '- 先跑**完整**的測試（專案的測試指令，例如 `npm test`）與建置（有的話），指令與結果寫在 `details.fullTest`（與 `details.build`）。',
         '- 下面每一個驗收條件都要在 `details.criteria` **出現剛好一次**（`id` 用下面的編號、`text` 照抄），`result` 只能是 `pass`／`fail`／`not-verifiable`；`howVerified` 寫怎麼驗的、`evidence` 寫證據。少一項、多一項、重複，平台都會退回請你重交。',
@@ -5510,6 +6051,7 @@ export class FlowEngine {
         'acceptance',
       )
       item.role = role || null
+      item.covers = list.map((x) => x.id)
       round.fixWorkItemIds.push(item.id)
       const wo = this.addHandoff(c, {
         kind: 'work-order',
@@ -5632,10 +6174,17 @@ export class FlowEngine {
       if (!cfg || cfg.company.status === 'archived') continue
       // #96：等「文件對不上」處理完的最終交接文件，處理完了就繼續
       if (waitingDocs) this.resumeFinalDocs(c, cfg)
-      const pending = c.steps.filter((s) => s.status === 'pending')
-      for (const s of pending) {
-        if (c.status === 'closed' && s.kind !== 'copy') continue
-        await this.dispatch(c, cfg, s)
+      // 派的過程中可能再開新的步驟（審查前平台併 main → 重新驗證、解衝突）：一起派出去
+      const tried = new Set<string>()
+      for (;;) {
+        const pending = c.steps.filter((s) => s.status === 'pending' && !tried.has(s.id))
+        if (pending.length === 0) break
+        for (const s of pending) {
+          tried.add(s.id)
+          if (s.status !== 'pending') continue
+          if (c.status === 'closed' && s.kind !== 'copy') continue
+          await this.dispatch(c, cfg, s)
+        }
       }
     }
   }
@@ -5691,6 +6240,13 @@ export class FlowEngine {
     const key = keyOf(agentId)
     // 同一個 agent 一次只做一件；它還在忙就等下一次
     if (this.o.manager.hasActiveRun(key)) return
+    // 審查前：平台先把 main 併進工作分支（有衝突交給工程師解、main 有新的程式就重新驗證）
+    if (flow && node?.type === 'department') {
+      const target = this.mergeTarget(c, dept, s)
+      if (target && (await this.syncWithMain(c, cfg, flow, node, s, target, 'before-review'))) {
+        return
+      }
+    }
     // 開發工作項目：在它自己的 git worktree 做（平台先建好）
     const workdir = await this.prepareWorkdir(c, cfg, dept, s)
     if (workdir === false) return
@@ -5701,6 +6257,7 @@ export class FlowEngine {
       cfg.departments.deliverableFormats.find((f) => f.id === formatId) ??
       (s.kind === 'acceptance' ? ACCEPTANCE_FORMAT_FALLBACK : undefined)
     const task = this.taskText(c, cfg, s, node)
+    if (formatId === 'schedule') await this.refreshScaffoldNeeded(c)
     const prompt = buildPrompt({
       c,
       step: s,
@@ -5714,6 +6271,8 @@ export class FlowEngine {
       canContactUser: dept.permissions.canContactUser,
       extraSections: [
         ...this.worktreeSection(c, dept, s, workdir),
+        ...this.planningSection(c, formatId),
+        ...this.commandsSection(c, s),
         ...this.acceptanceSection(c, cfg, s),
         ...this.optimizationSection(c, dept, agent, s),
         ...this.librarySections(c, dept),
@@ -5728,7 +6287,7 @@ export class FlowEngine {
     }
     let countKey: string | null = null
     if (c.mode === 'fake') {
-      const f = this.fakeFor(c, s, dept, format, flow, node, agentId, workdir)
+      const f = this.fakeFor(c, cfg, s, dept, format, flow, node, agentId, workdir)
       body.fake = f.fake
       countKey = f.countKey
     }
@@ -6002,6 +6561,7 @@ export class FlowEngine {
   /** 假 agent 這次要交出什麼：照案件的假劇本（第幾次派到這個部門、哪個工作項目） */
   private fakeFor(
     c: FlowCase,
+    cfg: FlowCompanyConfig,
     s: FlowStep,
     dept: DepartmentConfig,
     format: DeliverableFormat | undefined,
@@ -6077,7 +6637,18 @@ export class FlowEngine {
       }
     }
     if (result.decision === 'pass' && s.kind === 'main' && formatId === 'schedule') {
-      result.workItems = fakeScheduleItems(script)
+      const crit = this.acceptanceCriteria(c)
+      const ids = crit.version === null ? [] : crit.criteria.map((x) => x.id)
+      result.workItems = fakeScheduleItems(script, {
+        scaffold: (this.scaffoldNeeded.get(c.id) ?? false) && !rule?.schedule?.noScaffold,
+        dropScaffold: rule?.schedule?.noScaffold === true,
+        criteria: ids.filter((_, i) => !(rule?.schedule?.uncovered ?? []).includes(i + 1)),
+        needsProject: (role) => this.roleNeedsProject(cfg, role),
+      })
+    }
+    if (item?.scaffold) {
+      result.scaffold = true
+      if (rule?.omitCommands) result.omitCommands = true
     }
     if (node?.type === 'department' && node.workItems === 'split') {
       const plan = c.handoffs.find((h) => h.id === (c.scheduleHandoffId ?? c.approvedPlanHandoffId))
@@ -6208,8 +6779,21 @@ export class FlowEngine {
       } else if (format === 'design-spec') {
         out.push({ kind: 'write', path: `docs/design/${item.id}.md`, content: body })
       } else {
+        // 平台併 main 有衝突：把衝突的檔案寫成解好的內容，commit 結束合併
+        for (const f of item.mergeConflict?.files ?? []) {
+          out.push({
+            kind: 'write',
+            path: f,
+            content: `（假 agent 解合併衝突：${item.id} 與 main 兩邊的內容都保留）\n`,
+          })
+        }
         out.push({ kind: 'write', path: `src/${item.id}.txt`, content: body })
-        out.push({ kind: 'commit', message: `功能：${item.title.slice(0, 80)}（假 agent）` })
+        out.push({
+          kind: 'commit',
+          message: item.mergeConflict
+            ? `合併：解決 ${item.id} 與 main 的衝突（假 agent）`
+            : `功能：${item.title.slice(0, 80)}（假 agent）`,
+        })
       }
     } else if (this.mergeTarget(c, cfgDept, s) && item.worktree) {
       out.push({ kind: 'merge', branch: item.worktree.branch })
@@ -6547,6 +7131,11 @@ export class FlowEngine {
       dependsOn: [],
       priority: null,
       estimateHours: null,
+      estimateMinutes: null,
+      scaffold: false,
+      covers: [],
+      mergeConflict: null,
+      syncedMain: null,
       dueAt: null,
       lateNotifiedAt: null,
       skipReason: null,
@@ -6712,40 +7301,99 @@ export class FlowEngine {
 /** 需求文件兩個版本差在哪（比段落與三段） */
 /**
  * 假劇本的工作項目 → 排程規劃師交出的工作項目（#88）：沒寫的欄位補上合理的值
- * （角色預設 backend、優先程度 must、工時 1 小時、預計完成時間 = 依賴裡最晚的＋自己的工時）
+ * （角色預設 backend、優先程度 must、估 10 分鐘、預計完成時間 = 依賴裡最晚的＋自己的時間；劇本用舊的小時欄位就照小時交）。
+ * opts.scaffold = 公司工作區還沒有專案：劇本沒有指定 scaffold 就把第一個要用到專案、又不依賴別的專案工作的工作項目
+ * 當成專案骨架，其他要用到專案的都依賴它。opts.criteria = 平台給的驗收條件編號：劇本都沒寫 covers 就每一項都涵蓋全部
  */
-export function fakeScheduleItems(script: {
-  workItems: Array<{
-    title: string
-    doneWhen: string
-    role?: string | undefined
-    dependsOn?: number[] | undefined
-    priority?: WorkItemSpec['priority']
-    estimateHours?: number | undefined
-    dueAfterHours?: number | undefined
-    optimization?: WorkItemSpec['optimization']
-  }>
-}): WorkItemSpec[] {
-  const out: WorkItemSpec[] = []
-  script.workItems.forEach((w, i) => {
-    const deps = (w.dependsOn ?? []).filter(
-      (n) => n >= 1 && n <= script.workItems.length && n !== i + 1,
-    )
-    const est = w.estimateHours ?? 1
-    const depDue = Math.max(0, ...deps.map((n) => out[n - 1]?.dueAfterHours ?? 0))
-    out.push({
-      id: `wi-${i + 1}`,
-      title: w.title,
-      doneWhen: w.doneWhen || '依排程',
-      role: w.role ?? 'backend',
-      dependsOn: deps.map((n) => `wi-${n}`),
-      priority: w.priority ?? 'must',
-      estimateHours: est,
-      dueAfterHours: w.dueAfterHours ?? depDue + est,
-      ...(w.optimization ? { optimization: w.optimization } : {}),
-    })
-  })
-  return out
+export function fakeScheduleItems(
+  script: {
+    workItems: Array<{
+      title: string
+      doneWhen: string
+      role?: string | undefined
+      dependsOn?: number[] | undefined
+      priority?: WorkItemSpec['priority']
+      estimateHours?: number | undefined
+      dueAfterHours?: number | undefined
+      estimateMinutes?: number | undefined
+      dueAfterMinutes?: number | undefined
+      scaffold?: boolean | undefined
+      covers?: string[] | undefined
+      optimization?: WorkItemSpec['optimization']
+    }>
+  },
+  opts: {
+    scaffold?: boolean
+    dropScaffold?: boolean
+    criteria?: string[]
+    needsProject?: (role: string) => boolean
+  } = {},
+): WorkItemSpec[] {
+  const n = script.workItems.length
+  const roleOf = (i: number) => script.workItems[i]!.role ?? 'backend'
+  const needs = (i: number) => (opts.needsProject ? opts.needsProject(roleOf(i)) : true)
+  const deps: number[][] = script.workItems.map((w, i) =>
+    (w.dependsOn ?? []).filter((d) => d >= 1 && d <= n && d !== i + 1).map((d) => d - 1),
+  )
+  const explicit = script.workItems.findIndex((w) => w.scaffold === true)
+  let scaffold = -1
+  if (!opts.dropScaffold) {
+    if (explicit >= 0) scaffold = explicit
+    else if (opts.scaffold) {
+      scaffold = script.workItems.findIndex((_, i) => needs(i) && !deps[i]!.some((d) => needs(d)))
+    }
+  }
+  if (scaffold >= 0 && explicit < 0) {
+    const reaches = (i: number, seen = new Set<number>()): boolean => {
+      if (i === scaffold) return true
+      if (seen.has(i)) return false
+      seen.add(i)
+      return deps[i]!.some((d) => reaches(d, seen))
+    }
+    for (let i = 0; i < n; i++) {
+      if (i !== scaffold && needs(i) && !reaches(i)) deps[i]!.push(scaffold)
+    }
+  }
+  const anyCovers = script.workItems.some((w) => w.covers !== undefined)
+  const legacy = (i: number) => {
+    const w = script.workItems[i]!
+    return w.estimateHours !== undefined && w.estimateMinutes === undefined
+  }
+  const est = (i: number) => {
+    const w = script.workItems[i]!
+    return w.estimateMinutes ?? (w.estimateHours !== undefined ? w.estimateHours * 60 : 10)
+  }
+  const dueMemo = new Map<number, number>()
+  const due = (i: number, seen = new Set<number>()): number => {
+    const hit = dueMemo.get(i)
+    if (hit !== undefined) return hit
+    const w = script.workItems[i]!
+    if (seen.has(i)) return est(i)
+    seen.add(i)
+    const own =
+      w.dueAfterMinutes ??
+      (w.dueAfterHours !== undefined
+        ? w.dueAfterHours * 60
+        : Math.max(0, ...deps[i]!.map((d) => due(d, seen))) + est(i))
+    dueMemo.set(i, own)
+    return own
+  }
+  return script.workItems.map((w, i) => ({
+    id: `wi-${i + 1}`,
+    title: w.title,
+    doneWhen: w.doneWhen || '依排程',
+    role: roleOf(i),
+    dependsOn: deps[i]!.map((d) => `wi-${d + 1}`),
+    priority: w.priority ?? 'must',
+    ...(legacy(i)
+      ? { estimateHours: est(i) / 60, dueAfterHours: due(i) / 60 }
+      : { estimateMinutes: est(i), dueAfterMinutes: due(i) }),
+    ...(i === scaffold ? { scaffold: true } : {}),
+    covers: anyCovers
+      ? (w.covers ?? []).filter((id) => !opts.criteria || opts.criteria.includes(id))
+      : [...(opts.criteria ?? [])],
+    ...(w.optimization ? { optimization: w.optimization } : {}),
+  }))
 }
 
 export function diffSummary(

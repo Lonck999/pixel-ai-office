@@ -195,8 +195,29 @@ export const workItemSchema = z
     dependsOn: z.array(idSchema).default([]),
     /** #88 排程：必要／重要／加分 */
     priority: z.enum(WORK_ITEM_PRIORITIES).nullable().default(null),
-    /** #88 排程：估計工時 */
+    /** #88 排程：估計工時（舊欄位，小時） */
     estimateHours: z.number().nullable().default(null),
+    /** 排程：估計幾分鐘（agent 的時間；舊案件沒有） */
+    estimateMinutes: z.number().nullable().default(null),
+    /** 這一項是專案骨架（公司工作區還沒有專案時排程一定要有一個） */
+    scaffold: z.boolean().default(false),
+    /** 這一項完成哪些驗收條件（平台給的編號 ac-N） */
+    covers: z.array(idSchema).default([]),
+    /**
+     * 平台把 main 併進這一項的工作分支時有衝突：衝突的檔案、也改到這些檔案的工作項目。
+     * 衝突的合併留在 worktree 裡，交給做這一項的工程師解；解完（合併 commit 了）就清掉
+     */
+    mergeConflict: z
+      .object({
+        files: z.array(z.string().max(1000)).max(500),
+        withWorkItemIds: z.array(idSchema).max(50).default([]),
+        at: iso,
+      })
+      .strict()
+      .nullable()
+      .default(null),
+    /** 平台最後一次把 main 併進這一項工作分支的 commit（合併有衝突時是工程師解完的那個） */
+    syncedMain: z.string().max(100).nullable().default(null),
     /** #88 排程：預計完成時間（開工時間＋排程的 dueAfterHours）；專案經理追進度用 */
     dueAt: iso.nullable().default(null),
     /** #88：專案經理已經通知過使用者「這項落後了」的時間（同一項只通知一次） */
@@ -770,6 +791,17 @@ export const fakeRuleSchema = z
       })
       .strict()
       .optional(),
+    /** 專案骨架的程式改動說明故意不附指令（測平台會不會退回重交） */
+    omitCommands: z.boolean().optional(),
+    /** 排程規劃師這次故意不排專案骨架、或漏掉某些驗收條件（測平台會不會退回重排） */
+    schedule: z
+      .object({
+        noScaffold: z.boolean().optional(),
+        /** 故意不涵蓋第幾項驗收條件（1 起算） */
+        uncovered: z.array(z.number().int().min(1)).max(100).optional(),
+      })
+      .strict()
+      .optional(),
     /**
      * #95：假 agent 這次另外寫的檔案（相對這次工作的工作目錄；`../../x` = 主線工作樹的 x）。
      * 用來測「工程師動到主線工作樹 → 平台還原、退件」；只有平台開著假 agent 的檔案動作時才會真的寫
@@ -811,6 +843,12 @@ export const fakeCaseScriptSchema = z
             priority: z.enum(WORK_ITEM_PRIORITIES).optional(),
             estimateHours: z.number().positive().max(10_000).optional(),
             dueAfterHours: z.number().positive().max(100_000).optional(),
+            estimateMinutes: z.number().positive().max(600_000).optional(),
+            dueAfterMinutes: z.number().positive().max(6_000_000).optional(),
+            /** 這一項是專案骨架（不寫：需要骨架時假排程自己把第一個寫程式的工作項目當骨架） */
+            scaffold: z.boolean().optional(),
+            /** 這一項完成哪些驗收條件（ac-N）；整份劇本都沒寫 = 假排程自己把每一項都排到 */
+            covers: z.array(idSchema).max(300).optional(),
             /** #92：role 是 optimization 時的目標、範圍、跟畫面有沒有關 */
             optimization: z
               .object({

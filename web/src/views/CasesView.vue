@@ -456,12 +456,19 @@ onUnmounted(() => {
         </thead>
         <tbody>
           <tr v-for="w in selected.workItems" :key="w.id" data-test="work-item-row">
-            <td>{{ w.id }} {{ w.title }}</td>
+            <td>
+              {{ w.id }} {{ w.title }}
+              <span v-if="w.scaffold" data-test="work-item-scaffold">（專案骨架）</span>
+              <div v-if="w.covers && w.covers.length > 0" data-test="work-item-covers">
+                驗收條件：{{ w.covers.join('、') }}
+              </div>
+            </td>
             <td>{{ w.role ?? '' }}</td>
             <td>{{ w.priority ? priorityText[w.priority] : '' }}</td>
             <td>{{ w.dependsOn.join('、') }}</td>
             <td>
               {{ w.dueAt ? w.dueAt.slice(0, 16).replace('T', ' ') : '' }}
+              <span v-if="w.estimateMinutes">（估 {{ w.estimateMinutes }} 分鐘）</span>
               <span v-if="w.lateNotifiedAt && w.status === 'open'" class="error">（落後）</span>
             </td>
             <td>
@@ -470,6 +477,9 @@ onUnmounted(() => {
               ><span v-if="w.source === 'mismatch'">、文件對不上而開的</span
               ><span v-if="w.skipReason">、{{ w.skipReason }}</span
               >）
+              <div v-if="w.mergeConflict" class="error" data-test="work-item-conflict">
+                合併有衝突，工程師處理中：{{ w.mergeConflict.files.join('、') }}
+              </div>
               <div v-if="w.optimization" data-test="work-item-optimization">
                 {{ optimizationText(w) }}
               </div>

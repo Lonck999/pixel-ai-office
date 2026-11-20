@@ -262,6 +262,48 @@ const coverageSchema = z
   })
   .strict()
 
+/**
+ * 專案的指令：怎麼安裝、測試、建置、啟動，連接埠怎麼決定。
+ * 架構文件先定；做專案骨架與之後改到指令的工作項目在程式改動說明更新（commandsChanged）。
+ * 平台把目前的版本附在工程師、驗證、整體驗收與最終文件的工作內容裡
+ */
+export const projectCommandsSchema = z
+  .object({
+    install: nonEmpty(500),
+    test: nonEmpty(500),
+    /** 沒有建置步驟就 null */
+    build: z.string().trim().max(500).nullable().default(null),
+    /** 沒有要啟動的服務（例如函式庫、命令列工具）就 null */
+    start: z.string().trim().max(500).nullable().default(null),
+    /** 連接埠怎麼決定（例如「讀環境變數 PORT，沒有就 3000」） */
+    port: z.string().trim().max(500).default(''),
+  })
+  .strict()
+export type ProjectCommands = z.infer<typeof projectCommandsSchema>
+
+/** 這次改動改了哪些指令（只寫有改的） */
+export const projectCommandsPatchSchema = z
+  .object({
+    install: nonEmpty(500).optional(),
+    test: nonEmpty(500).optional(),
+    build: z.string().trim().max(500).nullable().optional(),
+    start: z.string().trim().max(500).nullable().optional(),
+    port: z.string().trim().max(500).optional(),
+  })
+  .strict()
+export type ProjectCommandsPatch = z.infer<typeof projectCommandsPatchSchema>
+
+/** 把改動說明裡改過的指令套到目前的指令上（base 沒有時要至少有 install、test 才成立） */
+export function applyCommandsPatch(
+  base: ProjectCommands | null,
+  patch: ProjectCommandsPatch | null | undefined,
+): ProjectCommands | null {
+  if (!patch) return base
+  const merged = { ...(base ?? {}), ...patch }
+  const r = projectCommandsSchema.safeParse(merged)
+  return r.success ? r.data : base
+}
+
 export const architectureDetailsSchema = z
   .object({
     /** 架構文件寫在哪（公司工作區，一定在 docs/architecture/ 下） */
@@ -292,6 +334,15 @@ export const architectureDetailsSchema = z
           name: nonEmpty(300),
           kind: z.enum(['api', 'event', 'cli', 'ui', 'internal']),
           description: nonEmpty(),
+          /** kind=api 一定要寫：HTTP 方法、路徑、輸入、輸出、錯誤（狀態碼與什麼時候發生） */
+          method: z.string().trim().max(20).optional(),
+          path: z.string().trim().max(500).optional(),
+          input: z.string().trim().max(4000).optional(),
+          output: z.string().trim().max(4000).optional(),
+          errors: list(nonEmpty(500), 50).optional(),
+          /** kind=cli 一定要寫：用法、結束代碼 */
+          usage: z.string().trim().max(2000).optional(),
+          exitCodes: list(nonEmpty(500), 50).optional(),
         })
         .strict(),
       200,
@@ -301,6 +352,21 @@ export const architectureDetailsSchema = z
     coverage: coverageSchema,
     /** 這個案件要不要畫面（要的話排程會有設計工作項目、畫面驗證員會參與） */
     needsUi: z.boolean(),
+    /** 專案的指令：安裝、測試、建置、啟動、連接埠怎麼決定（舊的架構文件沒有 = null） */
+    commands: projectCommandsSchema.nullable().default(null),
+    /** 目錄配置：最上層有哪些資料夾、各放什麼 */
+    layout: list(z.object({ path: nonEmpty(300), purpose: nonEmpty() }).strict(), 100).default([]),
+    /** 每一項驗收條件（平台給的編號 ac-N）由哪些模組完成 */
+    criteriaModules: list(
+      z.object({ criterion: idSchema, modules: list(idSchema, 50).min(1) }).strict(),
+      300,
+    ).default([]),
+    /** 非功能目標（效能、資料量、裝置…）與怎麼量 */
+    nonFunctional: list(z.object({ target: nonEmpty(), measure: nonEmpty() }).strict(), 50).default(
+      [],
+    ),
+    /** 測試策略：哪一層測什麼、用什麼工具 */
+    testStrategy: short.default(''),
     /** 有給使用者選的方案（options）時：建議哪一個（要跟 options 裡 recommended 的一致） */
     recommendedOptionId: idSchema.nullable().default(null),
   })
@@ -327,8 +393,10 @@ export const scheduleDetailsSchema = z
     ).min(1, { error: '要列出功能與優先程度' }),
     /** 時間軸：工作項目的先後順序（每個工作項目剛好一次，依賴的要排在前面） */
     order: list(idSchema, 50).min(1),
-    /** 全部加起來估計幾小時 */
-    totalEstimateHours: z.number().min(0).max(100_000),
+    /** 全部加起來估計幾分鐘（agent 的時間） */
+    totalEstimateMinutes: z.number().min(0).max(6_000_000).optional(),
+    /** 舊欄位（小時）：新的排程用 totalEstimateMinutes */
+    totalEstimateHours: z.number().min(0).max(100_000).optional(),
   })
   .strict()
 
@@ -401,6 +469,18 @@ export const changeNoteDetailsSchema = z
       })
       .strict(),
     notDone: list(nonEmpty(), 50).default([]),
+    /** 這次改動之後怎麼把程式跑起來（啟動指令、要的連接埠與環境變數、怎麼放測試資料） */
+    howToRun: z
+      .object({
+        start: nonEmpty(500),
+        env: short.default(''),
+        seed: short.default(''),
+      })
+      .strict()
+      .nullable()
+      .default(null),
+    /** 這次改動改了專案的哪些指令（安裝、測試、建置、啟動、連接埠）；做專案骨架的工作項目一定要寫 */
+    commandsChanged: projectCommandsPatchSchema.nullable().default(null),
   })
   .strict()
 
@@ -822,6 +902,100 @@ export interface ScheduleItemLike {
   priority?: WorkItemPriority | undefined
   estimateHours?: number | undefined
   dueAfterHours?: number | undefined
+  estimateMinutes?: number | undefined
+  dueAfterMinutes?: number | undefined
+  scaffold?: boolean | undefined
+  covers?: readonly string[] | undefined
+}
+
+/** 一個工作項目最少估幾分鐘（一次 agent 工作加上驗證與審查） */
+export const MIN_ESTIMATE_MINUTES = 5
+
+/** 估計時間（分鐘）：新欄位優先，舊的小時欄位換算 */
+export function estimateMinutesOf(w: ScheduleItemLike): number | undefined {
+  if (w.estimateMinutes !== undefined) return w.estimateMinutes
+  return w.estimateHours !== undefined ? w.estimateHours * 60 : undefined
+}
+
+/** 預計開工後第幾分鐘完成：新欄位優先，舊的小時欄位換算 */
+export function dueAfterMinutesOf(w: ScheduleItemLike): number | undefined {
+  if (w.dueAfterMinutes !== undefined) return w.dueAfterMinutes
+  return w.dueAfterHours !== undefined ? w.dueAfterHours * 60 : undefined
+}
+
+/**
+ * 專案骨架的檢查（平台在派工前做）：公司工作區還沒有專案時，排程要剛好一個 scaffold: true 的工作項目，
+ * 其他要用到專案的工作項目（needsProject 回 true 的：開發、測試、優化）都要直接或間接依賴它。
+ * 已經有專案時不用排（排了最多一個）。回傳問題清單（空 = 沒問題）
+ */
+export function checkScheduleScaffold(
+  items: ReadonlyArray<ScheduleItemLike>,
+  opts: { required: boolean; needsProject: (w: ScheduleItemLike) => boolean },
+): string[] {
+  const out: string[] = []
+  const scaffolds = items.filter((w) => w.scaffold === true)
+  if (scaffolds.length > 1) {
+    out.push(
+      `專案骨架的工作項目（scaffold: true）只能有一個，現在有 ${scaffolds.length} 個：${scaffolds.map((w) => w.id).join('、')}`,
+    )
+    return out
+  }
+  if (!opts.required) return out
+  const sc = scaffolds[0]
+  if (!sc) {
+    out.push(
+      '公司工作區還沒有專案：排程要有剛好一個 scaffold: true 的工作項目（專案骨架：套件設定與安裝／測試／建置／啟動指令、測試工具、資料夾配置、.gitignore、README），其他開發、測試、優化的工作項目都要依賴它',
+    )
+    return out
+  }
+  if (!opts.needsProject(sc)) {
+    out.push(
+      `專案骨架「${sc.id}」要交給寫程式的角色（例如 backend），不能是「${sc.role ?? '（沒寫）'}」`,
+    )
+  }
+  const byId = new Map(items.map((w) => [w.id, w]))
+  const reaches = (id: string, seen = new Set<string>()): boolean => {
+    if (id === sc.id) return true
+    if (seen.has(id)) return false
+    seen.add(id)
+    return (byId.get(id)?.dependsOn ?? []).some((d) => reaches(d, seen))
+  }
+  const missing = items.filter((w) => w.id !== sc.id && opts.needsProject(w) && !reaches(w.id))
+  if (missing.length > 0) {
+    out.push(
+      `這些工作項目沒有（直接或間接）依賴專案骨架「${sc.id}」：${missing.map((w) => w.id).join('、')}（沒有骨架它們沒辦法安裝、測試）`,
+    )
+  }
+  return out
+}
+
+/**
+ * 驗收條件有沒有都排到工作（平台在派工前做）：covers 只能寫平台列的編號（ac-N）；
+ * 每一項驗收條件至少要有一個「不會被略過」的工作項目涵蓋。回傳問題清單（空 = 沒問題）
+ */
+export function checkScheduleCoverage(
+  items: ReadonlyArray<ScheduleItemLike>,
+  criteria: ReadonlyArray<{ id: string }>,
+  skipped: (w: ScheduleItemLike) => boolean = () => false,
+): string[] {
+  const out: string[] = []
+  const known = new Set(criteria.map((c) => c.id))
+  for (const w of items) {
+    const unknown = (w.covers ?? []).filter((id) => !known.has(id))
+    if (unknown.length > 0) {
+      out.push(
+        `工作項目「${w.id}」的 covers 有平台沒有給的驗收條件編號：${unknown.join('、')}（只能用 ${[...known].join('、') || '（沒有）'}）`,
+      )
+    }
+  }
+  const covered = new Set(items.filter((w) => !skipped(w)).flatMap((w) => w.covers ?? []))
+  const missing = criteria.filter((c) => !covered.has(c.id)).map((c) => c.id)
+  if (missing.length > 0) {
+    out.push(
+      `驗收條件 ${missing.join('、')} 沒有任何工作項目涵蓋（每一項都要寫在至少一個工作項目的 covers；會被略過的設計、畫面驗證工作項目不算）`,
+    )
+  }
+  return out
 }
 
 /**
@@ -969,6 +1143,40 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
         if (!rec || rec.id !== a.recommendedOptionId)
           add(['recommendedOptionId'], '建議的方案要跟 options 裡標 recommended 的同一個')
       }
+      if (d.decision === 'pass') {
+        if (a.commands === null)
+          add(
+            ['commands'],
+            '要寫專案的指令 commands（install、test，有的話 build、start，以及 port 怎麼決定）',
+          )
+        if (a.layout.length === 0)
+          add(['layout'], '要寫目錄配置 layout（最上層有哪些資料夾、各放什麼）')
+        a.interfaces.forEach((it, i) => {
+          const need = (k: 'method' | 'path' | 'input' | 'output' | 'usage', what: string) => {
+            if (!it[k] || it[k].trim() === '')
+              add(['interfaces', i, k], `介面「${it.name}」（${it.kind}）要寫${what}（${k}）`)
+          }
+          if (it.kind === 'api') {
+            need('method', 'HTTP 方法')
+            need('path', '路徑')
+            need('input', '輸入')
+            need('output', '輸出')
+            if (!it.errors || it.errors.length === 0)
+              add(
+                ['interfaces', i, 'errors'],
+                `介面「${it.name}」（api）要寫錯誤情況（errors：狀態碼與什麼時候發生）`,
+              )
+          }
+          if (it.kind === 'cli') {
+            need('usage', '用法')
+            if (!it.exitCodes || it.exitCodes.length === 0)
+              add(
+                ['interfaces', i, 'exitCodes'],
+                `介面「${it.name}」（cli）要寫結束代碼（exitCodes）`,
+              )
+          }
+        })
+      }
       break
     }
     case 'schedule': {
@@ -981,25 +1189,37 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
         break
       }
       const ids = new Set(items.map((w) => w.id))
-      const due = new Map(items.map((w) => [w.id, w.dueAfterHours]))
+      const due = new Map(items.map((w) => [w.id, dueAfterMinutesOf(w)]))
+      if (
+        d.decision === 'pass' &&
+        s.totalEstimateMinutes === undefined &&
+        s.totalEstimateHours === undefined
+      )
+        add(['totalEstimateMinutes'], '要寫全部加起來估計幾分鐘（totalEstimateMinutes）')
       items.forEach((w, i) => {
         const at = (k: string) => ({ path: ['workItems', i, k], message: '' })
         if (!w.role) issues.push({ ...at('role'), message: `工作項目「${w.id}」要寫 role` })
         if (!w.priority)
           issues.push({ ...at('priority'), message: `工作項目「${w.id}」要寫 priority` })
-        if (w.estimateHours === undefined)
-          issues.push({ ...at('estimateHours'), message: `工作項目「${w.id}」要寫估計工時` })
-        if (w.dueAfterHours === undefined)
+        const est = estimateMinutesOf(w)
+        const dueAt = dueAfterMinutesOf(w)
+        if (est === undefined)
           issues.push({
-            ...at('dueAfterHours'),
-            message: `工作項目「${w.id}」要寫預計完成時間（開工後幾小時）`,
+            ...at('estimateMinutes'),
+            message: `工作項目「${w.id}」要寫估計時間（estimateMinutes，分鐘）`,
           })
-        if (
-          w.estimateHours !== undefined &&
-          w.dueAfterHours !== undefined &&
-          w.dueAfterHours < w.estimateHours
-        ) {
-          issues.push({ ...at('dueAfterHours'), message: '預計完成時間不能早於估計工時' })
+        if (dueAt === undefined)
+          issues.push({
+            ...at('dueAfterMinutes'),
+            message: `工作項目「${w.id}」要寫預計完成時間（dueAfterMinutes，開工後第幾分鐘）`,
+          })
+        if (w.estimateMinutes !== undefined && w.estimateMinutes < MIN_ESTIMATE_MINUTES)
+          issues.push({
+            ...at('estimateMinutes'),
+            message: `工作項目「${w.id}」的估計時間至少 ${MIN_ESTIMATE_MINUTES} 分鐘（一次工作加上驗證與審查）`,
+          })
+        if (est !== undefined && dueAt !== undefined && dueAt < est) {
+          issues.push({ ...at('dueAfterMinutes'), message: '預計完成時間不能早於估計時間' })
         }
         ;(w.dependsOn ?? []).forEach((dep, j) => {
           const p = { path: ['workItems', i, 'dependsOn', j] }
@@ -1008,7 +1228,8 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
             issues.push({ ...p, message: `工作項目「${w.id}」依賴的「${dep}」不在工作項目清單` })
           else {
             const depDue = due.get(dep)
-            if (depDue !== undefined && w.dueAfterHours !== undefined && w.dueAfterHours < depDue)
+            const mine = dueAfterMinutesOf(w)
+            if (depDue !== undefined && mine !== undefined && mine < depDue)
               issues.push({
                 ...p,
                 message: `工作項目「${w.id}」的預計完成時間早於它依賴的「${dep}」`,
@@ -1300,8 +1521,26 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
     ],
     dataModel: [{ entity: 'Expense', fields: ['id', 'amount', 'note', 'spentAt'], notes: '' }],
     interfaces: [
-      { name: 'GET /api/expenses', kind: 'api', description: '列出支出，依日期新到舊' },
-      { name: 'POST /api/expenses', kind: 'api', description: '新增一筆，金額要大於 0' },
+      {
+        name: '列出支出',
+        kind: 'api',
+        description: '列出支出，依日期新到舊',
+        method: 'GET',
+        path: '/api/expenses',
+        input: '查詢參數 limit（1～200，預設 50）',
+        output: '200：{ "items": [{ "id", "amount", "note", "spentAt" }] }',
+        errors: ['400：limit 不是 1～200 的整數'],
+      },
+      {
+        name: '新增支出',
+        kind: 'api',
+        description: '新增一筆，金額要大於 0',
+        method: 'POST',
+        path: '/api/expenses',
+        input: 'JSON：{ "amount": 正整數, "note": 字串（最多 200 字）, "spentAt": "YYYY-MM-DD" }',
+        output: '201：新增的那一筆',
+        errors: ['400：金額不是正整數或日期格式不對', '500：存檔失敗'],
+      },
     ],
     risks: [{ risk: '資料只存一台電腦', mitigation: '提供匯出 CSV 備份' }],
     coverage: {
@@ -1313,15 +1552,40 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
     },
     needsUi: true,
     recommendedOptionId: null,
+    commands: {
+      install: 'npm ci',
+      test: 'npm test',
+      build: 'npm run build',
+      start: 'npm start',
+      port: '讀環境變數 PORT，沒有就 3000',
+    },
+    layout: [
+      { path: 'server/', purpose: '後端 API 與資料存取' },
+      { path: 'web/', purpose: '前端畫面' },
+      { path: 'tests/', purpose: '整合測試' },
+    ],
+    criteriaModules: [
+      { criterion: 'ac-1', modules: ['api', 'web'] },
+      { criterion: 'ac-2', modules: ['api'] },
+      { criterion: 'ac-3', modules: ['api'] },
+    ],
+    nonFunctional: [
+      { target: '清單 1 秒內顯示（100 筆）', measure: '測試裡放 100 筆，量 API 回應時間' },
+    ],
+    testStrategy: '商業邏輯與 API 用 node:test 的單元與整合測試；畫面由畫面驗證員用瀏覽器實際操作',
   },
   schedule: {
     docPath: 'docs/plans/記帳網頁-排程.md',
     features: [
-      { id: 'f-record', name: '記一筆支出', priority: 'must', workItemIds: ['wi-1', 'wi-2'] },
-      { id: 'f-export', name: '匯出 CSV', priority: 'nice', workItemIds: ['wi-3'] },
+      {
+        id: 'f-record',
+        name: '記一筆支出並在清單看到',
+        priority: 'must',
+        workItemIds: ['wi-1', 'wi-2', 'wi-3'],
+      },
     ],
     order: ['wi-1', 'wi-2', 'wi-3'],
-    totalEstimateHours: 10,
+    totalEstimateMinutes: 55,
   },
   'design-spec': {
     prototypePath: 'prototype/index.html',
@@ -1363,6 +1627,12 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
     changedFiles: ['src/login.ts', 'src/__tests__/login.test.ts'],
     tests: { command: 'npm test', passed: true, summary: '12 個測試全過' },
     notDone: [],
+    howToRun: {
+      start: 'npm start',
+      env: 'PORT（平台給的連接埠）；其他設定見 .env.example',
+      seed: 'npm run seed',
+    },
+    commandsChanged: null,
   },
   'optimization-report': {
     branch: 'work/wi-4',
@@ -1484,32 +1754,36 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
 export const SCHEDULE_WORK_ITEMS_EXAMPLE = [
   {
     id: 'wi-1',
-    title: '支出資料表與 API',
-    doneWhen: '新增與查詢 API 可用、單元測試通過',
+    title: '專案骨架',
+    doneWhen: 'npm ci、npm test、npm run build、npm start 都能跑（測試至少一個、會過）',
     role: 'backend',
     dependsOn: [],
     priority: 'must',
-    estimateHours: 4,
-    dueAfterHours: 4,
+    estimateMinutes: 10,
+    dueAfterMinutes: 15,
+    scaffold: true,
+    covers: [],
   },
   {
     id: 'wi-2',
-    title: '清單頁與新增表單',
-    doneWhen: '畫面可以新增一筆並在清單看到，手機與電腦都正常',
-    role: 'frontend',
+    title: '支出資料表與 API',
+    doneWhen: '新增與查詢 API 可用、單元測試通過',
+    role: 'backend',
     dependsOn: ['wi-1'],
     priority: 'must',
-    estimateHours: 4,
-    dueAfterHours: 8,
+    estimateMinutes: 15,
+    dueAfterMinutes: 35,
+    covers: ['ac-1', 'ac-2', 'ac-3'],
   },
   {
     id: 'wi-3',
-    title: '匯出 CSV',
-    doneWhen: '按匯出會下載 CSV，內容與清單一致',
-    role: 'backend',
-    dependsOn: ['wi-1'],
-    priority: 'nice',
-    estimateHours: 2,
-    dueAfterHours: 10,
+    title: '清單頁與新增表單',
+    doneWhen: '畫面可以新增一筆並在清單看到，手機與電腦都正常',
+    role: 'frontend',
+    dependsOn: ['wi-2'],
+    priority: 'must',
+    estimateMinutes: 15,
+    dueAfterMinutes: 55,
+    covers: ['ac-1'],
   },
 ] as const

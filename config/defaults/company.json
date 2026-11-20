@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "templateId": "default",
   "name": "新公司",
-  "description": "預設公司範本：第一版的 10 個部門與圖 1、圖 2 的流程",
+  "description": "預設公司範本：10 個部門、17 個 agent 與圖 1、圖 2 的流程",
   "floor": null,
   "status": "active",
   "priority": false,

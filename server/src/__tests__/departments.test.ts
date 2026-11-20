@@ -169,7 +169,7 @@ describe('claude 模式的部門設定（工作說明＋工具權限＋交付格
       'research',
       'tech-research',
     )
-    expect(req!.appendSystemPrompt).toContain('需求資料蒐集 agent')
+    expect(req!.appendSystemPrompt).toContain('你的工作：需求資料蒐集')
     expect(req!.appendSystemPrompt).not.toContain('你的工作：技術資料蒐集')
     expect(tech!.appendSystemPrompt).toContain('costAndLicense')
     expect(tech!.promptFile).toBe('prompts/research.md + prompts/tech-research.md')

@@ -65,6 +65,26 @@ export interface AgentRunManagerSettings {
   containerWorkspace: string
   /** 暫停原因裡的時間用哪個時區（PAO_NIGHT_TZ；不給 = 台灣時間） */
   timeZone?: string
+  /**
+   * 每次工作分一段不重疊的連接埠（同一個公司容器裡最多同時 3 件工作，各跑各的伺服器才不會撞）：
+   * 第 i 件用 base + i × count 起的 count 個。不給 = 不分（工作內容也不寫）
+   */
+  ports?: { base: number; count: number }
+}
+
+/** 工作內容最後附的連接埠說明（每次啟動重新附，換成這次分到的區段） */
+export const PORT_SECTION_TITLE = '## 這次工作可以用的連接埠'
+export function withPortSection(prompt: string, ports: { base: number; count: number }): string {
+  const at = prompt.indexOf(`\n\n${PORT_SECTION_TITLE}`)
+  const head = at >= 0 ? prompt.slice(0, at) : prompt
+  const last = ports.base + ports.count - 1
+  return [
+    head,
+    '',
+    PORT_SECTION_TITLE,
+    `- 只能用 ${ports.base}～${last}（環境變數 \`PAO_PORT_BASE=${ports.base}\`、\`PAO_PORT_COUNT=${ports.count}\`；\`PORT\` 已經設成 ${ports.base}）。同一個容器裡同時有別的工作在跑、各用各的一段，用別的連接埠會撞到別人。`,
+    '- 你啟動的伺服器、資料庫、瀏覽器，做完要自己停掉；這次工作結束後，平台會強制結束還留著的程序。',
+  ].join('\n')
 }
 
 export type Logger = (level: 'info' | 'warn' | 'error', message: string, data?: object) => void
@@ -123,6 +143,8 @@ interface ProcState {
   invalidLines: number
   exited: Promise<void>
   resolveExited: () => void
+  /** 這次啟動分到的連接埠區段是第幾段（沒有分是 null） */
+  portBlock: number | null
 }
 
 const zhTW = z.locales.zhTW()
@@ -145,6 +167,10 @@ export class AgentRunManager {
   }
   private readonly procs = new Map<string, ProcState>()
   private readonly activities = new Map<string, ToolActivity | null>()
+  /** 正在用（或還在清）的連接埠區段 */
+  private readonly portBlocks = new Set<number>()
+  /** 工作結束後還在進行的清理（平台關閉時等一下，不擋其他事） */
+  private readonly cleanups = new Set<Promise<void>>()
   private companies = new Map<string, CompanyInfo>()
   private readonly departments = new Map<string, DepartmentInfo[]>()
   /** 暫停／封存進行中時，先把公司當成已暫停，避免這段時間又被排程 */
@@ -217,6 +243,7 @@ export class AgentRunManager {
       return p.exited
     })
     await this.waitWithTimeout(waits, this.o.settings.cancelGraceMs + 2000)
+    await this.waitWithTimeout([...this.cleanups], this.o.settings.cancelGraceMs + 2000)
     await this.flushWrites()
     await this.o.store.save(this.state)
   }
@@ -807,6 +834,20 @@ export class AgentRunManager {
     run.question = null
     run.error = null
     run.pausedReason = null
+    // 分一段沒人在用的連接埠（寫進工作內容，也放進 runner 的環境變數）
+    let portBlock: number | null = null
+    const portCfg = this.o.settings.ports
+    const needsPorts = run.mode === 'fake' || run.claude?.toolProfile?.bash.policy !== 'none'
+    if (portCfg && needsPorts) {
+      portBlock = 0
+      while (this.portBlocks.has(portBlock)) portBlock += 1
+      if (portCfg.base + (portBlock + 1) * portCfg.count > 65_000) portBlock = null
+    }
+    const ports =
+      portCfg && portBlock !== null
+        ? { base: portCfg.base + portBlock * portCfg.count, count: portCfg.count }
+        : null
+    if (ports) run.prompt = withPortSection(run.prompt, ports).slice(0, 100_000)
     const job: RunnerJob = {
       v: 1,
       runId: run.id,
@@ -822,6 +863,7 @@ export class AgentRunManager {
     }
     if (run.fake) job.fake = run.fake
     if (run.mode === 'claude' && run.claude) job.claude = run.claude
+    if (ports) job.ports = ports
     let handle: RunnerHandle
     try {
       handle = this.o.launcher.launch({
@@ -853,7 +895,9 @@ export class AgentRunManager {
       invalidLines: 0,
       exited,
       resolveExited,
+      portBlock,
     }
+    if (portBlock !== null) this.portBlocks.add(portBlock)
     this.procs.set(run.id, proc)
     if (this.nightRulesActive()) this.nightLaunched.add(run.id)
     else this.nightLaunched.delete(run.id)
@@ -1017,6 +1061,17 @@ export class AgentRunManager {
         this.log('error', `重大失敗偵測出錯：${String(err)}`)
       }
     }
+    // 這次工作留下的程序（忘了關的伺服器等）：清掉之後才把連接埠區段讓給下一件
+    const cleaning = (proc.handle.cleanup ? proc.handle.cleanup() : Promise.resolve(null))
+      .then((r) => {
+        if (r && r.killed !== 0) this.log('info', `工作 ${run.id} 結束後清理：${r.note}`)
+      })
+      .catch((err: unknown) => this.log('warn', `工作 ${run.id} 結束後清理失敗：${String(err)}`))
+      .then(() => {
+        if (proc.portBlock !== null) this.portBlocks.delete(proc.portBlock)
+        this.cleanups.delete(cleaning)
+      })
+    this.cleanups.add(cleaning)
     proc.resolveExited()
     // 夜間開始的最後一件跑完：白天規則該暫停就暫停（排隊是空的時候 pump 不會查額度）
     if (wasNight && !this.nightRulesActive() && !this.closed) {

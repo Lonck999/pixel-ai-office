@@ -161,7 +161,7 @@ describe('預覽差異', () => {
       'optimization',
       'testing',
     ])
-    expect(p.toolProfiles.changed.sort()).toEqual(['planning', 'verification'])
+    expect(p.toolProfiles.changed.sort()).toEqual(['planning', 'review', 'verification'])
     expect(p.agents.added.find((a) => a.id === 'db-engineer')?.toolProfile).toBe('database')
     expect(p.deliverableFormats.added.sort()).toEqual([
       'acceptance-report',
@@ -504,7 +504,7 @@ describe('#92 16 個 agent 的公司 → 17 個（加優化工程師）', () => 
     expect(p.agents.removed).toEqual([])
     expect(p.agents.renamed).toEqual([])
     expect(p.toolProfiles.added).toEqual(['optimization'])
-    expect(p.toolProfiles.changed).toEqual([])
+    expect(p.toolProfiles.changed).toEqual(['review'])
     // #94 之後範本還多了整體驗收報告
     expect(p.deliverableFormats.added).toEqual(['optimization-report', 'acceptance-report'])
     // 關卡一樣（架構核准、結案），進行到一半的流程節點也一樣
@@ -765,5 +765,105 @@ describe('API', () => {
     res = await app.inject({ method: 'POST', url: '/api/companies/old/upgrade' })
     expect(res.statusCode).toBe(409)
     expect(res.json<ApiErrorResponse>().error.code).toBe('COMPANY_ARCHIVED')
+  })
+})
+
+describe('#98／#99 流程收斂後的 17 個 agent 公司 → 流程缺口的欄位與重寫的工作說明', () => {
+  const V4_TEMPLATE_DIR = join(HISTORY_DIR, 'v4-17-agents-converged')
+
+  it('預覽：基準是 v4-17-agents-converged，agent、工具權限、交付格式、關卡都一樣，工作說明全部更新', async () => {
+    await legacyCompany('c17b', V4_TEMPLATE_DIR)
+    const p = await service.previewUpgrade('c17b')
+    expect(p.state).toBe('available')
+    expect(p.baseline).toBe('v4-17-agents-converged')
+    expect(p.customised).toBe(false)
+    expect(p.agentsBefore).toBe(17)
+    expect(p.agentsAfter).toBe(17)
+    expect(p.agents.added).toEqual([])
+    expect(p.agents.removed).toEqual([])
+    expect(p.toolProfiles.added).toEqual([])
+    expect(p.toolProfiles.removed).toEqual([])
+    expect(p.deliverableFormats.added).toEqual([])
+    expect(p.gates.added).toEqual([])
+    expect(p.gates.removed).toEqual([])
+    // 23 個工作說明檔全部重寫了
+    expect(p.prompts.updated).toHaveLength(23)
+    expect(p.prompts.updated).toEqual(
+      expect.arrayContaining([
+        'prompts/_preamble.md',
+        'prompts/review.md',
+        'prompts/backend-engineer.md',
+        'prompts/scheduler.md',
+      ]),
+    )
+    expect(p.prompts.added).toEqual([])
+    expect(p.blockers.ok).toBe(true)
+    // 預覽不會動到公司的設定
+    expect(await snapshot(store.configDir('c17b'))).toEqual(await snapshot(V4_TEMPLATE_DIR))
+  })
+
+  it('升級 → 設定跟新範本一樣（工作說明、交付格式段落、假劇本用分鐘）；還原逐位元組一樣；再升級', async () => {
+    await legacyCompany('c17b', V4_TEMPLATE_DIR)
+    const dir = store.configDir('c17b')
+    const before = await snapshot(dir)
+    const r = await service.upgrade('c17b')
+    expect(r).toMatchObject({ changed: true, agentsAfter: 17 })
+    const template = await snapshot(TEMPLATE_DIR)
+    const after = await snapshot(dir)
+    for (const [k, buf] of template) {
+      if (k === 'company.json') continue
+      expect(after.get(k)?.equals(buf), k).toBe(true)
+    }
+    const review = (await readFile(join(dir, 'prompts', 'review.md'), 'utf8')).toString()
+    expect(review).toContain('不處理合併衝突')
+    expect(review).not.toContain('資安')
+    const fake = await readJson<{ workItems: Array<Record<string, unknown>> }>(
+      join(dir, 'fake-scenario.json'),
+    )
+    expect(fake.workItems[0]).toMatchObject({ estimateMinutes: 10, dueAfterMinutes: 10 })
+    expect(fake.workItems[0]).not.toHaveProperty('estimateHours')
+    expect((await service.previewUpgrade('c17b')).state).toBe('current')
+
+    await service.rollbackUpgrade('c17b')
+    const back = await snapshot(dir)
+    expect([...back.keys()].sort()).toEqual([...before.keys()].sort())
+    for (const [k, buf] of before) expect(back.get(k)!.equals(buf), k).toBe(true)
+    expect((await service.previewUpgrade('c17b')).state).toBe('available')
+    expect((await service.upgrade('c17b')).changed).toBe(true)
+  })
+
+  it('使用者改過 agent 的名稱與自己的工作說明：兩個都保留（用到那份說明的 agent 沒換工作），其他工作說明換成新版；還原回到升級前', async () => {
+    await legacyCompany('c17b', V4_TEMPLATE_DIR)
+    const dir = store.configDir('c17b')
+    const deps = await readJson<{
+      departments: Array<{ id: string; agents: Array<{ id: string; name: string }> }>
+    }>(join(dir, 'departments.json'))
+    deps.departments.find((d) => d.id === 'review')!.agents[0]!.name = '把關的人'
+    await writeFile(join(dir, 'departments.json'), JSON.stringify(deps, null, 2))
+    const mine = '# 審查部門\n\n我自己寫的審查規則\n'
+    await writeFile(join(dir, 'prompts', 'review.md'), mine)
+    const p = await service.previewUpgrade('c17b')
+    expect(p.customised).toBe(true)
+    const kept = p.customisations.filter((c) => c.preserved).map((c) => `${c.kind}:${c.target}`)
+    expect(kept).toEqual(
+      expect.arrayContaining(['agent-name:review-1', 'prompt:prompts/review.md']),
+    )
+    expect(p.conflicts).toEqual([])
+    expect(p.prompts.updated).toHaveLength(22)
+    expect(p.prompts.updated).not.toContain('prompts/review.md')
+    await service.upgrade('c17b')
+    const cfg = await loadCompanyConfigDir(dir)
+    expect(cfg.departments.departments.find((d) => d.id === 'review')!.agents[0]!.name).toBe(
+      '把關的人',
+    )
+    expect(await readFile(join(dir, 'prompts', 'review.md'), 'utf8')).toBe(mine)
+    expect(await readFile(join(dir, 'prompts', 'development.md'))).toEqual(
+      await readFile(join(TEMPLATE_DIR, 'prompts', 'development.md')),
+    )
+    await service.rollbackUpgrade('c17b')
+    expect(await readFile(join(dir, 'prompts', 'review.md'), 'utf8')).toBe(mine)
+    expect(await readFile(join(dir, 'prompts', 'development.md'))).toEqual(
+      await readFile(join(V4_TEMPLATE_DIR, 'prompts', 'development.md')),
+    )
   })
 })
