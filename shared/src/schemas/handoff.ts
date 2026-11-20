@@ -2,9 +2,11 @@ import { z } from 'zod'
 import { idSchema } from './common.ts'
 import {
   FORMAT_DETAIL_EXAMPLES,
+  OPTIMIZATION_SCOPES,
   WORK_ITEM_PRIORITIES,
   checkDeliverableDetails,
   isKnownFormat,
+  optimizationRequestSchema,
 } from './deliverableDetails.ts'
 import type { FormatDetails, KnownFormatId } from './deliverableDetails.ts'
 
@@ -85,6 +87,18 @@ export const workItemSpecSchema = z
     priority: z.enum(WORK_ITEM_PRIORITIES).optional(),
     estimateHours: z.number().positive().max(10_000).optional(),
     dueAfterHours: z.number().positive().max(100_000).optional(),
+    /**
+     * #92：role 是 optimization（優化工程師）時的目標：要達到什麼、範圍（效能／重構／拿掉套件）、
+     * 跟畫面有沒有關係（有的話由畫面驗證員驗證）。不寫就用 title 當目標、範圍效能
+     */
+    optimization: z
+      .object({
+        target: z.string().trim().min(1).max(500),
+        scope: z.enum(OPTIMIZATION_SCOPES).default('performance'),
+        ui: z.boolean().default(false),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
 export type WorkItemSpec = z.infer<typeof workItemSpecSchema>
@@ -274,6 +288,12 @@ export const fakeResultSpecSchema = z
     skill: fakeSkillSpecSchema.optional(),
     /** 資料蒐集部引用的其他公司報告（#69；平台從共用研究索引填） */
     reusedReports: z.array(fakeReusedReportSchema).max(20).optional(),
+    /** #92 驗證／審查這次提出的優化需求 */
+    optimizationRequests: z.array(optimizationRequestSchema).max(10).optional(),
+    /** #92 優化工程師的數據：ok = 有改善（預設）；missing = 沒附數據；not-improved = 沒有改善 */
+    optimizationMetrics: z.enum(['ok', 'missing', 'not-improved']).optional(),
+    /** #92 優化目標（優化工程師的報告用） */
+    optimizationTarget: z.string().max(500).optional(),
   })
   .strict()
 export type FakeResultSpec = z.infer<typeof fakeResultSpecSchema>
@@ -476,8 +496,19 @@ export function composeFakeDetails(
       d.tests.passed = !reject
       return d
     }
+    case 'optimization-report': {
+      const d = ex('optimization-report')
+      d.branch = `work/${spec.workItems?.[0]?.id ?? 'item'}`
+      if (spec.optimizationTarget) d.target = spec.optimizationTarget
+      d.tests.passed = !reject
+      if (spec.optimizationMetrics === 'missing') d.metrics = []
+      else if (spec.optimizationMetrics === 'not-improved')
+        d.metrics = d.metrics.map((m) => ({ ...m, after: m.before }))
+      return d
+    }
     case 'verification-report': {
       const d = ex('verification-report')
+      if (spec.optimizationRequests) d.optimizationRequests = spec.optimizationRequests
       d.criteria[0]!.criterion = spec.workItemTitle
         ? `${spec.workItemTitle}：完成條件`
         : d.criteria[0]!.criterion
@@ -494,6 +525,7 @@ export function composeFakeDetails(
     }
     case 'review-notes': {
       const d = ex('review-notes')
+      if (spec.optimizationRequests) d.optimizationRequests = spec.optimizationRequests
       if (reject) {
         d.comments.push({
           file: 'src/app.ts',

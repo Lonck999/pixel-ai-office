@@ -65,7 +65,7 @@ describe('OfficeWorld', () => {
     expect(c.dir).toBe('up')
   })
 
-  it('#88 預設 16 個 agent 都在格局指定給自己的座位工作，不會兩個人搶同一個位子', () => {
+  it('#88／#92 預設 17 個 agent 都在格局指定給自己的座位工作，不會兩個人搶同一個位子', () => {
     const layout = JSON.parse(
       readFileSync(join(process.cwd(), '..', 'config', 'defaults', 'layout.json'), 'utf8'),
     ) as {
@@ -75,7 +75,7 @@ describe('OfficeWorld', () => {
       readFileSync(join(process.cwd(), '..', 'config', 'defaults', 'departments.json'), 'utf8'),
     ) as { departments: Array<{ id: string; agents: Array<{ id: string }> }> }
     const all = departments.departments.flatMap((d) => d.agents.map((a) => ({ d: d.id, a: a.id })))
-    expect(all).toHaveLength(16)
+    expect(all).toHaveLength(17)
     const reserved = new Map<string, { x: number; y: number }>()
     for (const z of layout.zones) {
       for (const s of z.seats ?? []) if (s.agent) reserved.set(s.agent, { x: s.x, y: s.y })
@@ -93,7 +93,7 @@ describe('OfficeWorld', () => {
       })
       spots.add(`${c.x},${c.y}`)
     }
-    expect(spots.size).toBe(16)
+    expect(spots.size).toBe(17)
   })
 
   it('waiting_handoff 坐在椅子上轉圈：一段時間內四個方向都出現', () => {

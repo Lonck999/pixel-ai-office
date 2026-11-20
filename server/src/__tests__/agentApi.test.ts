@@ -122,9 +122,9 @@ describe('agent API（真的 runner 程序，fake 模式）', () => {
     expect(res.statusCode).toBe(201)
   })
 
-  it('列出公司的 16 個 agent（#88），一開始都閒置', async () => {
+  it('列出公司的 17 個 agent（#88、#92），一開始都閒置', async () => {
     const res = await agents()
-    expect(res.agents).toHaveLength(16)
+    expect(res.agents).toHaveLength(17)
     expect(res.agents.every((a) => a.state === 'idle')).toBe(true)
     expect(res.slots).toEqual({ used: 0, max: 2, queued: 0 })
     expect(res).toMatchObject({ defaultMode: 'fake', auth: 'none' })

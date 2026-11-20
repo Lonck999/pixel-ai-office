@@ -187,7 +187,7 @@
         {
           "type": "department",
           "id": "dev",
-          "label": "照角色做：設計／資料庫／後端／前端／測試",
+          "label": "照角色做：設計／資料庫／後端／前端／測試／優化",
           "department": "development",
           "assign": "role",
           "defaultRole": "backend"

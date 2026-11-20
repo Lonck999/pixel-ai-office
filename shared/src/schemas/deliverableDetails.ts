@@ -404,6 +404,135 @@ export const changeNoteDetailsSchema = z
   })
   .strict()
 
+/* ───────── 開發（#92）：優化工程師（optimization-report） ───────── */
+
+/** 優化的範圍：performance = 效能（查詢、打包大小、載入時間）；refactor = 重構（重複、結構）；dependencies = 拿掉不需要的套件 */
+export const OPTIMIZATION_SCOPES = ['performance', 'refactor', 'dependencies'] as const
+export type OptimizationScope = (typeof OPTIMIZATION_SCOPES)[number]
+export const OPTIMIZATION_SCOPE_NAMES: Record<OptimizationScope, string> = {
+  performance: '效能',
+  refactor: '重構',
+  dependencies: '拿掉不需要的套件',
+}
+
+/**
+ * 驗證或審查提出的優化需求（#92）：平台照這個開一個工作項目給優化工程師（同樣的目標只開一次）。
+ * hard = 這是硬性的完成條件（例如需求寫「清單 1 秒內載入」）：那就不是另外開優化，而是這一項驗證不過、
+ * 退回原本做的人（驗證報告不能交 pass）
+ */
+export const optimizationRequestSchema = z
+  .object({
+    /** 要達到的目標（例如「清單頁載入 1 秒內」「拿掉重複的日期格式化程式」） */
+    target: nonEmpty(500),
+    /** 證據：量到多少、怎麼量的、哪裡重複 */
+    evidence: nonEmpty(),
+    scope: z.enum(OPTIMIZATION_SCOPES),
+    /** 跟畫面有關（打包大小、載入時間…）：優化做完由畫面驗證員驗證（案件有畫面時） */
+    ui: z.boolean().default(false),
+    hard: z.boolean().default(false),
+  })
+  .strict()
+export type OptimizationRequest = z.infer<typeof optimizationRequestSchema>
+
+/** 優化前後的一項數據（一定要寫怎麼量的） */
+export const optimizationMetricSchema = z
+  .object({
+    /** 量什麼（例如「測試時間」「打包大小」「清單 API 的查詢次數」） */
+    name: nonEmpty(200),
+    /** 單位（ms、KB、次…） */
+    unit: nonEmpty(50),
+    before: z.number().finite(),
+    after: z.number().finite(),
+    /** 越小越好（lower）或越大越好（higher） */
+    betterWhen: z.enum(['lower', 'higher']),
+    /** 怎麼量的（指令、量幾次、取平均或中位數…），別人照著做要量得出來 */
+    method: nonEmpty(),
+  })
+  .strict()
+export type OptimizationMetric = z.infer<typeof optimizationMetricSchema>
+
+export const optimizationDetailsSchema = z
+  .object({
+    /** 這項工作的分支（不能是 main／master） */
+    branch: nonEmpty(200),
+    commits: list(nonEmpty(200), 100).default([]),
+    changedFiles: list(nonEmpty(500), 500).default([]),
+    /** 這次優化的目標 */
+    target: nonEmpty(500),
+    scope: list(z.enum(OPTIMIZATION_SCOPES), 3).min(1, { error: '要寫優化範圍' }),
+    /**
+     * 優化前後的數據（一定要有，平台沒看到就退回）：測試時間、打包大小、查詢次數、載入時間…
+     * 沒有寫在這裡的「變快了」不算數
+     */
+    metrics: list(optimizationMetricSchema, 50).default([]),
+    /** 既有的測試全部要過（不能改變行為）：指令、是否全過、摘要 */
+    tests: z
+      .object({
+        command: nonEmpty(500),
+        passed: z.boolean(),
+        summary: short,
+      })
+      .strict(),
+    /** 有沒有改變行為（一定要是 false：優化不能改功能） */
+    behaviourChanged: z.boolean(),
+    /** 拿掉的套件（scope 有 dependencies 時寫） */
+    removedDependencies: list(nonEmpty(200), 100).default([]),
+    notDone: list(nonEmpty(), 50).default([]),
+  })
+  .strict()
+export type OptimizationDetails = z.infer<typeof optimizationDetailsSchema>
+
+/** 優化數據的問題（平台檢查，有問題就退回優化工程師）：沒有數據、數據不完整 */
+export function checkOptimizationMetrics(details: unknown): string[] {
+  const parsed = optimizationDetailsSchema.safeParse(details)
+  if (!parsed.success) {
+    return [
+      `優化報告（details）格式不對：${parsed.error.issues
+        .slice(0, 3)
+        .map((i) => `${i.path.join('.') || '（整份）'}：${i.message}`)
+        .join('；')}`,
+    ]
+  }
+  if (parsed.data.metrics.length === 0) {
+    return [
+      '優化報告沒有附優化前後的數據（details.metrics：量什麼、單位、優化前、優化後、怎麼量的），平台不收',
+    ]
+  }
+  return []
+}
+
+/** 比較優化前後：哪幾項變好、哪幾項變差；improved = 至少一項變好、而且沒有任何一項變差 */
+export function compareOptimizationMetrics(metrics: ReadonlyArray<OptimizationMetric>): {
+  improved: boolean
+  better: string[]
+  worse: string[]
+  same: string[]
+} {
+  const better: string[] = []
+  const worse: string[] = []
+  const same: string[] = []
+  for (const m of metrics) {
+    const delta = m.betterWhen === 'lower' ? m.before - m.after : m.after - m.before
+    if (delta > 0) better.push(m.name)
+    else if (delta < 0) worse.push(m.name)
+    else same.push(m.name)
+  }
+  return { improved: better.length > 0 && worse.length === 0, better, worse, same }
+}
+
+/** 一項數據寫成白話：「測試時間 12000 → 8000 ms（npm test 跑 3 次取中位數）」 */
+export function describeOptimizationMetric(m: OptimizationMetric): string {
+  return `${m.name} ${m.before} → ${m.after} ${m.unit}（${m.betterWhen === 'lower' ? '越小越好' : '越大越好'}；量法：${m.method}）`
+}
+
+/** 優化需求的去重 key：範圍＋目標（去掉空白、標點、大小寫） */
+export function optimizationKey(scope: OptimizationScope, target: string): string {
+  return `${scope}|${target
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .slice(0, 200)}`
+}
+
 /* ───────── 驗證：驗證報告（verification-report） ───────── */
 
 export const verificationDetailsSchema = z
@@ -441,6 +570,11 @@ export const verificationDetailsSchema = z
     ).default([]),
     /** 重跑開發寫的自動測試 */
     automatedTests: z.object({ command: nonEmpty(500), passed: z.boolean() }).strict(),
+    /**
+     * #92：量到效能／品質目標沒達到時，請平台開優化工作項目給優化工程師（不擋這一項合併）；
+     * 目標是硬性的完成條件（hard=true）就照舊：這一項不過、decision=reject
+     */
+    optimizationRequests: list(optimizationRequestSchema, 10).default([]),
   })
   .strict()
 
@@ -473,6 +607,8 @@ export const reviewDetailsSchema = z
         gatesPassed: list(nonEmpty(100), 10).default([]),
       })
       .strict(),
+    /** #92：看到重複、寫法很慢、不需要的套件：請平台開優化工作項目（不擋這一項合併；hard 不能是 true） */
+    optimizationRequests: list(optimizationRequestSchema, 10).default([]),
   })
   .strict()
 
@@ -514,6 +650,7 @@ export const FORMAT_DETAIL_SCHEMAS = {
   'design-spec': designDetailsSchema,
   skill: skillDetailsSchema,
   'change-note': changeNoteDetailsSchema,
+  'optimization-report': optimizationDetailsSchema,
   'verification-report': verificationDetailsSchema,
   'review-notes': reviewDetailsSchema,
   'handover-doc': handoverDetailsSchema,
@@ -863,10 +1000,27 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
         add(['tests', 'passed'], '自己的測試要全過才能交給驗證部門')
       break
     }
+    case 'optimization-report': {
+      const o = v as FormatDetails<'optimization-report'>
+      if (/^(main|master)$/i.test(o.branch.trim()))
+        add(['branch'], '優化要在自己的分支上做，不能是 main／master')
+      if (d.decision === 'pass' && !o.tests.passed)
+        add(['tests', 'passed'], '既有的測試要全過才能交給驗證部門（優化不能改變行為）')
+      if (d.decision === 'pass' && o.behaviourChanged)
+        add(['behaviourChanged'], '優化不能改變行為；要改功能請退件寫原因')
+      break
+    }
     case 'verification-report': {
       const r = v as FormatDetails<'verification-report'>
       const failed = r.criteria.filter((c) => c.result === 'fail')
       const uiFailed = r.uiChecks.filter((u) => !u.matchesPrototype)
+      r.optimizationRequests.forEach((q, i) => {
+        if (q.hard && d.decision === 'pass')
+          add(
+            ['optimizationRequests', i, 'hard'],
+            '硬性的完成條件沒達到就不能交 pass：把那一項寫成不過、decision=reject（退回原本做的人）',
+          )
+      })
       r.criteria.forEach((c, i) => {
         if (c.result === 'fail' && c.reproSteps.length === 0)
           add(['criteria', i, 'reproSteps'], '不過的項目要寫重現步驟')
@@ -895,6 +1049,13 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
       if (d.decision === 'reject' && mustFix === 0)
         add(['comments'], '退回開發要至少一條「一定要改」')
       if (r.merge.merged && d.decision !== 'pass') add(['merge', 'merged'], '沒通過不能合併')
+      r.optimizationRequests.forEach((q, i) => {
+        if (q.hard)
+          add(
+            ['optimizationRequests', i, 'hard'],
+            '審查提出的優化需求不擋合併（hard 要是 false）；一定要改的請寫成 must-fix 意見',
+          )
+      })
       break
     }
     default:
@@ -1068,6 +1229,35 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
     tests: { command: 'npm test', passed: true, summary: '12 個測試全過' },
     notDone: [],
   },
+  'optimization-report': {
+    branch: 'work/wi-4',
+    commits: ['重構：清單 API 改成一次查詢（拿掉 N+1）'],
+    changedFiles: ['src/api/expenses.ts', 'src/api/__tests__/expenses.test.ts'],
+    target: '清單 API 回應 200 ms 內',
+    scope: ['performance'],
+    metrics: [
+      {
+        name: '清單 API 回應時間',
+        unit: 'ms',
+        before: 840,
+        after: 120,
+        betterWhen: 'lower',
+        method: '種子資料 1000 筆，curl 打 GET /api/expenses 20 次取中位數',
+      },
+      {
+        name: '清單 API 的查詢次數',
+        unit: '次',
+        before: 101,
+        after: 1,
+        betterWhen: 'lower',
+        method: '開 SQL 紀錄（DEBUG=sql）數一次請求的查詢',
+      },
+    ],
+    tests: { command: 'npm test', passed: true, summary: '既有 48 個測試全過（優化前後一樣）' },
+    behaviourChanged: false,
+    removedDependencies: [],
+    notDone: [],
+  },
   'verification-report': {
     criteria: [
       {
@@ -1098,6 +1288,7 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
       },
     ],
     automatedTests: { command: 'npm test', passed: true },
+    optimizationRequests: [],
   },
   'review-notes': {
     comments: [
@@ -1111,6 +1302,7 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
     ],
     filesReviewed: ['src/login.ts', 'src/__tests__/login.test.ts'],
     merge: { merged: true, commit: 'abc1234', gatesPassed: ['verification', 'review'] },
+    optimizationRequests: [],
   },
   'handover-doc': {
     agentDoc: {

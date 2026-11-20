@@ -7,7 +7,11 @@ import {
   HANDOFF_DECISIONS,
   SCHEDULE_WORK_ITEMS_EXAMPLE,
   checkDeliverableDetails,
+  checkOptimizationMetrics,
+  compareOptimizationMetrics,
   composeFakeDeliverable,
+  optimizationKey,
+  workItemSpecSchema,
   deliverableSchema,
   expectedFreshness,
   validateCompanyConfig,
@@ -166,6 +170,87 @@ describe('各交付格式的 details（#65）', () => {
     d.tests.passed = false
     const got = issues('change-note', 'pass', d)
     expect(got).toHaveLength(2)
+  })
+
+  it('#92 優化報告：不能在 main 上、既有測試沒過不能交、不能改變行為', () => {
+    const d = ex('optimization-report')
+    d.branch = 'main'
+    d.tests.passed = false
+    d.behaviourChanged = true
+    const got = issues('optimization-report', 'pass', d)
+    expect(got).toHaveLength(3)
+    expect(got.join()).toContain('不能改變行為')
+    // 沒附數據：格式本身收（假 agent、真的 agent 都會到平台），由平台檢查退回
+    const none = ex('optimization-report')
+    none.metrics = []
+    expect(issues('optimization-report', 'pass', none)).toEqual([])
+    expect(checkOptimizationMetrics(none)).toEqual([
+      expect.stringContaining('沒有附優化前後的數據'),
+    ])
+    expect(checkOptimizationMetrics(ex('optimization-report'))).toEqual([])
+    expect(checkOptimizationMetrics({ branch: 'work/x' })[0]).toContain('格式不對')
+    // 數據要寫怎麼量的
+    const noMethod = ex('optimization-report')
+    noMethod.metrics[0].method = ''
+    expect(issues('optimization-report', 'pass', noMethod).join()).toContain('method')
+  })
+
+  it('#92 優化前後比較：至少一項變好、沒有一項變差才算改善', () => {
+    const m = (before: number, after: number, betterWhen: 'lower' | 'higher' = 'lower') => ({
+      name: `m${before}-${after}`,
+      unit: 'ms',
+      before,
+      after,
+      betterWhen,
+      method: '量 3 次取中位數',
+    })
+    expect(compareOptimizationMetrics([m(10, 5)]).improved).toBe(true)
+    expect(compareOptimizationMetrics([m(10, 10)]).improved).toBe(false)
+    expect(compareOptimizationMetrics([m(10, 5), m(3, 4)])).toMatchObject({
+      improved: false,
+      worse: ['m3-4'],
+    })
+    expect(compareOptimizationMetrics([m(50, 80, 'higher')]).improved).toBe(true)
+    expect(compareOptimizationMetrics([]).improved).toBe(false)
+  })
+
+  it('#92 優化需求：去重 key 不管空白、標點、大小寫；驗證 hard 不能交 pass、審查不能 hard', () => {
+    expect(optimizationKey('performance', '清單 API：200ms 內回應！')).toBe(
+      optimizationKey('performance', '清單 api 200 ms 內回應'),
+    )
+    expect(optimizationKey('refactor', 'x')).not.toBe(optimizationKey('performance', 'x'))
+    const v = ex('verification-report')
+    v.optimizationRequests = [{ target: '1 秒內載入', evidence: '量到 3 秒', scope: 'performance' }]
+    expect(issues('verification-report', 'pass', v)).toEqual([])
+    v.optimizationRequests[0].hard = true
+    expect(issues('verification-report', 'pass', v)).toEqual([
+      expect.stringContaining('硬性的完成條件'),
+    ])
+    v.criteria[0].result = 'fail'
+    v.criteria[0].reproSteps = ['打開清單頁', '量載入時間']
+    expect(issues('verification-report', 'reject', v)).toEqual([])
+    const r = ex('review-notes')
+    r.optimizationRequests = [
+      { target: '重複的格式化', evidence: 'a.ts、b.ts', scope: 'refactor', hard: true },
+    ]
+    expect(issues('review-notes', 'pass', r)).toEqual([expect.stringContaining('hard 要是 false')])
+    r.optimizationRequests[0].hard = false
+    expect(issues('review-notes', 'pass', r)).toEqual([])
+    // 範圍只能是 performance／refactor／dependencies
+    r.optimizationRequests[0].scope = 'speed'
+    expect(issues('review-notes', 'pass', r).join()).toContain('scope')
+  })
+
+  it('#92 排程的工作項目可以寫優化目標（role=optimization）', () => {
+    expect(
+      workItemSpecSchema.parse({
+        id: 'wi-4',
+        title: '清單效能',
+        doneWhen: '200 ms 內',
+        role: 'optimization',
+        optimization: { target: '清單 API 200 ms 內' },
+      }).optimization,
+    ).toEqual({ target: '清單 API 200 ms 內', scope: 'performance', ui: false })
   })
 
   it('驗證：不過要有重現步驟；退件要指出哪一項不過', () => {

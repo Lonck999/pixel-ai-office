@@ -1,0 +1,293 @@
+{
+  "schemaVersion": 1,
+  "tileSize": 16,
+  "grid": {
+    "width": 41,
+    "height": 23
+  },
+  "zones": [
+    {
+      "id": "zone-pm",
+      "name": "專案經理",
+      "kind": "department",
+      "department": "pm",
+      "x": 1,
+      "y": 1,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 2,
+          "y": 4,
+          "agent": "pm-1"
+        },
+        {
+          "x": 4,
+          "y": 4
+        },
+        {
+          "x": 6,
+          "y": 4
+        }
+      ]
+    },
+    {
+      "id": "zone-requirements",
+      "name": "需求部門",
+      "kind": "department",
+      "department": "requirements",
+      "x": 9,
+      "y": 1,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 10,
+          "y": 4,
+          "agent": "requirements-1"
+        },
+        {
+          "x": 12,
+          "y": 4
+        },
+        {
+          "x": 14,
+          "y": 4
+        }
+      ]
+    },
+    {
+      "id": "zone-planning",
+      "name": "規劃部門",
+      "kind": "department",
+      "department": "planning",
+      "x": 17,
+      "y": 1,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 18,
+          "y": 4,
+          "agent": "architect"
+        },
+        {
+          "x": 20,
+          "y": 4,
+          "agent": "scheduler"
+        },
+        {
+          "x": 22,
+          "y": 4
+        }
+      ]
+    },
+    {
+      "id": "zone-research",
+      "name": "資料蒐集部門",
+      "kind": "department",
+      "department": "research",
+      "x": 25,
+      "y": 1,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 26,
+          "y": 4,
+          "agent": "requirement-research"
+        },
+        {
+          "x": 28,
+          "y": 4,
+          "agent": "tech-research"
+        },
+        {
+          "x": 30,
+          "y": 4
+        }
+      ]
+    },
+    {
+      "id": "zone-design",
+      "name": "設計部門",
+      "kind": "department",
+      "department": "design",
+      "x": 33,
+      "y": 1,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 34,
+          "y": 4,
+          "agent": "ui-ux-designer"
+        },
+        {
+          "x": 36,
+          "y": 4,
+          "agent": "interaction-designer"
+        },
+        {
+          "x": 38,
+          "y": 4
+        }
+      ]
+    },
+    {
+      "id": "zone-skills",
+      "name": "技能部門",
+      "kind": "department",
+      "department": "skills",
+      "x": 1,
+      "y": 8,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 2,
+          "y": 11,
+          "agent": "skills-1"
+        },
+        {
+          "x": 4,
+          "y": 11
+        },
+        {
+          "x": 6,
+          "y": 11
+        }
+      ]
+    },
+    {
+      "id": "zone-development",
+      "name": "開發部門",
+      "kind": "department",
+      "department": "development",
+      "x": 9,
+      "y": 8,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 10,
+          "y": 11,
+          "agent": "db-engineer"
+        },
+        {
+          "x": 12,
+          "y": 11,
+          "agent": "backend-engineer"
+        },
+        {
+          "x": 14,
+          "y": 11,
+          "agent": "frontend-engineer"
+        }
+      ]
+    },
+    {
+      "id": "zone-verification",
+      "name": "驗證部門",
+      "kind": "department",
+      "department": "verification",
+      "x": 17,
+      "y": 8,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 18,
+          "y": 11,
+          "agent": "test-engineer"
+        },
+        {
+          "x": 20,
+          "y": 11,
+          "agent": "ui-verifier"
+        },
+        {
+          "x": 22,
+          "y": 11
+        }
+      ]
+    },
+    {
+      "id": "zone-review",
+      "name": "審查部門",
+      "kind": "department",
+      "department": "review",
+      "x": 25,
+      "y": 8,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 26,
+          "y": 11,
+          "agent": "review-1"
+        },
+        {
+          "x": 28,
+          "y": 11
+        },
+        {
+          "x": 30,
+          "y": 11
+        }
+      ]
+    },
+    {
+      "id": "zone-documentation",
+      "name": "文件部門",
+      "kind": "department",
+      "department": "documentation",
+      "x": 33,
+      "y": 8,
+      "w": 7,
+      "h": 6,
+      "seats": [
+        {
+          "x": 34,
+          "y": 11,
+          "agent": "documentation-1"
+        },
+        {
+          "x": 36,
+          "y": 11
+        },
+        {
+          "x": 38,
+          "y": 11
+        }
+      ]
+    },
+    {
+      "id": "pantry",
+      "name": "茶水間",
+      "kind": "pantry",
+      "x": 1,
+      "y": 15,
+      "w": 10,
+      "h": 7
+    },
+    {
+      "id": "meeting",
+      "name": "會議桌",
+      "kind": "meeting",
+      "x": 13,
+      "y": 15,
+      "w": 14,
+      "h": 7
+    },
+    {
+      "id": "cat-bed",
+      "name": "貓窩",
+      "kind": "catBed",
+      "x": 29,
+      "y": 15,
+      "w": 11,
+      "h": 7
+    }
+  ]
+}
