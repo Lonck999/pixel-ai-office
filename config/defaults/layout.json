@@ -69,11 +69,12 @@
         {
           "x": 18,
           "y": 4,
-          "agent": "planning-1"
+          "agent": "architect"
         },
         {
           "x": 20,
-          "y": 4
+          "y": 4,
+          "agent": "scheduler"
         },
         {
           "x": 22,
@@ -120,11 +121,12 @@
         {
           "x": 34,
           "y": 4,
-          "agent": "design-1"
+          "agent": "ui-ux-designer"
         },
         {
           "x": 36,
-          "y": 4
+          "y": 4,
+          "agent": "interaction-designer"
         },
         {
           "x": 38,
@@ -170,15 +172,17 @@
         {
           "x": 10,
           "y": 11,
-          "agent": "development-1"
+          "agent": "db-engineer"
         },
         {
           "x": 12,
-          "y": 11
+          "y": 11,
+          "agent": "backend-engineer"
         },
         {
           "x": 14,
-          "y": 11
+          "y": 11,
+          "agent": "frontend-engineer"
         }
       ]
     },
@@ -195,11 +199,12 @@
         {
           "x": 18,
           "y": 11,
-          "agent": "verification-1"
+          "agent": "test-engineer"
         },
         {
           "x": 20,
-          "y": 11
+          "y": 11,
+          "agent": "ui-verifier"
         },
         {
           "x": 22,

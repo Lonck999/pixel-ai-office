@@ -2,7 +2,7 @@
 
 ## 收到什麼
 
-- 規劃部門的查詢單
+- 規劃部門（架構師或排程規劃師）的查詢單
 
 ## 做什麼
 
@@ -12,4 +12,4 @@
 ## 交出什麼
 
 - 交付格式 `research-report`，`details.queryKind = "tech"`：同需求資料蒐集的格式，**另外一定要有** `costAndLicense`（每個工具或套件的費用與授權，附來源）。
-- 交回**規劃部門**（decision=pass）。
+- 交回發查詢單的**規劃部門** agent（decision=pass）。
