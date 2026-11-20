@@ -20,6 +20,8 @@
 
 已開公司一鍵升級（看板 #89，分支 `feat/company-upgrade`）：大樓總覽與公司清單顯示「有新版部門分工可升級」，預覽差異（agent、工具權限、流程關卡、座位、你改過的地方與沒辦法保留的）後按「升級」，升級前自動備份、之後可以「還原」；有 agent 工作在跑或案件進行中（停在舊的規劃書確認關卡也算）會擋下來並列出原因。API：`GET /api/companies/upgrade-status`、`GET /api/companies/:id/upgrade/preview`、`POST /api/companies/:id/upgrade`、`POST /api/companies/:id/upgrade/rollback`。說明見 `docs/13_部門角色化說明.md`「舊公司怎麼辦」。
 
+成品匯出（看板 #93，分支 `feat/case-export`）：案件頁按「匯出成品」把公司工作區 `main` 打包成 zip（程式碼）與 git bundle（含歷史）下載，同時存在主機 `<資料目錄>/companies/<公司 id>/exports/<案件 id>/`（附 `manifest.json`，每個案件留最新 5 份）；結案時自動存一份。匯出前先做機密掃描，`main` 的內容或歷史裡有像 token、金鑰、`.env` 的東西就整個不匯出（只告訴你檔案與規則，不顯示內容）；還沒結案的案件也能匯出，但會標成「還沒完成的版本」。API：`POST /api/cases/:caseId/export`、`GET /api/cases/:caseId/exports`、`GET /api/cases/:caseId/exports/:exportId/download?kind=zip|bundle`。不會推到 GitHub 或任何遠端。說明見 `docs/14_成品匯出說明.md`。
+
 ## 需要的環境
 
 - Node.js 24（見 `.nvmrc`），npm 11
