@@ -490,3 +490,36 @@ describe('CasesView：需求變更、改派選項、版本紀錄', () => {
     }
   })
 })
+
+describe('CasesView：匯出成品（#93）', () => {
+  it('選了案件才有「匯出成品」按鈕；按下去開對話框並讀這個案件的匯出清單', async () => {
+    const wrapper = mount(CasesView, { attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('[data-test="export-open"]').exists()).toBe(false)
+    await wrapper.find('[data-test="case-row"]').trigger('click')
+    await flushPromises()
+    const button = wrapper.find('[data-test="export-open"]')
+    expect(button.text()).toBe('匯出成品')
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input) === '/api/cases/case-1/exports'
+        ? json({
+            caseId: 'case-1',
+            companyId: 'acme',
+            caseStatus: 'waiting_plan_approval',
+            partialNow: true,
+            keepLatest: 5,
+            exports: [],
+            lastFailure: null,
+          })
+        : base(input, init),
+    )
+    await button.trigger('click')
+    await flushPromises()
+    expect(calls('GET', '/api/cases/case-1/exports')).toHaveLength(1)
+    const dialog = wrapper.find('[data-testid="export-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.find('[data-testid="export-partial-now"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
