@@ -395,6 +395,15 @@ function checkFlow(
       })
     }
   })
+  // 平台代辦（#96）：只有拆分節點可以（照排程開工作單）
+  flow.nodes.forEach((n, ni) => {
+    if (n.type !== 'department' || !n.byPlatform || n.workItems === 'split') return
+    errors.push({
+      file: f,
+      path: `${base}.nodes[${ni}].byPlatform`,
+      message: `${where}的節點「${n.id}」設了 byPlatform（平台代辦、不派 agent），但它不是拆分節點（workItems=split）：平台只會照排程開工作單`,
+    })
+  })
   flow.nodes.forEach((n, ni) => {
     if (n.type !== 'department' || n.workItems !== 'split') return
     const ok = flow.edges.some(

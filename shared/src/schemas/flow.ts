@@ -37,6 +37,11 @@ export const flowNodeSchema = z.discriminatedUnion(
          */
         workItems: z.enum(['split', 'join']).optional(),
         /**
+         * 平台代辦（#96）：只能設在拆分節點（workItems=split）。把通過檢查的排程變成工作單、照角色派工
+         * 是照資料做的事，平台自己做、不派這個部門的 agent（工作單一樣以這個部門的名義發出）
+         */
+        byPlatform: z.boolean().optional(),
+        /**
          * 照工作項目找人（#88）：role = 找 workRoles 有這個工作項目 role 的 agent（可以跨部門，例如 ui-ux 給設計部門），
          * 而且工作項目的依賴（dependsOn）都合併進 main 才派；verifier = 在這個部門裡挑驗證的人
          * （verifiesRoles 有這個 role 的優先；案件不需要畫面時不挑 requiresUi 的 agent）

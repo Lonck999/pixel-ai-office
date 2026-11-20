@@ -689,6 +689,8 @@ export class FlowEngine {
         },
       )
       this.followGate(c, cfg, gate, 'approve', h)
+      // #96：文件部門第一次跑（記錄需求與架構）
+      this.docsAfterArchitecture(c, cfg, gate)
       return c
     })
   }
@@ -2200,6 +2202,8 @@ export class FlowEngine {
       }
       // 文件部門檢查文件跟實際有沒有對不上；對不上就回報案件負責部門（專案經理）
       for (const m of d.mismatches) this.reportMismatch(c, cfg, step, run, m, h)
+      // #96：最終交接文件 → 沒有對不上（或處理完）才交給完成報告
+      if (this.isFinalDocs(step)) this.afterFinalDocs(c, cfg, step, h.id)
       return
     }
     if (step.kind === 'main' && step.workItemId) {
@@ -3091,9 +3095,10 @@ export class FlowEngine {
       g.comment = `${reason}，還有工作要做`
       this.o.bus.publish({ type: 'gate.resolved', gate: { ...g } })
     }
+    this.supersedeAcceptance(c, reason)
     const join = joinNode(flow)
     if (join) {
-      // 匯合節點（彙整回報／整體驗收）與它後面的關卡（例如整體驗收之後的完成報告）都停掉
+      // 匯合節點（彙整回報／整體驗收）、最終交接文件與它後面的關卡（例如整體驗收之後的完成報告）都停掉
       const after = new Set<string>([join.id])
       for (let grew = true; grew;) {
         grew = false
@@ -3110,7 +3115,6 @@ export class FlowEngine {
         }
       }
     }
-    this.supersedeAcceptance(c, reason)
     if (c.status === 'waiting_close_approval') c.status = 'active'
   }
 
@@ -3937,6 +3941,40 @@ export class FlowEngine {
     }
   }
 
+  /**
+   * #96 平台代辦派工：有通過檢查的排程（或確認過的規劃書有工作項目）就由平台以這個部門的名義開工作單，
+   * 不派 agent。沒有工作項目可以照著開（舊的規劃書流程要專案經理自己拆）回 false，照舊派 agent
+   */
+  private platformSplit(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    node: DepartmentNode,
+    s: FlowStep,
+  ): boolean {
+    const target = splitTarget(flow)?.target
+    const schedule = c.handoffs.find((h) => h.id === c.scheduleHandoffId)
+    const plan = c.handoffs.find((h) => h.id === c.approvedPlanHandoffId)
+    const source = schedule && schedule.workItems.length > 0 ? schedule : plan
+    if (!target || !source || source.workItems.length === 0) return false
+    s.status = 'done'
+    s.updatedAt = this.iso()
+    this.note(
+      c,
+      'step.platform',
+      `「${this.deptName(cfg, node.department)}」的派工由平台照${source === schedule ? '排程' : '規劃書'}處理（${source.workItems.length} 個工作項目），不另外派 agent`,
+      { stepId: s.id, handoffId: source.id },
+    )
+    this.splitWorkItems(c, cfg, flow, node, target, s, null, {
+      workItems: [],
+      formatId: source.formatId ?? 'schedule',
+      notes: `平台照${source === schedule ? '通過檢查的排程' : '確認過的規劃書'}開的工作單`,
+      details: source.details,
+    })
+    this.touch(c)
+    return true
+  }
+
   private splitWorkItems(
     c: FlowCase,
     cfg: FlowCompanyConfig,
@@ -3944,8 +3982,9 @@ export class FlowEngine {
     node: DepartmentNode,
     target: DepartmentNode,
     step: FlowStep,
-    run: AgentRun,
-    d: Deliverable,
+    /** null = 平台代辦（#96），沒有 agent 的工作 */
+    run: AgentRun | null,
+    d: Pick<Deliverable, 'workItems' | 'formatId' | 'notes' | 'details'>,
   ): void {
     // #88：有通過檢查的排程就照排程（角色、依賴、優先程度、預計完成時間）；舊版設定照確認過的規劃書
     const schedule = c.handoffs.find((h) => h.id === c.scheduleHandoffId)
@@ -4028,7 +4067,7 @@ export class FlowEngine {
         workItems: [{ ...spec, id: item.id, dependsOn: item.dependsOn }],
         details: d.details,
         workItemId: item.id,
-        runId: run.id,
+        runId: run?.id ?? null,
         attachments: source
           ? [
               {
@@ -4139,18 +4178,8 @@ export class FlowEngine {
             .at(-1)?.id,
       )
       .filter((x): x is string => typeof x === 'string')
-    this.createStep(c, {
-      kind: 'main',
-      flowId: flow.id,
-      node: join,
-      workItemId: null,
-      inputHandoffIds: inputs,
-    })
-    this.note(
-      c,
-      'work-items.joined',
-      `所有工作項目都完成，交給「${this.deptName(cfg, join.department)}」彙整回報`,
-    )
+    // #96：文件部門先寫最終交接文件（只在兩個時間點跑的設定才有），再彙整回報
+    this.finalDocsThenProceed(c, cfg, flow, join, inputs, '所有工作項目都完成')
   }
 
   private openPlanGate(
@@ -4336,12 +4365,179 @@ export class FlowEngine {
     })
   }
 
+  /* ───────── #96 文件部門只跑兩次：架構核准後、整體驗收結束後 ───────── */
+
+  /** 只在兩個時間點跑的文件部門（receivesAllDeliverables＋documentsAtMilestones，而且有 agent） */
+  private milestoneDocs(cfg: FlowCompanyConfig): DepartmentConfig | undefined {
+    return cfg.departments.departments.find(
+      (d) =>
+        d.permissions.receivesAllDeliverables &&
+        d.permissions.documentsAtMilestones &&
+        d.agents.length > 0,
+    )
+  }
+
+  /** 這一步是不是文件部門的「最終交接文件」（掛在匯合節點上；做完才交給完成報告） */
+  private isFinalDocs(s: FlowStep): boolean {
+    return s.kind === 'copy' && s.flowId !== null && s.nodeId !== null
+  }
+
+  /** 第一次：架構文件（規劃書）核准了 → 文件部門把需求文件與架構文件記錄下來（不擋後面的排程、派工） */
+  private docsAfterArchitecture(c: FlowCase, cfg: FlowCompanyConfig, gate: CaseGate): void {
+    const docs = this.milestoneDocs(cfg)
+    if (!docs) return
+    const req = this.currentVersion(c)?.handoffId
+    const inputs = [...(req ? [req] : []), ...(gate.handoffId ? [gate.handoffId] : [])]
+    if (inputs.length === 0) return
+    const st = this.createStep(c, {
+      kind: 'copy',
+      flowId: null,
+      nodeId: null,
+      departmentId: docs.id,
+      agentId: null,
+      workItemId: null,
+      inputHandoffIds: inputs,
+    })
+    this.note(
+      c,
+      'docs.milestone',
+      `${gate.kind === 'architecture' ? '架構文件' : '規劃書'}核准了：「${docs.name}」記錄需求與架構（整個案件第一次；之後各關的交付由平台留紀錄，不再每一關跑一次）`,
+      { stepId: st.id },
+    )
+  }
+
+  /**
+   * 第二次：所有工作項目都合併、整體驗收結束 → 文件部門寫最終交接文件、成品說明，檢查文件跟實際有沒有對不上；
+   * 做完才交給下一關（完成報告）。公司沒有這種文件部門就直接交下一關
+   */
+  private finalDocsThenProceed(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    join: DepartmentNode,
+    inputs: string[],
+    what: string,
+  ): void {
+    const docs = this.milestoneDocs(cfg)
+    if (!docs) return this.proceedFromJoin(c, cfg, flow, join, inputs, what)
+    const req = this.currentVersion(c)?.handoffId
+    const extra = [req, c.approvedPlanHandoffId, c.scheduleHandoffId].filter(
+      (x): x is string => typeof x === 'string' && !inputs.includes(x),
+    )
+    const st = this.createStep(c, {
+      kind: 'copy',
+      flowId: flow.id,
+      nodeId: join.id,
+      departmentId: docs.id,
+      agentId: null,
+      workItemId: null,
+      inputHandoffIds: [...new Set([...extra, ...inputs])],
+    })
+    this.note(
+      c,
+      'docs.final',
+      `${what}：「${docs.name}」寫最終交接文件與成品說明、檢查文件跟實際有沒有對不上（整個案件第二次、也是最後一次），做完才寫完成報告`,
+      { stepId: st.id },
+    )
+  }
+
+  /** 匯合之後交給下一關：整體驗收節點 → 它的下一關（完成報告）；舊流程（匯合節點就是完成報告）→ 匯合節點自己 */
+  private proceedFromJoin(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    join: DepartmentNode,
+    inputs: string[],
+    what: string,
+  ): void {
+    if (!join.acceptance) {
+      this.createStep(c, {
+        kind: 'main',
+        flowId: flow.id,
+        node: join,
+        workItemId: null,
+        inputHandoffIds: inputs,
+      })
+      this.note(
+        c,
+        'work-items.joined',
+        `${what}，交給「${this.deptName(cfg, join.department)}」彙整回報`,
+      )
+      return
+    }
+    for (const e of outEdges(flow, join.id, 'handoff')) {
+      const t = findNode(flow, e.to)
+      if (t?.type !== 'department') continue
+      this.createStep(c, {
+        kind: 'main',
+        flowId: flow.id,
+        node: t,
+        workItemId: null,
+        inputHandoffIds: inputs,
+      })
+      this.note(
+        c,
+        'work-items.joined',
+        `${what}，交給「${this.deptName(cfg, t.department)}」彙整回報`,
+      )
+    }
+  }
+
+  /** 最終交接文件交出了：沒有還沒處理完的「文件對不上」就交給下一關；有就等處理完（resumeFinalDocs） */
+  private afterFinalDocs(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    docsHandoffId: string | null,
+  ): void {
+    const flow = step.flowId ? findFlow(cfg.flows, step.flowId) : undefined
+    const join = flow && step.nodeId ? findNode(flow, step.nodeId) : undefined
+    if (!flow || join?.type !== 'department') return
+    const open = c.mismatches.filter((m) => m.status !== 'resolved' && m.status !== 'cancelled')
+    if (open.length > 0) {
+      if (step.status !== 'waiting_handoff') {
+        step.status = 'waiting_handoff'
+        this.note(
+          c,
+          'docs.final-waiting',
+          `最終交接文件交出了，但有 ${open.length} 件文件與實際對不上還沒處理完（${open.map((m) => m.document).join('、')}）：處理完才寫完成報告`,
+          { stepId: step.id },
+        )
+      }
+      return
+    }
+    step.status = 'done'
+    const docsOut =
+      docsHandoffId ??
+      c.handoffs.filter((h) => h.kind === 'docs' && step.runIds.includes(h.runId ?? '')).at(-1)?.id
+    this.proceedFromJoin(
+      c,
+      cfg,
+      flow,
+      join,
+      [...step.inputHandoffIds, ...(docsOut ? [docsOut] : [])],
+      '最終交接文件寫好了',
+    )
+  }
+
+  /** 等「文件對不上」處理完的最終交接文件：都處理完了就繼續（要改實作的話這一步已經被取消，全部做完會重來） */
+  private resumeFinalDocs(c: FlowCase, cfg: FlowCompanyConfig): void {
+    if (!isOpen(c)) return
+    for (const st of c.steps) {
+      if (st.status !== 'waiting_handoff' || !this.isFinalDocs(st)) continue
+      this.afterFinalDocs(c, cfg, st, null)
+      if ((st.status as FlowStep['status']) === 'done') this.touch(c)
+    }
+  }
+
   /** 文件部門（receivesAllDeliverables）收到每一關的副本；同一案件還沒派出的副本合成一件 */
   private copyToDocs(c: FlowCase, cfg: FlowCompanyConfig, src: Handoff): void {
     for (const docs of cfg.departments.departments.filter(
       (d) => d.permissions.receivesAllDeliverables,
     )) {
       if (src.from.departmentId === docs.id) continue
+      // #96：文件部門只在兩個時間點跑，不再每一關收一份副本（交接單本身平台都留著）
+      if (docs.permissions.documentsAtMilestones) continue
       const h = this.addHandoff(
         c,
         {
@@ -5408,25 +5604,13 @@ export class FlowEngine {
       ...(summary ? [summary.id] : []),
       ...extraInputs,
     ]
-    for (const e of outEdges(flow, join.id, 'handoff')) {
-      const t = findNode(flow, e.to)
-      if (t?.type === 'department') {
-        this.createStep(c, {
-          kind: 'main',
-          flowId: flow.id,
-          node: t,
-          workItemId: null,
-          inputHandoffIds: inputs,
-        })
-        this.note(
-          c,
-          'work-items.joined',
-          `所有工作項目都完成${summary ? '、整體驗收結束' : ''}，交給「${this.deptName(cfg, t.department)}」彙整回報`,
-        )
-      } else if (t?.type === 'end' && summary) {
-        this.reachEnd(c, cfg, flow, t, summary)
-      }
-    }
+    const what = `所有工作項目都完成${summary ? '、整體驗收結束' : ''}`
+    const direct = outEdges(flow, join.id, 'handoff')
+      .map((e) => findNode(flow, e.to))
+      .find((t) => t?.type === 'end')
+    if (direct?.type === 'end' && summary) return this.reachEnd(c, cfg, flow, direct, summary)
+    // #96：文件部門先寫最終交接文件，再交給完成報告
+    this.finalDocsThenProceed(c, cfg, flow, join, inputs, what)
   }
 
   /** 最近一輪有結果的整體驗收的白話摘要（沒有驗收過回 null） */
@@ -5442,10 +5626,13 @@ export class FlowEngine {
   private async dispatchPending(): Promise<void> {
     for (const c of this.cases.values()) {
       if (c.status === 'cancelled') continue
-      const pending = c.steps.filter((s) => s.status === 'pending')
-      if (pending.length === 0) continue
+      const waitingDocs = c.steps.some((s) => s.status === 'waiting_handoff' && this.isFinalDocs(s))
+      if (!waitingDocs && !c.steps.some((s) => s.status === 'pending')) continue
       const cfg = await this.cfgSafe(c.companyId)
       if (!cfg || cfg.company.status === 'archived') continue
+      // #96：等「文件對不上」處理完的最終交接文件，處理完了就繼續
+      if (waitingDocs) this.resumeFinalDocs(c, cfg)
+      const pending = c.steps.filter((s) => s.status === 'pending')
       for (const s of pending) {
         if (c.status === 'closed' && s.kind !== 'copy') continue
         await this.dispatch(c, cfg, s)
@@ -5457,6 +5644,17 @@ export class FlowEngine {
     // #88：照工作項目的角色找人（可以跨部門）、依賴還沒合併進 main 就先等；驗證挑測試工程師或畫面驗證員
     const rFlow = s.flowId ? findFlow(cfg.flows, s.flowId) : undefined
     const rNode = rFlow && s.nodeId ? findNode(rFlow, s.nodeId) : undefined
+    // #96：平台代辦的拆分節點（照排程開工作單）不派 agent
+    if (
+      rFlow &&
+      rNode?.type === 'department' &&
+      rNode.byPlatform &&
+      rNode.workItems === 'split' &&
+      s.kind === 'main' &&
+      !s.workItemId
+    ) {
+      if (this.platformSplit(c, cfg, rFlow, rNode, s)) return
+    }
     if (rNode?.type === 'department' && rNode.assign && s.kind === 'main' && s.workItemId) {
       const r = this.routeStep(c, cfg, rNode, s)
       if (r === 'wait') return
@@ -5710,6 +5908,12 @@ export class FlowEngine {
     s: FlowStep,
     node: FlowNode | undefined,
   ): string {
+    if (s.kind === 'copy' && this.isFinalDocs(s)) {
+      return '所有工作項目都合併進 main、整體驗收結束了（結果在收到的交接單裡）。這是這個案件你第二次、也是最後一次工作：寫最終的交接文件（做了什麼、怎麼安裝與啟動、怎麼操作、已知限制、整體驗收結果與無法驗證的項目）、成品說明（`docs/README.md`）、決定紀錄，每份附白話摘要；並且**對照 main 上實際的程式**檢查文件（含需求文件、架構文件）跟實際有沒有對不上，有就填 mismatches（哪份文件、文件寫什麼、實際是什麼、證據）'
+    }
+    if (s.kind === 'copy' && this.milestoneDocs(cfg)?.id === s.departmentId) {
+      return '架構文件核准了。這是這個案件你第一次工作（第二次在整體驗收結束後）：把收到的需求文件與架構文件整理進交接文件（要做什麼、怎樣算做好、系統怎麼分、為什麼這樣選），每份附白話摘要。之後各關的交付由平台留紀錄，不用你逐關更新'
+    }
     if (s.kind === 'copy')
       return '把收到的各關交付更新進交接文件、進度紀錄、操作說明（每份附白話摘要）；檢查文件跟實際有沒有對不上，有就填 mismatches（哪份文件、文件寫什麼、實際是什麼、證據）'
     if (s.kind === 'change-draft') {

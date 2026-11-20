@@ -283,6 +283,25 @@ describe('工作項目拆分與匯合（#64）', () => {
     expect(next('pm-report')).toEqual(['done'])
   })
 
+  it('#96 預設設定：派工節點平台代辦、文件部門只在兩個時間點跑；byPlatform 只能設在拆分節點', () => {
+    const raw = loadDefaults()
+    const f = (raw.flows as Loose).flows[1]
+    expect(f.nodes.find((n: Loose) => n.id === 'pm-dispatch')).toMatchObject({
+      workItems: 'split',
+      byPlatform: true,
+    })
+    const docs = (raw.departments as Loose).departments.find((d: Loose) => d.id === 'documentation')
+    expect(docs.permissions).toMatchObject({
+      receivesAllDeliverables: true,
+      documentsAtMilestones: true,
+    })
+    expect(validateCompanyConfig(raw).ok).toBe(true)
+    f.nodes.find((n: Loose) => n.id === 'pm-report').byPlatform = true
+    const r = validateCompanyConfig(raw)
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(formatConfigErrors(r.errors)).toContain('不是拆分節點（workItems=split）')
+  })
+
   it('#94 整體驗收節點：要是匯合節點、要有下一關、同一張圖要有拆分節點', () => {
     const notJoin = loadDefaults()
     const f1 = (notJoin.flows as Loose).flows[1]
