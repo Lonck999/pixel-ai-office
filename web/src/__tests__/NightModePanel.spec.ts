@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { MorningReport, NightModeStatus } from '@pixel-ai-office/shared'
 import NightModePanel from '../components/NightModePanel.vue'
-import { nightModeView } from '../building/nightMode'
+import { criticalAlertViews, nightModeView, reportTitle } from '../building/nightMode'
 import { quotaBars, quotaPauseText, quotaPauseTitle } from '../building/quota'
 
 /** 夜間自動模式的狀態與晨報（docs/12）；時間顯示台灣時間 */
@@ -61,6 +61,8 @@ const REPORT: MorningReport = {
   ],
   queued: [],
   errors: [],
+  alerts: [],
+  timeZone: 'Asia/Taipei',
   text: '☀️ 晨報：11/20 23:00～11/21 09:00（台灣時間）夜間自動模式',
   telegram: { status: 'disabled', error: null },
 }
@@ -117,6 +119,62 @@ describe('nightModeView', () => {
   })
 })
 
+describe('時區（PAO_NIGHT_TZ）', () => {
+  it('狀態與晨報標題用設定的時區，不是固定台灣時間', () => {
+    const tokyo = { ...NIGHT_PAUSED, timeZone: 'Asia/Tokyo' }
+    expect(nightModeView(tokyo)).toMatchObject({
+      nextText: '夜間到 11/21 10:00（Asia/Tokyo 時間）',
+      resumeText: '自動恢復：11/21 04:01（Asia/Tokyo 時間）',
+    })
+    expect(reportTitle({ ...REPORT, timeZone: 'UTC' })).toBe(
+      '11/20 15:00～11/21 01:00（UTC 時間）的晨報',
+    )
+    expect(reportTitle(REPORT)).toBe('11/20 23:00～11/21 09:00（台灣時間）的晨報')
+  })
+})
+
+const ALERT = {
+  id: 'al-1',
+  at: '2026-11-20T18:10:00.000Z',
+  kind: 'container-down' as const,
+  companyId: 'acme',
+  companyName: '公司 acme',
+  reason: '公司「公司 acme」的工作 r-1 失敗，runner 啟動不了：容器沒在跑',
+  action: '已暫停這家公司（其他公司照常跑）',
+  runIds: ['r-1'],
+  night: true,
+  delivery: 'telegram' as const,
+}
+
+describe('重大失敗橫幅', () => {
+  it('criticalAlertViews：標題、時間（設定的時區）、通知方式；按過「知道了」的不列', () => {
+    const s = { ...NIGHT_PAUSED, criticalAlerts: [ALERT] }
+    const [v] = criticalAlertViews(s)
+    expect(v).toMatchObject({
+      id: 'al-1',
+      title: '公司容器掛了或連不到（公司 acme）',
+      meta: '11/21 02:10（台灣時間）・夜間・已送 Telegram',
+    })
+    expect(criticalAlertViews(s, new Set(['al-1']))).toEqual([])
+    expect(criticalAlertViews(DAY)).toEqual([])
+  })
+
+  it('面板顯示橫幅，按「知道了」後收起來（記在 localStorage）', async () => {
+    localStorage.removeItem('pao.dismissedCriticalAlerts')
+    route({ ...NIGHT_PAUSED, criticalAlerts: [ALERT] })
+    const w = mount(NightModePanel, { props: { compact: true } })
+    await flushPromises()
+    const banner = w.get('[data-test="critical-alerts"]')
+    expect(banner.text()).toContain('🚨 重大失敗：公司容器掛了或連不到（公司 acme）')
+    expect(banner.text()).toContain('平台處理：已暫停這家公司')
+    await w.get('[data-alert="al-1"] button').trigger('click')
+    expect(w.find('[data-test="critical-alerts"]').exists()).toBe(false)
+    expect(localStorage.getItem('pao.dismissedCriticalAlerts')).toContain('al-1')
+    w.unmount()
+    localStorage.removeItem('pao.dismissedCriticalAlerts')
+  })
+})
+
 describe('NightModePanel', () => {
   it('完整版：顯示模式、自動恢復時間與晨報', async () => {
     route(NIGHT_PAUSED, [REPORT])
@@ -132,6 +190,44 @@ describe('NightModePanel', () => {
       '/cases?company=acme&case=case-1',
     )
     w.unmount()
+  })
+
+  it('收到 SSE night_mode.updated 馬上重讀（不用等 30 秒輪詢）', async () => {
+    const sources: FakeEventSource[] = []
+    class FakeEventSource {
+      readyState = 1
+      onerror: (() => void) | null = null
+      private readonly listeners = new Map<string, Array<() => void>>()
+      constructor(readonly url: string) {
+        sources.push(this)
+      }
+      addEventListener(type: string, cb: () => void): void {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), cb])
+      }
+      fire(type: string): void {
+        for (const cb of this.listeners.get(type) ?? []) cb()
+      }
+      close(): void {
+        this.readyState = 2
+      }
+    }
+    vi.stubGlobal('EventSource', FakeEventSource)
+    route(DAY)
+    const w = mount(NightModePanel, { props: { compact: true } })
+    await flushPromises()
+    expect(w.get('[data-test="night-mode-label"]').text()).toContain('白天')
+    expect(sources).toHaveLength(1)
+    expect(sources[0]?.url).toBe('/api/agents/stream')
+    route(NIGHT_PAUSED)
+    sources[0]?.fire('night_mode.updated')
+    await flushPromises()
+    expect(w.get('[data-test="night-mode-label"]').text()).toContain('夜間自動')
+    route({ ...NIGHT_PAUSED, criticalAlerts: [ALERT] })
+    sources[0]?.fire('alert.critical')
+    await flushPromises()
+    expect(w.find('[data-test="critical-alerts"]').exists()).toBe(true)
+    w.unmount()
+    expect(sources[0]?.readyState).toBe(2)
   })
 
   it('沒有晨報、後端沒有夜間模式 API 時不擋畫面', async () => {

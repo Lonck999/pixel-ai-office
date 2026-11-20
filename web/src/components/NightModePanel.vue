@@ -2,11 +2,18 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import type { MorningReport, NightModeStatus } from '@pixel-ai-office/shared'
 import { getNightMode, listMorningReports } from '@/api/nightMode'
-import { nightModeView, reportTelegramText, reportTitle } from '@/building/nightMode'
+import {
+  criticalAlertViews,
+  nightModeView,
+  reportTelegramText,
+  reportTitle,
+} from '@/building/nightMode'
+import { useNightModeEvents } from '@/building/useNightModeEvents'
 
 /**
  * 夜間自動模式（docs/12）：現在是白天還是夜間自動、暫停時排好的自動恢復時間、
- * 晚上排著的通知數；完整版（/agents）還列出晨報
+ * 晚上排著的通知數、重大失敗橫幅；完整版（/agents）還列出晨報。
+ * 換時段等變化靠 SSE（night_mode.updated、alert.critical）馬上更新，輪詢當備援
  */
 const props = withDefaults(
   defineProps<{ compact?: boolean; pauseAtPercent?: number; pollMs?: number }>(),
@@ -17,7 +24,34 @@ const status = ref<NightModeStatus | null>(null)
 const reports = ref<MorningReport[]>([])
 const error = ref<string | null>(null)
 const view = computed(() => nightModeView(status.value, props.pauseAtPercent))
+const DISMISS_KEY = 'pao.dismissedCriticalAlerts'
+const dismissed = ref<Set<string>>(loadDismissed())
+const alerts = computed(() => criticalAlertViews(status.value, dismissed.value))
 let timer: ReturnType<typeof setInterval> | null = null
+
+function loadDismissed(): Set<string> {
+  try {
+    const raw = globalThis.localStorage?.getItem(DISMISS_KEY)
+    const list = raw ? (JSON.parse(raw) as unknown) : []
+    return new Set(Array.isArray(list) ? list.filter((x) => typeof x === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
+/** 「知道了」：這台瀏覽器不再顯示這則（記在 localStorage，最多記 100 則） */
+function dismiss(id: string): void {
+  const next = new Set(dismissed.value)
+  next.add(id)
+  dismissed.value = next
+  try {
+    globalThis.localStorage?.setItem(DISMISS_KEY, JSON.stringify([...next].slice(-100)))
+  } catch {
+    // 存不了就只在這次畫面有效
+  }
+}
+
+const events = useNightModeEvents(() => void refresh())
 
 async function refresh(): Promise<void> {
   try {
@@ -33,13 +67,14 @@ async function refresh(): Promise<void> {
 onMounted(() => {
   void refresh()
   timer = setInterval(() => void refresh(), props.pollMs)
+  events.connect()
 })
 
 onUnmounted(() => {
   if (timer) clearInterval(timer)
 })
 
-defineExpose({ refresh })
+defineExpose({ refresh, dismiss })
 </script>
 
 <template>
@@ -50,6 +85,15 @@ defineExpose({ refresh })
     data-test="night-mode"
     aria-label="夜間自動模式"
   >
+    <div v-if="alerts.length > 0" class="alerts" role="alert" data-test="critical-alerts">
+      <div v-for="a in alerts" :key="a.id" class="alert" :data-alert="a.id">
+        <strong>🚨 重大失敗：{{ a.title }}</strong>
+        <button type="button" class="dismiss" @click="dismiss(a.id)">知道了</button>
+        <p>{{ a.reason }}</p>
+        <p>平台處理：{{ a.action }}</p>
+        <p class="sub">{{ a.meta }}</p>
+      </div>
+    </div>
     <div class="head">
       <span class="badge" :class="{ on: view.night }" data-test="night-mode-label">
         {{ view.night ? '🌙' : '☀️' }} {{ view.label }}
@@ -155,5 +199,24 @@ defineExpose({ refresh })
 }
 .waiting {
   font-size: 13px;
+}
+.alerts {
+  margin-bottom: 8px;
+}
+.alert {
+  background: #fdecea;
+  border: 1px solid #e0a19b;
+  border-radius: 4px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  color: #6b1a12;
+  font-size: 13px;
+}
+.alert p {
+  margin: 2px 0;
+}
+.dismiss {
+  float: right;
+  font-size: 12px;
 }
 </style>
