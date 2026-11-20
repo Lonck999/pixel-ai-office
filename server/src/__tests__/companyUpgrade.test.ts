@@ -6,6 +6,7 @@ import type { FastifyInstance } from 'fastify'
 import type {
   ApiErrorResponse,
   CompanyRecord,
+  FlowCase,
   PlatformEvent,
   RunStatus,
   UpgradeBlockers,
@@ -163,6 +164,7 @@ describe('預覽差異', () => {
     expect(p.toolProfiles.changed.sort()).toEqual(['planning', 'verification'])
     expect(p.agents.added.find((a) => a.id === 'db-engineer')?.toolProfile).toBe('database')
     expect(p.deliverableFormats.added.sort()).toEqual([
+      'acceptance-report',
       'architecture-doc',
       'optimization-report',
       'schedule',
@@ -503,7 +505,8 @@ describe('#92 16 個 agent 的公司 → 17 個（加優化工程師）', () => 
     expect(p.agents.renamed).toEqual([])
     expect(p.toolProfiles.added).toEqual(['optimization'])
     expect(p.toolProfiles.changed).toEqual([])
-    expect(p.deliverableFormats.added).toEqual(['optimization-report'])
+    // #94 之後範本還多了整體驗收報告
+    expect(p.deliverableFormats.added).toEqual(['optimization-report', 'acceptance-report'])
     // 關卡一樣（架構核准、結案），進行到一半的流程節點也一樣
     expect(p.gates.removed).toEqual([])
     expect(p.gates.added).toEqual([])
@@ -607,6 +610,90 @@ describe('#92 16 個 agent 的公司 → 17 個（加優化工程師）', () => 
           action: 'upgrade',
         }).ok,
       ).toBe(true)
+    } finally {
+      await h.close()
+    }
+  })
+})
+
+describe('#94 17 個 agent（沒有整體驗收）的公司 → 加整體驗收', () => {
+  const V3_TEMPLATE_DIR = join(HISTORY_DIR, 'v3-17-agents')
+
+  it('預覽：基準是 v3-17-agents，agent 一樣 17 個，多了整體驗收報告格式、圖 2 流程改了，關卡不變', async () => {
+    await legacyCompany('c17', V3_TEMPLATE_DIR)
+    const p = await service.previewUpgrade('c17')
+    expect(p.state).toBe('available')
+    expect(p.baseline).toBe('v3-17-agents')
+    expect(p.agentsBefore).toBe(17)
+    expect(p.agentsAfter).toBe(17)
+    expect(p.agents.added).toEqual([])
+    expect(p.agents.removed).toEqual([])
+    expect(p.toolProfiles.added).toEqual([])
+    expect(p.deliverableFormats.added).toEqual(['acceptance-report'])
+    expect(p.gates.removed).toEqual([])
+    expect(p.gates.added).toEqual([])
+    expect(p.flows.map((f) => f.flowId)).toContain('dispatch-to-done')
+    expect(p.prompts.updated).toEqual(
+      expect.arrayContaining(['prompts/verification.md', 'prompts/test-engineer.md']),
+    )
+    expect(p.blockers.ok).toBe(true)
+    expect(await snapshot(store.configDir('c17'))).toEqual(await snapshot(V3_TEMPLATE_DIR))
+  })
+
+  it('升級 → 圖 2 有整體驗收節點；還原逐位元組一樣；再升級', async () => {
+    await legacyCompany('c17', V3_TEMPLATE_DIR)
+    const dir = store.configDir('c17')
+    const before = await snapshot(dir)
+    const r = await service.upgrade('c17')
+    expect(r).toMatchObject({ changed: true, agentsAfter: 17 })
+    const cfg = await loadCompanyConfigDir(dir)
+    const f2 = cfg.flows.flows.find((f) => f.id === 'dispatch-to-done')!
+    expect(f2.nodes.find((n) => n.id === 'acceptance')).toMatchObject({
+      workItems: 'join',
+      acceptance: true,
+    })
+    expect(cfg.departments.deliverableFormats.some((f) => f.id === 'acceptance-report')).toBe(true)
+    expect((await service.previewUpgrade('c17')).state).toBe('current')
+
+    await service.rollbackUpgrade('c17')
+    const after = await snapshot(dir)
+    expect([...after.keys()].sort()).toEqual([...before.keys()].sort())
+    for (const [k, buf] of before) expect(after.get(k)!.equals(buf), k).toBe(true)
+    expect((await service.upgrade('c17')).changed).toBe(true)
+  })
+
+  it('舊流程的案件：停在架構核准或結案確認可以升級；派工中的擋下。升級後停在結案確認的照常結案', async () => {
+    const legacy = await loadCompanyConfigDir(V3_TEMPLATE_DIR)
+    const next = await loadCompanyConfigDir(TEMPLATE_DIR)
+    const h = await createHarness()
+    try {
+      await h.companies.add('acme', { template: V3_TEMPLATE_DIR })
+      const blockers = (c: FlowCase) =>
+        findBlockers({
+          runs: [],
+          cases: [c],
+          currentFlows: legacy.flows,
+          targetFlows: next.flows,
+          action: 'upgrade',
+        })
+      let c = await h.engine.createCase('acme', { idea: '做一個記帳的小工具', fake: script([]) })
+      c = await settle(h, c.id)
+      expect(c.status).toBe('waiting_architecture_approval')
+      expect(blockers(c).ok).toBe(true)
+      await h.engine.approvePlan(c.id, {})
+      c = await settle(h, c.id, 30_000)
+      expect(c.status).toBe('waiting_close_approval')
+      expect(c.acceptanceRounds).toEqual([])
+      expect(blockers(c).ok).toBe(true)
+      // 換成新流程（有整體驗收）之後，停在結案確認的舊案件照常結案
+      await h.companies.add('acme', { template: TEMPLATE_DIR })
+      expect((await h.engine.approveClose(c.id)).status).toBe('closed')
+      // 新案件走新流程
+      let n = await h.engine.createCase('acme', { idea: '第二個', fake: script([]) })
+      n = await settle(h, n.id)
+      await h.engine.approvePlan(n.id, {})
+      n = await settle(h, n.id, 30_000)
+      expect(n.acceptanceRounds.map((r) => r.status)).toEqual(['passed'])
     } finally {
       await h.close()
     }

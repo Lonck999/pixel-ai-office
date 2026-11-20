@@ -95,7 +95,8 @@ describe('預設公司設定', () => {
     expect(f2?.nodes.find((n) => n.id === 'dev')).toMatchObject({ assign: 'role' })
     expect(f2?.nodes.find((n) => n.id === 'verify')).toMatchObject({ assign: 'verifier' })
     const rejects = f2?.edges.filter((e) => e.kind === 'reject').map((e) => `${e.from}->${e.to}`)
-    expect(rejects).toEqual(['verify->dev', 'review->dev'])
+    // #94：整體驗收不過 → 開修正工作項目給開發
+    expect(rejects).toEqual(['verify->dev', 'review->dev', 'acceptance->dev'])
   })
 
   it('格局有每個部門一區，加上茶水間、會議桌、貓窩', () => {
@@ -262,13 +263,49 @@ describe('錯誤的設定', () => {
 })
 
 describe('工作項目拆分與匯合（#64）', () => {
-  it('預設流程：專案經理分派是拆分節點、回報是匯合節點', () => {
+  it('預設流程：專案經理分派是拆分節點、整體驗收是匯合節點（#94），通過才到完成報告', () => {
     const result = validateCompanyConfig(loadDefaults())
     if (!result.ok) throw new Error(formatConfigErrors(result.errors))
     const f = result.config.flows.flows[1]!
     const byId = new Map(f.nodes.map((n) => [n.id, n]))
     expect(byId.get('pm-dispatch')).toMatchObject({ workItems: 'split' })
-    expect(byId.get('pm-report')).toMatchObject({ workItems: 'join' })
+    expect(byId.get('acceptance')).toMatchObject({
+      workItems: 'join',
+      acceptance: true,
+      department: 'verification',
+      agent: 'test-engineer',
+    })
+    expect(byId.get('pm-report')).not.toHaveProperty('workItems')
+    const next = (id: string) =>
+      f.edges.filter((e) => e.from === id && e.kind === 'handoff').map((e) => e.to)
+    expect(next('review')).toEqual(['acceptance'])
+    expect(next('acceptance')).toEqual(['pm-report'])
+    expect(next('pm-report')).toEqual(['done'])
+  })
+
+  it('#94 整體驗收節點：要是匯合節點、要有下一關、同一張圖要有拆分節點', () => {
+    const notJoin = loadDefaults()
+    const f1 = (notJoin.flows as Loose).flows[1]
+    delete f1.nodes.find((n: Loose) => n.id === 'acceptance').workItems
+    const r1 = validateCompanyConfig(notJoin)
+    expect(r1.ok).toBe(false)
+    if (!r1.ok) expect(formatConfigErrors(r1.errors)).toContain('要設 workItems=join')
+
+    const noSplit = loadDefaults()
+    const f2 = (noSplit.flows as Loose).flows[1]
+    delete f2.nodes.find((n: Loose) => n.id === 'pm-dispatch').workItems
+    const r2 = validateCompanyConfig(noSplit)
+    expect(r2.ok).toBe(false)
+    if (!r2.ok) expect(formatConfigErrors(r2.errors)).toContain('沒有拆分節點')
+
+    // 舊的設定（匯合節點是完成報告、沒有整體驗收）照樣合法
+    const old = loadDefaults()
+    const f3 = (old.flows as Loose).flows[1]
+    f3.nodes = f3.nodes.filter((n: Loose) => n.id !== 'acceptance')
+    f3.nodes.find((n: Loose) => n.id === 'pm-report').workItems = 'join'
+    f3.edges = f3.edges.filter((e: Loose) => !String(e.id).startsWith('e-acceptance'))
+    f3.edges.find((e: Loose) => e.id === 'e-review-merge').to = 'pm-report'
+    expect(validateCompanyConfig(old).ok).toBe(true)
   })
 
   it('拆分節點沒有交給部門的邊、兩個拆分節點都會被擋下', () => {

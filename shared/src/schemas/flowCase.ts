@@ -67,6 +67,8 @@ export const HANDOFF_KINDS = [
   'impact',
   'reassign',
   'mismatch',
+  /** #94 整體驗收：平台列的驗收條件、驗證部門的驗收報告、平台彙整的結果 */
+  'acceptance',
 ] as const
 export type HandoffKind = (typeof HANDOFF_KINDS)[number]
 
@@ -175,7 +177,9 @@ export const workItemSchema = z
     /** 結案前使用者試用發現問題而加的 */
     fromUserReturn: z.boolean(),
     /** 從哪裡來：plan = 規劃書；user-return = 結案前使用者回報；mismatch = 文件部門發現實作與文件對不上 */
-    source: z.enum(['plan', 'user-return', 'mismatch', 'optimization']).default('plan'),
+    source: z
+      .enum(['plan', 'user-return', 'mismatch', 'optimization', 'acceptance'])
+      .default('plan'),
     /** 因為需求變更重做過幾次 */
     redoCount: z.number().int().min(0).default(0),
     /**
@@ -231,6 +235,8 @@ export const STEP_KINDS = [
   'skill-review',
   'skill-verify',
   'skill-revise',
+  /** #94 整體驗收（在主線工作樹，所有工作項目都合併之後） */
+  'acceptance',
 ] as const
 export type StepKind = (typeof STEP_KINDS)[number]
 
@@ -305,6 +311,8 @@ export const QUESTION_KINDS = [
   'escalation-stuck',
   'failure',
   'mismatch',
+  /** #94 整體驗收好幾輪都沒過，專案經理找使用者 */
+  'acceptance',
 ] as const
 export type QuestionKind = (typeof QUESTION_KINDS)[number]
 export const QUESTION_STATUSES = ['open', 'answered', 'resolved', 'cancelled'] as const
@@ -323,6 +331,8 @@ export const QUESTION_CHOICE_IDS = [
   'instruct',
   'doc-fix',
   'dev-fix',
+  /** #94 整體驗收沒過也照現在的結果寫完成報告（沒過的項目列給使用者） */
+  'accept-anyway',
 ] as const
 export type QuestionChoiceId = (typeof QUESTION_CHOICE_IDS)[number]
 export const questionChoiceSchema = z
@@ -401,6 +411,136 @@ export const caseGateSchema = z
   })
   .strict()
 export type CaseGate = z.infer<typeof caseGateSchema>
+
+/* ───────── #94 整體驗收 ───────── */
+
+export const ACCEPTANCE_ROUND_STATUSES = [
+  /** 驗證部門正在驗 */
+  'running',
+  /** 每一項都沒有不過（無法驗證的列給使用者） */
+  'passed',
+  /** 有不過的：平台開了修正工作項目（或在等使用者決定） */
+  'failed',
+  /** 使用者決定不修了，照現在的結果寫完成報告 */
+  'accepted',
+  /** 中途有新工作（需求變更、取消）這一輪不算 */
+  'cancelled',
+  /** 驗完之後又有新工作（需求變更、結案前退回、文件對不上要改實作）：全部做完要再驗一次 */
+  'superseded',
+] as const
+export type AcceptanceRoundStatus = (typeof ACCEPTANCE_ROUND_STATUSES)[number]
+
+export const acceptanceResultSchema = z
+  .object({
+    id: idSchema,
+    text: text(4000),
+    result: z.enum(['pass', 'fail', 'not-verifiable']),
+    evidence: text(4000).default(''),
+    howVerified: text(4000).default(''),
+    fixRole: idSchema.nullable().default(null),
+    fixHint: text(4000).default(''),
+    /** 哪些驗證的人驗了這一項（agent id） */
+    by: z.array(idSchema).default([]),
+  })
+  .strict()
+export type AcceptanceCriterionResult = z.infer<typeof acceptanceResultSchema>
+
+export const acceptanceRoundSchema = z
+  .object({
+    round: z.number().int().min(1),
+    status: z.enum(ACCEPTANCE_ROUND_STATUSES),
+    /** 這一輪照哪一版需求文件驗（沒有需求文件 = null，改用工作項目的完成條件） */
+    requirementVersion: z.number().int().nullable().default(null),
+    /** 平台列的驗收條件（編號＋原文） */
+    criteria: z.array(z.object({ id: idSchema, text: text(4000) }).strict()).default([]),
+    /** 平台列驗收條件的交接單 */
+    criteriaHandoffId: z.string().nullable().default(null),
+    /** 這一輪誰要驗（依序）：測試工程師；案件有畫面再加畫面驗證員 */
+    verifiers: z
+      .array(
+        z
+          .object({
+            departmentId: idSchema,
+            agentId: idSchema,
+            /** 驗收報告的交接單（還沒交 = null） */
+            handoffId: z.string().nullable().default(null),
+          })
+          .strict(),
+      )
+      .default([]),
+    /** 彙整後每一項的結果（有人說不過就是不過；有人說過、沒人說不過就是過；都驗不了就是無法驗證） */
+    results: z.array(acceptanceResultSchema).default([]),
+    /** 在 main 上跑的完整測試 */
+    fullTests: z
+      .array(
+        z
+          .object({
+            agentId: idSchema,
+            command: text(500),
+            passed: z.boolean(),
+            summary: text(4000).default(''),
+          })
+          .strict(),
+      )
+      .default([]),
+    /** 這一輪不過，平台開的修正工作項目 */
+    fixWorkItemIds: z.array(z.string()).default([]),
+    /** 平台彙整結果的交接單 */
+    summaryHandoffId: z.string().nullable().default(null),
+    startedAt: iso,
+    finishedAt: iso.nullable().default(null),
+  })
+  .strict()
+export type AcceptanceRound = z.infer<typeof acceptanceRoundSchema>
+
+/** 一輪整體驗收的數字（給結案確認、Telegram、網頁用） */
+export function acceptanceCounts(r: Pick<AcceptanceRound, 'results'>): {
+  total: number
+  pass: number
+  fail: number
+  notVerifiable: number
+} {
+  return {
+    total: r.results.length,
+    pass: r.results.filter((x) => x.result === 'pass').length,
+    fail: r.results.filter((x) => x.result === 'fail').length,
+    notVerifiable: r.results.filter((x) => x.result === 'not-verifiable').length,
+  }
+}
+
+/**
+ * 整體驗收的白話摘要（完成報告與結案確認用）：第幾輪、幾項通過、完整測試、
+ * 無法驗證的項目逐項列出（請使用者自己確認）、使用者決定不修的不過項目
+ */
+export function describeAcceptance(r: AcceptanceRound): string {
+  const n = acceptanceCounts(r)
+  const head =
+    r.status === 'accepted'
+      ? `整體驗收（第 ${r.round} 輪）：還有 ${n.fail} 項不過，你決定照現在的結果結案`
+      : r.status === 'passed'
+        ? `整體驗收通過（第 ${r.round} 輪）`
+        : r.status === 'failed'
+          ? `整體驗收沒過（第 ${r.round} 輪）`
+          : `整體驗收（第 ${r.round} 輪）`
+  const lines = [
+    `${head}：${n.total} 項驗收條件，${n.pass} 項通過、${n.fail} 項不過、${n.notVerifiable} 項無法驗證${r.requirementVersion ? `（照需求文件 v${r.requirementVersion}）` : ''}`,
+    ...r.fullTests.map(
+      (t) =>
+        `完整測試（${t.agentId}）：${t.command} → ${t.passed ? '通過' : '沒過'}${t.summary ? `（${t.summary}）` : ''}`,
+    ),
+  ]
+  const failed = r.results.filter((x) => x.result === 'fail')
+  if (failed.length > 0) {
+    lines.push('不過的項目：')
+    for (const x of failed) lines.push(`- ${x.id} ${x.text}：${x.evidence || '（沒寫）'}`)
+  }
+  const nv = r.results.filter((x) => x.result === 'not-verifiable')
+  if (nv.length > 0) {
+    lines.push('無法驗證、請你自己確認的項目：')
+    for (const x of nv) lines.push(`- ${x.id} ${x.text}：${x.howVerified || '（沒寫原因）'}`)
+  }
+  return lines.join('\n')
+}
 
 /* ───────── 案件 ───────── */
 
@@ -608,6 +748,29 @@ export const fakeRuleSchema = z
     /** #92 優化工程師這次的數據：ok（預設，有改善）／missing（沒附）／not-improved（沒有改善） */
     metrics: z.enum(['ok', 'missing', 'not-improved']).optional(),
     /**
+     * #94 整體驗收這次的結果（配 stepKind: acceptance）：fail = 第幾項驗收條件不過、交給哪個角色修；
+     * notVerifiable = 第幾項無法驗證；omit = 故意漏掉第幾項（測平台會不會退回重交）。都是從 1 開始的序號
+     */
+    acceptance: z
+      .object({
+        fail: z
+          .array(
+            z
+              .object({
+                criterion: z.number().int().min(1),
+                role: idSchema.optional(),
+                reason: z.string().max(2000).optional(),
+              })
+              .strict(),
+          )
+          .max(100)
+          .default([]),
+        notVerifiable: z.array(z.number().int().min(1)).max(100).default([]),
+        omit: z.array(z.number().int().min(1)).max(100).default([]),
+      })
+      .strict()
+      .optional(),
+    /**
      * #95：假 agent 這次另外寫的檔案（相對這次工作的工作目錄；`../../x` = 主線工作樹的 x）。
      * 用來測「工程師動到主線工作樹 → 平台還原、退件」；只有平台開著假 agent 的檔案動作時才會真的寫
      */
@@ -721,6 +884,8 @@ export const flowCaseSchema = z
      * 每組只處理一次
      */
     holisticPasses: z.array(z.enum(WORK_ITEM_PRIORITIES)).default([]),
+    /** #94 整體驗收的每一輪（舊的案件檔沒有 = 空的） */
+    acceptanceRounds: z.array(acceptanceRoundSchema).default([]),
     nextSeq: z.number().int().min(1),
     createdAt: iso,
     updatedAt: iso,

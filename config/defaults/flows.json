@@ -170,7 +170,7 @@
     {
       "id": "dispatch-to-done",
       "name": "分派到完成",
-      "description": "對應 docs 圖 2（#88 版）：專案經理把排程的工作項目變成工作單；每個工作項目照 role 交給對應的人（設計、資料庫、後端、前端、測試…），依賴的合併進 main 才開工；驗證挑測試工程師或畫面驗證員；審查是最後一關，通過就由審查部門合併。資安、部署部門之後才加（加在審查與回報之間）。",
+      "description": "對應 docs 圖 2（#94 版）：專案經理把排程的工作項目變成工作單；每個工作項目照 role 交給對應的人（設計、資料庫、後端、前端、測試…），依賴的合併進 main 才開工；驗證挑測試工程師或畫面驗證員；審查通過就由審查部門合併。所有工作項目都合併後，驗證部門在 main 上做一次整體驗收（跑完整測試、逐項檢查需求文件的驗收條件；有畫面再加畫面驗證員），不過就開修正工作項目、修好再驗；通過才由專案經理寫完成報告。資安、部署部門之後才加（加在審查與整體驗收之間）。",
       "nodes": [
         {
           "type": "start",
@@ -207,10 +207,18 @@
         },
         {
           "type": "department",
+          "id": "acceptance",
+          "label": "整體驗收：在 main 跑完整測試、逐項檢查驗收條件",
+          "department": "verification",
+          "agent": "test-engineer",
+          "workItems": "join",
+          "acceptance": true
+        },
+        {
+          "type": "department",
           "id": "pm-report",
-          "label": "專案經理：回報給你",
-          "department": "pm",
-          "workItems": "join"
+          "label": "專案經理：完成報告",
+          "department": "pm"
         },
         {
           "type": "end",
@@ -263,9 +271,23 @@
         {
           "id": "e-review-merge",
           "from": "review",
-          "to": "pm-report",
+          "to": "acceptance",
           "kind": "handoff",
           "label": "過：審查部門合併進正式版本"
+        },
+        {
+          "id": "e-acceptance-fix",
+          "from": "acceptance",
+          "to": "dev",
+          "kind": "reject",
+          "label": "有不過的：平台開修正工作項目，修好再驗一次"
+        },
+        {
+          "id": "e-acceptance-report",
+          "from": "acceptance",
+          "to": "pm-report",
+          "kind": "handoff",
+          "label": "整體驗收通過（無法驗證的項目列給你）"
         },
         {
           "id": "e-report",

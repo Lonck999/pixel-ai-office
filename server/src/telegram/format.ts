@@ -81,6 +81,7 @@ const QUESTION_KIND_LABEL: Record<QuestionKind, string> = {
   'escalation-stuck': '工作卡住太久，要你決定',
   failure: '工作失敗，要不要重做',
   mismatch: '文件與實際對不上，要你判斷',
+  acceptance: '整體驗收沒過太多次，要你決定',
 }
 
 function header(lines: string[], ctx: ItemContext, departmentLine: string | null): void {

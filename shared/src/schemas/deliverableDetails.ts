@@ -578,6 +578,96 @@ export const verificationDetailsSchema = z
   })
   .strict()
 
+/* ───────── 驗證：整體驗收報告（acceptance-report，#94） ───────── */
+
+/** 每項驗收條件的結果：過／不過／沒辦法驗（例如要真的金流、要真人判斷好不好看） */
+export const ACCEPTANCE_RESULTS = ['pass', 'fail', 'not-verifiable'] as const
+export type AcceptanceResult = (typeof ACCEPTANCE_RESULTS)[number]
+export const ACCEPTANCE_RESULT_NAMES: Record<AcceptanceResult, string> = {
+  pass: '通過',
+  fail: '不過',
+  'not-verifiable': '無法驗證',
+}
+
+export const acceptanceCriterionSchema = z
+  .object({
+    /** 平台給的驗收條件編號（ac-1、ac-2…）：每一個都要出現剛好一次 */
+    id: idSchema,
+    /** 驗收條件原文（需求文件「怎樣算做好」的那一項） */
+    text: nonEmpty(),
+    result: z.enum(ACCEPTANCE_RESULTS),
+    /** 證據：測試名稱與結果、指令輸出、截圖路徑；不過時寫看到什麼 */
+    evidence: short.default(''),
+    /** 怎麼驗的（跑了什麼、操作了什麼）；無法驗證時寫為什麼沒辦法驗 */
+    howVerified: nonEmpty(),
+    /** 不過時一定要寫：交給哪個工作項目角色修（例如 backend、frontend、db） */
+    fixRole: idSchema.nullable().default(null),
+    /** 不過時：要修什麼（給修的人看） */
+    fixHint: short.default(''),
+  })
+  .strict()
+
+export const acceptanceDetailsSchema = z
+  .object({
+    /** 需求文件每一項驗收條件逐項的結果 */
+    criteria: list(acceptanceCriterionSchema, 300).min(1, {
+      error: '每一項驗收條件都要有結果',
+    }),
+    /** 在 main 上跑的完整測試（指令與結果） */
+    fullTest: z
+      .object({
+        command: nonEmpty(500),
+        passed: z.boolean(),
+        summary: short.default(''),
+        /** 測試沒過、而且不是上面哪一項驗收條件造成的：交給哪個角色修 */
+        fixRole: idSchema.nullable().default(null),
+      })
+      .strict(),
+    /** 建置（有建置步驟才填） */
+    build: z
+      .object({ command: nonEmpty(500), passed: z.boolean(), summary: short.default('') })
+      .strict()
+      .nullable()
+      .default(null),
+    /** 整體結論：有任何一項不過（或測試、建置沒過）就是 fail */
+    verdict: z.enum(['pass', 'fail']),
+  })
+  .strict()
+export type AcceptanceDetails = z.infer<typeof acceptanceDetailsSchema>
+
+/**
+ * 平台檢查整體驗收報告有沒有照需求文件逐項驗（#94）：平台給的每個驗收條件編號都要出現剛好一次、
+ * 不能多出不認得的編號、不過的項目寫的角色（fixRole）要是公司裡有人負責的角色。回傳問題清單（空 = 沒問題）
+ */
+export function checkAcceptanceCoverage(
+  details: Pick<AcceptanceDetails, 'criteria' | 'fullTest'>,
+  expected: ReadonlyArray<{ id: string }>,
+  knownRoles: ReadonlySet<string>,
+): string[] {
+  const out: string[] = []
+  const count = new Map<string, number>()
+  for (const c of details.criteria) count.set(c.id, (count.get(c.id) ?? 0) + 1)
+  const want = new Set(expected.map((e) => e.id))
+  const missing = expected.filter((e) => !count.has(e.id)).map((e) => e.id)
+  if (missing.length > 0) out.push(`少了驗收條件 ${missing.join('、')}（每一項都要有結果）`)
+  const dup = [...count].filter(([, n]) => n > 1).map(([id]) => id)
+  if (dup.length > 0) out.push(`驗收條件 ${dup.join('、')} 出現不只一次（每一項只能有一個結果）`)
+  const extra = [...count.keys()].filter((id) => !want.has(id))
+  if (extra.length > 0) {
+    out.push(`多了平台沒有給的驗收條件編號 ${extra.join('、')}（只能用平台列的編號）`)
+  }
+  const roles = [...knownRoles].join('、')
+  for (const c of details.criteria) {
+    if (c.result === 'fail' && c.fixRole && !knownRoles.has(c.fixRole)) {
+      out.push(`驗收條件 ${c.id} 的 fixRole「${c.fixRole}」沒有 agent 負責（可用：${roles}）`)
+    }
+  }
+  if (details.fullTest.fixRole && !knownRoles.has(details.fullTest.fixRole)) {
+    out.push(`fullTest.fixRole「${details.fullTest.fixRole}」沒有 agent 負責（可用：${roles}）`)
+  }
+  return out
+}
+
 /* ───────── 審查：審查意見（review-notes） ───────── */
 
 export const REVIEW_SEVERITIES = ['must-fix', 'suggest'] as const
@@ -652,6 +742,7 @@ export const FORMAT_DETAIL_SCHEMAS = {
   'change-note': changeNoteDetailsSchema,
   'optimization-report': optimizationDetailsSchema,
   'verification-report': verificationDetailsSchema,
+  'acceptance-report': acceptanceDetailsSchema,
   'review-notes': reviewDetailsSchema,
   'handover-doc': handoverDetailsSchema,
 } as const satisfies Record<string, z.ZodType>
@@ -704,7 +795,11 @@ export function describeEnumFields(schema: z.ZodType): Array<{ path: string; val
 }
 
 /** 退件也一定要有 details 的格式（退件的證據） */
-const DETAILS_REQUIRED_ON_REJECT = new Set<string>(['verification-report', 'review-notes'])
+const DETAILS_REQUIRED_ON_REJECT = new Set<string>([
+  'verification-report',
+  'acceptance-report',
+  'review-notes',
+])
 
 export interface DetailIssue {
   path: Array<string | number>
@@ -1041,6 +1136,42 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
       }
       break
     }
+    case 'acceptance-report': {
+      const r = v as FormatDetails<'acceptance-report'>
+      const seen = new Set<string>()
+      r.criteria.forEach((c, i) => {
+        if (seen.has(c.id))
+          add(['criteria', i, 'id'], `驗收條件「${c.id}」重複了（每一項只能出現一次）`)
+        seen.add(c.id)
+        if (c.result === 'fail' && !c.fixRole)
+          add(['criteria', i, 'fixRole'], '不過的項目要寫交給哪個角色修（fixRole）')
+        if (c.result === 'fail' && c.evidence.trim() === '')
+          add(['criteria', i, 'evidence'], '不過的項目要寫證據（看到什麼）')
+      })
+      const failed = r.criteria.filter((c) => c.result === 'fail').length
+      const broken = !r.fullTest.passed || (r.build !== null && !r.build.passed)
+      if (!r.fullTest.passed && failed === 0 && !r.fullTest.fixRole)
+        add(
+          ['fullTest', 'fixRole'],
+          '完整測試沒過、又沒有哪一項驗收條件不過時，要寫交給哪個角色修（fullTest.fixRole）',
+        )
+      const shouldFail = failed > 0 || broken
+      if (shouldFail && r.verdict !== 'fail')
+        add(
+          ['verdict'],
+          '有不過的項目（或完整測試、建置沒過），verdict 要是 fail；不能降低標準讓它過',
+        )
+      if (!shouldFail && r.verdict !== 'pass')
+        add(
+          ['verdict'],
+          '每一項都沒有不過、測試也過了，verdict 要是 pass（無法驗證的項目不算不過）',
+        )
+      if (d.decision === 'pass' && r.verdict !== 'pass')
+        add([], '整體驗收沒過就不能交 pass：decision 要是 reject')
+      if (d.decision === 'reject' && r.verdict !== 'fail')
+        add([], '整體驗收通過就交 pass；退件（reject）要有不過的項目')
+      break
+    }
     case 'review-notes': {
       const r = v as FormatDetails<'review-notes'>
       const mustFix = r.comments.filter((c) => c.severity === 'must-fix').length
@@ -1093,7 +1224,11 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
     goal: '做一個記帳網頁',
     audience: '自己一個人用',
     outOfScope: ['不做多人共用'],
-    acceptance: ['可以新增一筆支出並在清單看到'],
+    acceptance: [
+      '可以新增一筆支出並在清單看到',
+      '清單依日期排序，最新的在最上面',
+      '重新整理頁面後資料還在',
+    ],
     confirmed: ['只要電腦版與手機版網頁'],
     pending: [],
     chosenForUser: [
@@ -1289,6 +1424,31 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
     ],
     automatedTests: { command: 'npm test', passed: true },
     optimizationRequests: [],
+  },
+  'acceptance-report': {
+    criteria: [
+      {
+        id: 'ac-1',
+        text: '可以新增一筆支出並在清單看到',
+        result: 'pass',
+        evidence: 'tests/expense.test.ts「新增後清單多一筆」通過；瀏覽器實際新增一筆，清單多一筆',
+        howVerified: '在 main 跑 npm test，再啟動程式實際操作一次',
+        fixRole: null,
+        fixHint: '',
+      },
+      {
+        id: 'ac-2',
+        text: '金額可以用信用卡付款',
+        result: 'not-verifiable',
+        evidence: '',
+        howVerified: '需要真的金流帳號，測試環境沒有，沒辦法驗',
+        fixRole: null,
+        fixHint: '',
+      },
+    ],
+    fullTest: { command: 'npm test', passed: true, summary: '52 個測試全過', fixRole: null },
+    build: { command: 'npm run build', passed: true, summary: '建置成功' },
+    verdict: 'pass',
   },
   'review-notes': {
     comments: [

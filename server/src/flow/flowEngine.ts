@@ -5,8 +5,11 @@ import {
   answerQuestionRequestSchema,
   approvePlanRequestSchema,
   changeRequestCreateSchema,
+  acceptanceCounts,
+  checkAcceptanceCoverage,
   checkArchitectureForGate,
   checkDeliverableDetails,
+  describeAcceptance,
   checkOptimizationMetrics,
   checkPlanForGate,
   compareOptimizationMetrics,
@@ -24,6 +27,8 @@ import {
   summarizeCase,
 } from '@pixel-ai-office/shared'
 import type {
+  AcceptanceCriterionResult,
+  AcceptanceRound,
   AgentConfig,
   AgentKey,
   AgentMode,
@@ -146,6 +151,22 @@ export const OPTIMIZATION_ROLE = 'optimization'
 export const HOLISTIC_MIN_DEV_ITEMS = 3
 /** #92 一個案件預設最多幾個優化工作項目 */
 export const DEFAULT_MAX_OPTIMIZATION_ITEMS = 3
+/** #94 整體驗收的交付格式、退件次數的 key、驗證的人在主線工作樹能寫的範圍 */
+export const ACCEPTANCE_FORMAT = 'acceptance-report'
+const ACCEPTANCE_KEY = 'acceptance'
+const ACCEPTANCE_WRITE_GLOBS = ['verification/**'] as const
+/** 公司設定還沒有 acceptance-report 這個格式時（自己加了整體驗收節點的舊設定）用的段落 */
+const ACCEPTANCE_FORMAT_FALLBACK: DeliverableFormat = {
+  id: ACCEPTANCE_FORMAT,
+  name: '整體驗收報告',
+  sections: [
+    '每項驗收條件的結果',
+    '完整測試與建置的指令與結果',
+    '做了什麼',
+    '還缺什麼',
+    '要注意什麼',
+  ],
+}
 /** 有畫面的工作角色（跟畫面有關的優化由畫面驗證員驗證） */
 const UI_WORK_ROLES = new Set(['frontend', 'ui-ux', 'interaction'])
 
@@ -471,6 +492,7 @@ export class FlowEngine {
         reassignments: [],
         mismatches: [],
         holisticPasses: [],
+        acceptanceRounds: [],
         nextSeq: 1,
         createdAt: time,
         updatedAt: time,
@@ -559,6 +581,12 @@ export class FlowEngine {
       )
       if (q.kind === 'mismatch') {
         this.afterMismatchAnswer(c, cfg, q, choice, answer)
+        this.touch(c)
+        return c
+      }
+      // #94：整體驗收好幾輪沒過，使用者決定再修一輪、或照現在的結果寫完成報告
+      if (q.kind === 'acceptance' && !q.stepId) {
+        this.afterAcceptanceAnswer(c, cfg, choice, answer)
         this.touch(c)
         return c
       }
@@ -757,6 +785,7 @@ export class FlowEngine {
       gate.comment = req.comment
       gate.resolvedAt = this.iso()
       c.status = 'active'
+      this.supersedeAcceptance(c, '你試用後還不能結案')
       const fb = this.addHandoff(c, {
         kind: 'gate',
         from: USER,
@@ -839,6 +868,12 @@ export class FlowEngine {
         if (m.status !== 'resolved') m.status = 'cancelled'
       }
       this.abandonSkills(c, '案件取消')
+      for (const r of c.acceptanceRounds) {
+        if (r.status === 'running') {
+          r.status = 'cancelled'
+          r.finishedAt = this.iso()
+        }
+      }
       c.status = 'cancelled'
       c.closedAt = this.iso()
       this.note(c, 'case.cancelled', '案件已取消')
@@ -1699,7 +1734,8 @@ export class FlowEngine {
     workdir: string | null,
   ): string[] {
     if (workdir) return []
-    void s
+    // #94：整體驗收在主線工作樹做，驗證的人只能寫 verification/
+    if (s.kind === 'acceptance') return [...ACCEPTANCE_WRITE_GLOBS]
     return [...(this.toolProfileOf(cfg, dept, agent)?.writePaths ?? [])]
   }
 
@@ -1929,6 +1965,10 @@ export class FlowEngine {
   ): void {
     const flow = step.flowId ? findFlow(cfg.flows, step.flowId) : undefined
     const node = flow && step.nodeId ? findNode(flow, step.nodeId) : undefined
+    // #94：整體驗收的人動到 verification/ 以外：這份報告不算，請同一個人重交
+    if (flow && node?.type === 'department' && step.kind === 'acceptance') {
+      return this.retryAcceptanceReport(c, cfg, step, run, flow, node, reason)
+    }
     if (!flow || node?.type !== 'department' || step.kind !== 'main') {
       return this.onFailure(c, cfg, step, run, reason)
     }
@@ -2137,6 +2177,7 @@ export class FlowEngine {
         return
       }
     }
+    if (step.kind === 'acceptance') return this.onAcceptanceReport(c, cfg, step, run, d)
     if (step.kind === 'request') return this.onReply(c, cfg, step, run, d)
     if (step.kind === 'change-draft') return this.onChangeDraft(c, cfg, step, run, d)
     if (step.kind === 'change-impact') return this.onChangeImpact(c, cfg, step, run, d)
@@ -3052,11 +3093,45 @@ export class FlowEngine {
     }
     const join = joinNode(flow)
     if (join) {
+      // 匯合節點（彙整回報／整體驗收）與它後面的關卡（例如整體驗收之後的完成報告）都停掉
+      const after = new Set<string>([join.id])
+      for (let grew = true; grew;) {
+        grew = false
+        for (const e of flow.edges) {
+          if (e.kind !== 'handoff' || !after.has(e.from) || after.has(e.to)) continue
+          if (findNode(flow, e.to)?.type !== 'department') continue
+          after.add(e.to)
+          grew = true
+        }
+      }
       for (const s of c.steps) {
-        if (s.nodeId === join.id && s.flowId === flow.id) await this.cancelStep(c, s, reason)
+        if (s.flowId === flow.id && s.workItemId === null && s.nodeId && after.has(s.nodeId)) {
+          await this.cancelStep(c, s, reason)
+        }
       }
     }
+    this.supersedeAcceptance(c, reason)
     if (c.status === 'waiting_close_approval') c.status = 'active'
+  }
+
+  /** #94：又有新工作了，已經驗過（或正在驗）的整體驗收不算，全部做完再驗一次 */
+  private supersedeAcceptance(c: FlowCase, reason: string): void {
+    for (const r of c.acceptanceRounds) {
+      if (r.status === 'running') r.status = 'cancelled'
+      else if (r.status === 'passed' || r.status === 'accepted') r.status = 'superseded'
+      else continue
+      r.finishedAt ??= this.iso()
+      this.note(
+        c,
+        'acceptance.cancelled',
+        `整體驗收第 ${r.round} 輪不算：${reason}，全部做完再驗一次`,
+      )
+    }
+    for (const q of c.questions.filter((x) => x.status === 'open' && x.kind === 'acceptance')) {
+      q.status = 'cancelled'
+      q.note = reason.slice(0, 2000)
+      this.o.bus.publish({ type: 'question.updated', question: { ...q } })
+    }
   }
 
   /** 版本的「為什麼改」：看這一步收到的交接單（退件、使用者回答、變更） */
@@ -3824,11 +3899,14 @@ export class FlowEngine {
         }
         this.openPlanGate(c, cfg, flow, t, h, d, arch ? 'architecture' : 'plan')
       } else if (t.type === 'end') {
+        // #94：完成報告附上整體驗收的結果（無法驗證的項目列給使用者）
+        const acc = t.next ? null : this.acceptanceSummary(c)
         const h = this.addHandoff(c, {
           kind: 'handoff',
           from,
           to: { ...USER, nodeId: t.id },
           ...this.fromDeliverable(d),
+          ...(acc ? { sections: [...d.sections, { title: '整體驗收', body: acc }] } : {}),
           runId: run.id,
           attachments: [this.runAttachment(run)],
         })
@@ -4051,6 +4129,8 @@ export class FlowEngine {
         s.status !== 'cancelled',
     )
     if (active) return
+    // #94：匯合節點是整體驗收 → 先驗收，通過才交下一關（完成報告）
+    if (join.acceptance) return this.startAcceptance(c, cfg, flow, join)
     const inputs = items
       .map(
         (w) =>
@@ -4240,7 +4320,8 @@ export class FlowEngine {
       changeRequestId: null,
       skillId: null,
       skillVersion: null,
-      detail: null,
+      // #94：結案確認附整體驗收的結果（幾項通過、無法驗證的項目逐項列出）
+      detail: this.acceptanceSummary(c),
       createdAt: this.iso(),
       resolvedAt: null,
       lastReminderAt: null,
@@ -4736,6 +4817,626 @@ export class FlowEngine {
     return st?.target.department ?? 'development'
   }
 
+  /* ───────── #94 整體驗收：所有工作項目都合併後，在 main 上逐項檢查驗收條件 ───────── */
+
+  /** 驗收條件：最新的需求文件「怎樣算做好」逐項編號（ac-1…）；沒有需求文件就用工作項目的完成條件 */
+  private acceptanceCriteria(c: FlowCase): {
+    version: number | null
+    criteria: Array<{ id: string; text: string }>
+  } {
+    const cur = this.currentVersion(c)
+    const h = cur ? c.handoffs.find((x) => x.id === cur.handoffId) : undefined
+    const req = h ? parseDetails('requirements-doc', h.details) : null
+    if (cur && req && req.acceptance.length > 0) {
+      return {
+        version: cur.version,
+        criteria: req.acceptance.map((text, i) => ({ id: `ac-${i + 1}`, text })),
+      }
+    }
+    const items = c.workItems.filter(
+      (w) => w.status !== 'cancelled' && (w.source === 'plan' || w.source === 'user-return'),
+    )
+    return {
+      version: null,
+      criteria: items.map((w, i) => ({
+        id: `ac-${i + 1}`,
+        text: `${w.title}：${w.doneWhen || '照工作單'}`.slice(0, 4000),
+      })),
+    }
+  }
+
+  /** 這一輪誰來驗：節點指定的人（預設測試工程師）；案件有畫面再加「要畫面才派」的驗證員（畫面驗證員） */
+  private acceptanceVerifiers(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    join: DepartmentNode,
+  ): Array<{ departmentId: string; agentId: string }> {
+    const dept = findDepartment(cfg.departments, join.department)
+    if (!dept) return []
+    const plain = dept.agents.filter((a) => !a.requiresUi)
+    const first =
+      dept.agents.find((a) => a.id === join.agent) ??
+      plain.find((a) => (a.verifiesRoles ?? []).length > 0) ??
+      plain[0] ??
+      dept.agents[0]
+    if (!first) return []
+    const out = [first]
+    if (c.needsUi) {
+      for (const a of dept.agents) {
+        if (a.requiresUi && a.id !== first.id && (a.verifiesRoles ?? []).length > 0) out.push(a)
+      }
+    }
+    return out.map((a) => ({ departmentId: dept.id, agentId: a.id }))
+  }
+
+  private currentAcceptance(c: FlowCase): AcceptanceRound | undefined {
+    const r = c.acceptanceRounds.at(-1)
+    return r?.status === 'running' ? r : undefined
+  }
+
+  /** 所有工作項目都合併了：開一輪整體驗收（第一個驗證的人先驗，交出後換下一個） */
+  private startAcceptance(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    join: DepartmentNode,
+  ): void {
+    if (this.currentAcceptance(c)) return
+    // 已經驗過、之後沒有新工作（例如只是取消了一個工作項目）：不用再驗
+    const last = c.acceptanceRounds.at(-1)
+    if (last && (last.status === 'passed' || last.status === 'accepted')) return
+    // 在等使用者決定（好幾輪沒過）就先不開新的一輪
+    if (c.questions.some((q) => q.status === 'open' && q.kind === 'acceptance')) return
+    const { version, criteria } = this.acceptanceCriteria(c)
+    const verifiers = this.acceptanceVerifiers(c, cfg, join)
+    if (criteria.length === 0 || verifiers.length === 0) {
+      this.note(
+        c,
+        'acceptance.skipped',
+        criteria.length === 0
+          ? '整體驗收略過：找不到驗收條件（沒有需求文件、也沒有工作項目的完成條件）'
+          : `整體驗收略過：「${this.deptName(cfg, join.department)}」沒有可以驗收的 agent`,
+      )
+      this.afterAcceptance(c, cfg, flow, join, null)
+      return
+    }
+    const prev = c.acceptanceRounds.filter((r) => r.status !== 'cancelled').at(-1)
+    const round: AcceptanceRound = {
+      round: c.acceptanceRounds.length + 1,
+      status: 'running',
+      requirementVersion: version,
+      criteria,
+      criteriaHandoffId: null,
+      verifiers: verifiers.map((v) => ({ ...v, handoffId: null })),
+      results: [],
+      fullTests: [],
+      fixWorkItemIds: [],
+      summaryHandoffId: null,
+      startedAt: this.iso(),
+      finishedAt: null,
+    }
+    const fixed = prev?.status === 'failed' ? prev.results.filter((x) => x.result === 'fail') : []
+    const h = this.addHandoff(c, {
+      kind: 'acceptance',
+      from: PLATFORM,
+      to: this.deptParty(join.department, null, join.id),
+      done: `整體驗收（第 ${round.round} 輪）：所有工作項目都合併進 main 了，請逐項檢查 ${criteria.length} 項驗收條件`,
+      notes: '每一項都要有結果（通過／不過／無法驗證），不過的要寫交給哪個角色修',
+      sections: [
+        {
+          title: `驗收條件（${version ? `需求文件 v${version}「怎樣算做好」` : '工作項目的完成條件'}）`,
+          body: criteria.map((x) => `- ${x.id}：${x.text}`).join('\n'),
+        },
+        ...(fixed.length > 0
+          ? [
+              {
+                title: `上一輪（第 ${prev!.round} 輪）不過、已經修過的項目（這一輪要特別確認）`,
+                body: fixed.map((x) => `- ${x.id}：${x.text}（上次：${x.evidence}）`).join('\n'),
+              },
+            ]
+          : []),
+      ],
+    })
+    round.criteriaHandoffId = h.id
+    c.acceptanceRounds.push(round)
+    this.note(
+      c,
+      'acceptance.started',
+      `所有工作項目都合併進 main，開始整體驗收（第 ${round.round} 輪）：${verifiers.map((v) => `「${this.agentName(cfg, v.departmentId, v.agentId)}」`).join('、接著')}在主線工作樹跑完整測試、逐項檢查 ${criteria.length} 項驗收條件`,
+      { handoffId: h.id },
+    )
+    this.nextAcceptanceStep(c, cfg, flow, join, round, [])
+  }
+
+  private agentName(cfg: FlowCompanyConfig, departmentId: string, agentId: string): string {
+    return (
+      findDepartment(cfg.departments, departmentId)?.agents.find((a) => a.id === agentId)?.name ??
+      agentId
+    )
+  }
+
+  /** 派下一個還沒驗的人；都驗完了回 false */
+  private nextAcceptanceStep(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    join: DepartmentNode,
+    round: AcceptanceRound,
+    extraInputs: string[],
+  ): boolean {
+    const next = round.verifiers.find((v) => v.handoffId === null)
+    if (!next) return false
+    const reqHandoff = this.currentVersion(c)?.handoffId
+    const reports = round.verifiers.flatMap((v) => (v.handoffId ? [v.handoffId] : []))
+    this.createStep(c, {
+      kind: 'acceptance',
+      flowId: flow.id,
+      nodeId: join.id,
+      departmentId: next.departmentId,
+      agentId: next.agentId,
+      workItemId: null,
+      inputHandoffIds: [
+        ...(reqHandoff ? [reqHandoff] : []),
+        ...(round.criteriaHandoffId ? [round.criteriaHandoffId] : []),
+        ...reports,
+        ...extraInputs,
+      ],
+    })
+    void cfg
+    return true
+  }
+
+  /** 提示裡的「整體驗收」段落：驗收條件編號、規則、能寫哪裡 */
+  private acceptanceSection(c: FlowCase, cfg: FlowCompanyConfig, s: FlowStep): string[] {
+    if (s.kind !== 'acceptance') return []
+    const r = this.currentAcceptance(c)
+    if (!r) return []
+    const roles = this.fixRoles(cfg, c)
+    const others = r.verifiers.filter((v) => v.agentId !== s.agentId)
+    return [
+      [
+        `## 整體驗收（第 ${r.round} 輪，#94）`,
+        `- 你的工作目錄是主線工作樹 \`${this.o.git?.pathOf(null) ?? '/workspace'}\`（main，所有工作項目都合併了）。**不要改程式、不要 commit、不要切分支**；只能寫 \`verification/\` 底下（報告、腳本、截圖），交出後平台會 commit 進 main。寫到別的地方平台會還原並退回這次交付。`,
+        '- 先跑**完整**的測試（專案的測試指令，例如 `npm test`）與建置（有的話），指令與結果寫在 `details.fullTest`（與 `details.build`）。',
+        '- 下面每一個驗收條件都要在 `details.criteria` **出現剛好一次**（`id` 用下面的編號、`text` 照抄），`result` 只能是 `pass`／`fail`／`not-verifiable`；`howVerified` 寫怎麼驗的、`evidence` 寫證據。少一項、多一項、重複，平台都會退回請你重交。',
+        `- **不過（fail）** 一定要寫 \`fixRole\`（交給哪個角色修）與 \`evidence\`；可以用的角色：${roles.map((x) => `\`${x}\``).join('、') || '（沒有）'}。平台會開修正工作項目給那個角色，照常開發 → 驗證 → 審查合併後再驗一次。`,
+        '- **無法驗證（not-verifiable）**：真的沒辦法驗（要真的金流、真人判斷、你這個角色的工具做不到）才用，`howVerified` 寫為什麼；平台會把這些列給使用者，不算不過。不要因為麻煩就寫無法驗證。',
+        '- 有任何一項不過、或完整測試／建置沒過：`details.verdict` 是 `fail`、`decision` 是 `reject`（rejectReason 寫哪幾項）；都沒有才是 `pass`。',
+        ...(others.length > 0
+          ? [
+              `- 這一輪還有${others.map((v) => `「${this.agentName(cfg, v.departmentId, v.agentId)}」`).join('、')}一起驗（依序）；你驗你的工具做得到的，做不到的寫無法驗證，平台會把兩份報告合起來（有人說不過就是不過）。`,
+            ]
+          : []),
+        '### 驗收條件',
+        ...r.criteria.map((x) => `- \`${x.id}\`：${x.text}`),
+      ].join('\n'),
+    ]
+  }
+
+  /** 修正工作項目可以交給哪些角色：派工節點（開發）那個部門的角色，不含優化 */
+  private fixRoles(cfg: FlowCompanyConfig, c: FlowCase): string[] {
+    const dev = findDepartment(cfg.departments, this.devDepartmentId(cfg, c))
+    const roles = (dev?.agents ?? []).flatMap((a) => a.workRoles ?? [])
+    const usable = roles.filter((r) => r !== OPTIMIZATION_ROLE)
+    return [...new Set(usable.length > 0 ? usable : [...knownWorkRoles(cfg.departments)])]
+  }
+
+  /** 驗證的人交出整體驗收報告：平台檢查每一項都有、彙整；都驗完就看過不過 */
+  private onAcceptanceReport(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): void {
+    const flow = step.flowId ? findFlow(cfg.flows, step.flowId) : undefined
+    const node = flow && step.nodeId ? findNode(flow, step.nodeId) : undefined
+    const round = this.currentAcceptance(c)
+    step.status = 'done'
+    if (!flow || node?.type !== 'department' || !round) return
+    const who = this.agentName(cfg, step.departmentId, step.agentId ?? '')
+    const details =
+      d.formatId === ACCEPTANCE_FORMAT ? parseDetails('acceptance-report', d.details) : null
+    const roles = new Set(this.fixRoles(cfg, c))
+    const problems = details
+      ? [
+          ...checkDeliverableDetails(d).map((i) => i.message),
+          ...checkAcceptanceCoverage(details, round.criteria, roles),
+        ]
+      : [
+          d.formatId === ACCEPTANCE_FORMAT
+            ? '整體驗收報告的 details 格式不對（要有 criteria、fullTest、verdict）'
+            : `整體驗收要交「${ACCEPTANCE_FORMAT}」格式，收到的是「${d.formatId}」`,
+        ]
+    if (problems.length > 0 || !details) {
+      // 少一項、多一項、角色不對：平台退回請同一個人重交（不用使用者處理）；太多次才找使用者
+      return this.retryAcceptanceReport(
+        c,
+        cfg,
+        step,
+        run,
+        flow,
+        node,
+        `平台檢查整體驗收報告不合格：${problems.join('；')}`,
+      )
+    }
+    const h = this.addHandoff(c, {
+      kind: 'acceptance',
+      from: this.stepParty(step),
+      to: PLATFORM,
+      ...this.fromDeliverable(d),
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    const me = round.verifiers.find((v) => v.agentId === step.agentId && v.handoffId === null)
+    if (me) me.handoffId = h.id
+    round.fullTests.push({
+      agentId: step.agentId ?? '',
+      command: details.fullTest.command,
+      passed: details.fullTest.passed && (details.build?.passed ?? true),
+      summary: [details.fullTest.summary, details.build ? `建置：${details.build.summary}` : '']
+        .filter((x) => x !== '')
+        .join('；'),
+    })
+    // 合併：有人說不過就是不過；有人說過、沒人說不過就是過；都驗不了才是無法驗證
+    const rank = { fail: 2, pass: 1, 'not-verifiable': 0 } as const
+    for (const x of details.criteria) {
+      const text = round.criteria.find((k) => k.id === x.id)?.text ?? x.text
+      const mine: AcceptanceCriterionResult = {
+        id: x.id,
+        text,
+        result: x.result,
+        evidence: x.evidence,
+        howVerified: x.howVerified,
+        fixRole: x.fixRole,
+        fixHint: x.fixHint,
+        by: [step.agentId ?? ''],
+      }
+      const cur = round.results.find((k) => k.id === x.id)
+      if (!cur) round.results.push(mine)
+      else if (rank[x.result] > rank[cur.result]) {
+        Object.assign(cur, { ...mine, by: [...cur.by, ...mine.by] })
+      } else cur.by.push(...mine.by)
+    }
+    // 完整測試沒過、又沒有哪一項不過：記成一個「完整測試」的不過項目，交給報告寫的角色
+    if (!details.fullTest.passed && !details.criteria.some((x) => x.result === 'fail')) {
+      round.results.push({
+        id: `full-test-${round.results.length + 1}`,
+        text: `完整測試要全過（${details.fullTest.command}）`,
+        result: 'fail',
+        evidence: details.fullTest.summary || '完整測試沒過',
+        howVerified: `在 main 執行 ${details.fullTest.command}`,
+        fixRole: details.fullTest.fixRole,
+        fixHint: '修到完整測試全過',
+        by: [step.agentId ?? ''],
+      })
+    }
+    const n = acceptanceCounts({ results: round.results })
+    this.note(
+      c,
+      'acceptance.report',
+      `「${who}」交出整體驗收報告：${details.criteria.filter((x) => x.result === 'pass').length} 項通過、${details.criteria.filter((x) => x.result === 'fail').length} 項不過、${details.criteria.filter((x) => x.result === 'not-verifiable').length} 項無法驗證；完整測試${details.fullTest.passed ? '通過' : '沒過'}`,
+      { stepId: step.id, runId: run.id, handoffId: h.id },
+    )
+    if (this.nextAcceptanceStep(c, cfg, flow, node, round, [])) return
+    round.finishedAt = this.iso()
+    if (n.fail === 0) {
+      round.status = 'passed'
+      c.rejectCounts[ACCEPTANCE_KEY] = 0
+      const sum = this.addAcceptanceSummary(c, cfg, node, round)
+      this.note(
+        c,
+        'acceptance.passed',
+        `整體驗收通過（第 ${round.round} 輪）：${n.pass} 項通過${n.notVerifiable > 0 ? `、${n.notVerifiable} 項無法驗證（完成報告會列給你）` : ''}`,
+        { handoffId: sum.id },
+      )
+      this.afterAcceptance(c, cfg, flow, node, sum)
+      return
+    }
+    round.status = 'failed'
+    const sum = this.addAcceptanceSummary(c, cfg, node, round)
+    const strikes = (c.rejectCounts[ACCEPTANCE_KEY] ?? 0) + 1
+    c.rejectCounts[ACCEPTANCE_KEY] = strikes
+    const failed = round.results.filter((x) => x.result === 'fail')
+    this.note(
+      c,
+      'acceptance.failed',
+      `整體驗收沒過（第 ${round.round} 輪，第 ${strikes} 次）：${failed.map((x) => `${x.id}「${x.text.slice(0, 60)}」`).join('、')}`,
+      { handoffId: sum.id },
+    )
+    if (strikes >= this.o.settings.maxRejects) {
+      // 照退件太多次的規則：第 N 次先停下來，專案經理找使用者
+      c.rejectCounts[ACCEPTANCE_KEY] = 0
+      this.openQuestion(c, cfg, {
+        kind: 'acceptance',
+        askedBy: this.ownerRef(cfg),
+        via: null,
+        text: `整體驗收已經 ${strikes} 輪沒過（這一輪不過的：${failed.map((x) => `${x.id} ${x.text.slice(0, 80)}：${x.evidence.slice(0, 120)}`).join('；')}）。要怎麼處理？可以選再修一輪、照現在的結果寫完成報告（沒過的項目會列出來），或寫文字指示（會交給修正的人）`,
+        stepId: null,
+        workItemId: null,
+        note: ACCEPTANCE_KEY,
+        choices: [
+          { id: 'restart', label: '再修一輪（開修正工作項目，修好再驗一次）', agentId: null },
+          {
+            id: 'accept-anyway',
+            label: '不修了，照現在的結果寫完成報告（沒過的項目會列出來）',
+            agentId: null,
+          },
+          { id: 'instruct', label: '文字指示（寫在回答裡，會交給修正的人）', agentId: null },
+        ],
+      })
+      return
+    }
+    this.createAcceptanceFixes(c, cfg, flow, round, [sum.id])
+  }
+
+  /** 整體驗收報告不算數（格式不合格、或驗的人動到 verification/ 以外）：退回請同一個人重交；太多次找使用者 */
+  private retryAcceptanceReport(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    flow: FlowConfig,
+    node: DepartmentNode,
+    reason: string,
+  ): void {
+    const who = this.agentName(cfg, step.departmentId, step.agentId ?? '')
+    step.status = 'done'
+    const h = this.addHandoff(c, {
+      kind: 'reject',
+      from: PLATFORM,
+      to: this.stepParty(step),
+      decision: 'reject',
+      done: '平台檢查整體驗收報告：不合格，請重交（已經驗過的不用重驗，補上缺的、改掉不對的）',
+      rejectReason: reason,
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    const n = (c.rejectCounts[ACCEPTANCE_KEY] ?? 0) + 1
+    c.rejectCounts[ACCEPTANCE_KEY] = n
+    const again = this.createStep(c, {
+      kind: 'acceptance',
+      flowId: flow.id,
+      nodeId: node.id,
+      departmentId: step.departmentId,
+      agentId: step.agentId,
+      workItemId: null,
+      inputHandoffIds: [...step.inputHandoffIds.filter((id) => id !== h.id), h.id],
+    })
+    this.note(
+      c,
+      'acceptance.invalid',
+      `「${who}」的整體驗收報告退回重交（第 ${n} 次）：${reason}`,
+      {
+        stepId: again.id,
+        runId: run.id,
+        handoffId: h.id,
+      },
+    )
+    if (n < this.o.settings.maxRejects) return
+    c.rejectCounts[ACCEPTANCE_KEY] = 0
+    again.status = 'held'
+    this.openQuestion(c, cfg, {
+      kind: 'acceptance',
+      askedBy: this.ownerRef(cfg),
+      via: null,
+      text: `整體驗收報告已經 ${n} 次不合格（最後一次：${reason}）。要怎麼處理？可以選用新對話重做，或寫文字指示交給「${who}」`,
+      stepId: again.id,
+      workItemId: null,
+      note: ACCEPTANCE_KEY,
+      choices: [
+        { id: 'restart', label: '用新的對話重做', agentId: null },
+        { id: 'instruct', label: '文字指示（寫在回答裡）', agentId: null },
+      ],
+    })
+  }
+
+  /** 平台彙整一輪整體驗收的結果（給完成報告、文件、修正的人看） */
+  private addAcceptanceSummary(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    join: DepartmentNode,
+    round: AcceptanceRound,
+  ): Handoff {
+    const n = acceptanceCounts(round)
+    const h = this.addHandoff(c, {
+      kind: 'acceptance',
+      from: PLATFORM,
+      to: this.ownerParty(cfg),
+      decision: round.status === 'failed' ? 'reject' : 'pass',
+      done: describeAcceptance(round).split('\n')[0] ?? '',
+      missing: n.notVerifiable > 0 ? `${n.notVerifiable} 項無法驗證，請使用者自己確認` : '沒有',
+      notes: `平台彙整「${this.deptName(cfg, join.department)}」的整體驗收報告（${round.verifiers.map((v) => this.agentName(cfg, v.departmentId, v.agentId)).join('、')}）`,
+      sections: [
+        {
+          title: '每項驗收條件的結果',
+          body: round.results
+            .map(
+              (x) =>
+                `- ${x.id}【${{ pass: '通過', fail: '不過', 'not-verifiable': '無法驗證' }[x.result]}】${x.text}｜怎麼驗：${x.howVerified}${x.evidence ? `｜證據：${x.evidence}` : ''}${x.result === 'fail' ? `｜交給：${x.fixRole ?? '?'}` : ''}`,
+            )
+            .join('\n'),
+        },
+        {
+          title: '完整測試',
+          body:
+            round.fullTests
+              .map(
+                (t) =>
+                  `- ${t.agentId}：${t.command} → ${t.passed ? '通過' : '沒過'}${t.summary ? `（${t.summary}）` : ''}`,
+              )
+              .join('\n') || '（沒有）',
+        },
+      ],
+      attachments: round.verifiers.flatMap((v) =>
+        v.handoffId
+          ? [{ kind: 'handoff' as const, ref: v.handoffId, label: `${v.agentId} 的整體驗收報告` }]
+          : [],
+      ),
+    })
+    round.summaryHandoffId = h.id
+    return h
+  }
+
+  /** 不過的項目照角色各開一個修正工作項目（照常開發 → 驗證 → 審查；都合併後平台再驗一次） */
+  private createAcceptanceFixes(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    round: AcceptanceRound,
+    inputs: string[],
+  ): void {
+    const st = splitTarget(flow)
+    const failed = round.results.filter((x) => x.result === 'fail')
+    if (!st || failed.length === 0) return
+    const fallback = st.target.defaultRole ?? this.fixRoles(cfg, c)[0] ?? null
+    const byRole = new Map<string, AcceptanceCriterionResult[]>()
+    for (const x of failed) {
+      const role = x.fixRole ?? fallback ?? ''
+      byRole.set(role, [...(byRole.get(role) ?? []), x])
+    }
+    for (const [role, list] of byRole) {
+      const item = this.addWorkItem(
+        c,
+        {
+          id: this.uniqueWorkItemId(c, `wi-${c.workItems.length + 1}`),
+          title:
+            `整體驗收修正（第 ${round.round} 輪）：${list.map((x) => x.id).join('、')} ${list[0]!.text}`.slice(
+              0,
+              200,
+            ),
+          doneWhen: list
+            .map((x) => `${x.id}「${x.text}」要通過`)
+            .join('；')
+            .slice(0, 4000),
+        },
+        false,
+        'acceptance',
+      )
+      item.role = role || null
+      round.fixWorkItemIds.push(item.id)
+      const wo = this.addHandoff(c, {
+        kind: 'work-order',
+        from: PLATFORM,
+        to: this.nodeParty(st.target),
+        done: `工作單：${item.title}`,
+        sections: [
+          { title: '做什麼', body: `修好整體驗收（第 ${round.round} 輪）不過的項目` },
+          { title: '交給誰', body: this.describeAssignee(cfg, st.target, item) },
+          { title: '什麼時候算做完', body: item.doneWhen },
+          {
+            title: '不過的項目（驗收的人看到的）',
+            body: list
+              .map(
+                (x) =>
+                  `- ${x.id}：${x.text}\n  怎麼驗：${x.howVerified}\n  看到：${x.evidence || '（沒寫）'}${x.fixHint ? `\n  建議：${x.fixHint}` : ''}`,
+              )
+              .join('\n'),
+          },
+        ],
+        workItemId: item.id,
+        attachments: round.summaryHandoffId
+          ? [{ kind: 'handoff', ref: round.summaryHandoffId, label: '整體驗收結果' }]
+          : [],
+      })
+      this.createStep(c, {
+        kind: 'main',
+        flowId: flow.id,
+        node: st.target,
+        workItemId: item.id,
+        inputHandoffIds: [...inputs, wo.id],
+      })
+      this.note(
+        c,
+        'acceptance.fix-created',
+        `平台開修正工作項目「${item.title}」（${item.id}）給角色「${role || '（預設）'}」：照常開發 → 驗證 → 審查，合併後再整體驗收一次`,
+        { handoffId: wo.id },
+      )
+    }
+  }
+
+  /** 整體驗收好幾輪沒過，使用者回答了：再修一輪（或文字指示），或照現在的結果寫完成報告 */
+  private afterAcceptanceAnswer(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    choice: QuestionChoice | undefined,
+    answer: Handoff,
+  ): void {
+    const flow = findFlow(cfg.flows, c.flowId)
+    const join = flow ? joinNode(flow) : undefined
+    const round = c.acceptanceRounds.filter((r) => r.status === 'failed').at(-1)
+    if (!flow || !join || !round) return
+    if (choice?.id === 'accept-anyway') {
+      round.status = 'accepted'
+      const sum = c.handoffs.find((h) => h.id === round.summaryHandoffId) ?? answer
+      this.note(
+        c,
+        'acceptance.accepted',
+        `你決定不再修：照整體驗收第 ${round.round} 輪的結果寫完成報告（沒過的項目會列出來）`,
+        { handoffId: answer.id },
+      )
+      this.afterAcceptance(c, cfg, flow, join, sum, [answer.id])
+      return
+    }
+    this.createAcceptanceFixes(c, cfg, flow, round, [
+      ...(round.summaryHandoffId ? [round.summaryHandoffId] : []),
+      answer.id,
+    ])
+  }
+
+  /** 整體驗收結束（通過、略過、或使用者決定不修）：交給匯合節點的下一關（完成報告） */
+  private afterAcceptance(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    flow: FlowConfig,
+    join: DepartmentNode,
+    summary: Handoff | null,
+    extraInputs: string[] = [],
+  ): void {
+    const items = c.workItems.filter((w) => w.status !== 'cancelled')
+    const inputs = [
+      ...items
+        .map(
+          (w) =>
+            c.handoffs
+              .filter(
+                (h) => h.kind === 'handoff' && h.to.nodeId === join.id && h.workItemId === w.id,
+              )
+              .at(-1)?.id,
+        )
+        .filter((x): x is string => typeof x === 'string'),
+      ...(summary ? [summary.id] : []),
+      ...extraInputs,
+    ]
+    for (const e of outEdges(flow, join.id, 'handoff')) {
+      const t = findNode(flow, e.to)
+      if (t?.type === 'department') {
+        this.createStep(c, {
+          kind: 'main',
+          flowId: flow.id,
+          node: t,
+          workItemId: null,
+          inputHandoffIds: inputs,
+        })
+        this.note(
+          c,
+          'work-items.joined',
+          `所有工作項目都完成${summary ? '、整體驗收結束' : ''}，交給「${this.deptName(cfg, t.department)}」彙整回報`,
+        )
+      } else if (t?.type === 'end' && summary) {
+        this.reachEnd(c, cfg, flow, t, summary)
+      }
+    }
+  }
+
+  /** 最近一輪有結果的整體驗收的白話摘要（沒有驗收過回 null） */
+  private acceptanceSummary(c: FlowCase): string | null {
+    const r = c.acceptanceRounds
+      .filter((x) => x.status === 'passed' || x.status === 'accepted')
+      .at(-1)
+    return r ? describeAcceptance(r).slice(0, 8000) : null
+  }
+
   /* ───────── 派工作 ───────── */
 
   private async dispatchPending(): Promise<void> {
@@ -4796,8 +5497,11 @@ export class FlowEngine {
     const workdir = await this.prepareWorkdir(c, cfg, dept, s)
     if (workdir === false) return
     const agent = dept.agents.find((a) => a.id === agentId)!
-    const formatId = agentFormatId(dept, agent)
-    const format = cfg.departments.deliverableFormats.find((f) => f.id === formatId)
+    // #94：整體驗收不管誰做都交 acceptance-report
+    const formatId = s.kind === 'acceptance' ? ACCEPTANCE_FORMAT : agentFormatId(dept, agent)
+    const format =
+      cfg.departments.deliverableFormats.find((f) => f.id === formatId) ??
+      (s.kind === 'acceptance' ? ACCEPTANCE_FORMAT_FALLBACK : undefined)
     const task = this.taskText(c, cfg, s, node)
     const prompt = buildPrompt({
       c,
@@ -4812,6 +5516,7 @@ export class FlowEngine {
       canContactUser: dept.permissions.canContactUser,
       extraSections: [
         ...this.worktreeSection(c, dept, s, workdir),
+        ...this.acceptanceSection(c, cfg, s),
         ...this.optimizationSection(c, dept, agent, s),
         ...this.librarySections(c, dept),
       ],
@@ -4819,6 +5524,10 @@ export class FlowEngine {
     })
     const body: Record<string, unknown> = { prompt, mode: c.mode }
     if (workdir) body.workdir = workdir
+    if (s.kind === 'acceptance') {
+      body.formatId = ACCEPTANCE_FORMAT
+      body.restrictWritePaths = [...ACCEPTANCE_WRITE_GLOBS]
+    }
     let countKey: string | null = null
     if (c.mode === 'fake') {
       const f = this.fakeFor(c, s, dept, format, flow, node, agentId, workdir)
@@ -5031,6 +5740,10 @@ export class FlowEngine {
         return `照${head}的步驟實際做一次，確認照著做真的會成功（criteria 的 source 用 skill，每一步都要有測過的紀錄）；不過就 decision=reject 並寫重現步驟${body}`
       return `${head}沒通過審查或驗證（原因在收到的退件交接單），照意見修改後重新交出（version 換新的版本號，例如加 .1）${body}`
     }
+    if (s.kind === 'acceptance') {
+      const r = c.acceptanceRounds.at(-1)
+      return `整體驗收（第 ${r?.round ?? 1} 輪）：所有工作項目都合併進 main 了。在主線工作樹跑完整測試與建置，逐項檢查${r?.requirementVersion ? `需求文件 v${r.requirementVersion}` : '案件'}的 ${r?.criteria.length ?? 0} 項驗收條件（每一項都要有結果），交出整體驗收報告`
+    }
     if (s.kind === 'request') {
       const parent = c.steps.find((x) => x.id === s.parentStepId)
       const req = c.handoffs.find((h) => h.id === s.inputHandoffIds[0])?.requests[0]
@@ -5119,10 +5832,13 @@ export class FlowEngine {
       c.dispatchCounts[`rule#${i}`] = 1
     }
     const item = s.workItemId ? c.workItems.find((w) => w.id === s.workItemId) : undefined
-    const formatId = agentFormatId(
-      dept,
-      dept.agents.find((a) => a.id === agentId),
-    )
+    const formatId =
+      s.kind === 'acceptance'
+        ? ACCEPTANCE_FORMAT
+        : agentFormatId(
+            dept,
+            dept.agents.find((a) => a.id === agentId),
+          )
     const result: FakeResultSpec = {
       decision: rule?.decision ?? 'pass',
       departmentName: dept.name,
@@ -5204,6 +5920,36 @@ export class FlowEngine {
       result.impact = this.fakeImpact(c, rule?.impact)
     }
     if (s.kind === 'mismatch-triage') result.classification = rule?.classify ?? 'doc-wrong'
+    if (s.kind === 'acceptance') {
+      // #94 假的整體驗收：預設每一項都過；劇本可以指定第幾項不過（交給哪個角色）、無法驗證、故意漏掉
+      const round = c.acceptanceRounds.at(-1)
+      const crit = round?.criteria ?? []
+      const idOf = (n: number) => crit[n - 1]?.id
+      const fail = (rule?.acceptance?.fail ?? []).flatMap((f) => {
+        const id = idOf(f.criterion)
+        return id
+          ? [
+              {
+                id,
+                ...(f.role ? { role: f.role } : {}),
+                ...(f.reason ? { reason: f.reason } : {}),
+              },
+            ]
+          : []
+      })
+      const pick = (list: number[] | undefined) =>
+        (list ?? []).map(idOf).filter((x): x is string => typeof x === 'string')
+      result.acceptance = {
+        criteria: crit,
+        fail,
+        notVerifiable: pick(rule?.acceptance?.notVerifiable),
+        omit: pick(rule?.acceptance?.omit),
+      }
+      if (result.decision === 'pass' && fail.length > 0) result.decision = 'reject'
+      if (result.decision === 'reject' && !result.rejectReason) {
+        result.rejectReason = `整體驗收有 ${fail.length} 項不過`
+      }
+    }
     const actions = this.fakeActions(c, s, dept, agentId, workdir, result.decision, nth, rule)
     return {
       fake: {
@@ -5235,6 +5981,16 @@ export class FlowEngine {
     const out: FakeAction[] = []
     if (!this.o.git || !this.o.settings.fakeGitActions) return out
     for (const w of rule?.fakeWrites ?? []) out.push({ kind: 'write', ...w })
+    // #94 整體驗收：驗的人把報告寫在主線工作樹的 verification/（平台 commit 進 main）
+    if (s.kind === 'acceptance' && !workdir) {
+      const round = c.acceptanceRounds.at(-1)?.round ?? 1
+      out.push({
+        kind: 'write',
+        path: `verification/acceptance/round-${round}-${agentId}.md`,
+        content: `整體驗收第 ${round} 輪（假 agent ${agentId} 第 ${nth} 次；案件 ${c.id}）：${decision}\n`,
+      })
+      return out
+    }
     if (decision !== 'pass' || s.kind !== 'main' || !s.workItemId) return out
     const item = c.workItems.find((w) => w.id === s.workItemId)
     if (!item) return out
@@ -5718,7 +6474,9 @@ export class FlowEngine {
             ? `有部門卡住，「${who}」找你`
             : init.kind === 'mismatch'
               ? `文件與實際對不上，「${who}」判斷不了，找你`
-              : `工作沒完成，「${who}」找你`
+              : init.kind === 'acceptance'
+                ? `整體驗收沒過太多次，「${who}」找你`
+                : `工作沒完成，「${who}」找你`
     this.note(c, 'question.opened', `${label}：${q.text}`, { questionId: q.id })
     return q
   }

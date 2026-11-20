@@ -340,6 +340,47 @@ describe('#95 平台檢查主線工作樹（真的 git）', { timeout: 120_000 }
   })
 })
 
+describe('#94 整體驗收在主線工作樹（真的 git）', { timeout: 120_000 }, () => {
+  it('驗收的人只寫 verification/：平台 commit 進 main，不算違規', async () => {
+    const x = await setup()
+    const c = await run(x, [])
+    expect(c.status).toBe('waiting_close_approval')
+    expect(types(c, 'guard.violation')).toHaveLength(0)
+    expect(c.acceptanceRounds.map((r) => r.status)).toEqual(['passed'])
+    const report = 'verification/acceptance/round-1-test-engineer.md'
+    expect(existsSync(join(ws, report))).toBe(true)
+    expect(sh(ws, 'ls-files', '--', report)).toBe(report)
+    expect(sh(ws, 'status', '--porcelain')).toBe('')
+    // 平台 commit 的（同時有別的部門交出時，會跟著那一次的 commit 一起進去）
+    expect(sh(ws, 'log', '--format=%s', '-1', '--', report)).toMatch(
+      /^文件：「.+」交出的文件與驗證結果/,
+    )
+  })
+
+  it('驗收的人改了主線的程式 → 平台還原、這份報告不算（退回重交），重交後通過', async () => {
+    const x = await setup()
+    const c = await run(x, [
+      {
+        department: 'verification',
+        stepKind: 'acceptance',
+        nth: 1,
+        fakeWrites: [{ path: 'src/app.txt', content: '驗收時順手改\n' }],
+      },
+    ])
+    expect(c.status).toBe('waiting_close_approval')
+    const v = types(c, 'guard.violation')
+    expect(v).toHaveLength(1)
+    expect(v[0]!.message).toContain('src/app.txt')
+    expect(v[0]!.message).toContain('主線工作樹的 verification/**')
+    expect(await readFile(join(ws, 'src', 'app.txt'), 'utf8')).toBe('原本的程式\n')
+    const invalid = types(c, 'acceptance.invalid')
+    expect(invalid).toHaveLength(1)
+    expect(c.steps.filter((s) => s.kind === 'acceptance' && s.runIds.length > 0)).toHaveLength(2)
+    expect(c.acceptanceRounds.map((r) => r.status)).toEqual(['passed'])
+    expect(sh(ws, 'status', '--porcelain')).toBe('')
+  })
+})
+
 describe('#95 比對邏輯（純函式）', () => {
   const state = (head: string, dirty: Record<string, string> = {}) => ({
     head,

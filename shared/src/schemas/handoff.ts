@@ -294,6 +294,30 @@ export const fakeResultSpecSchema = z
     optimizationMetrics: z.enum(['ok', 'missing', 'not-improved']).optional(),
     /** #92 優化目標（優化工程師的報告用） */
     optimizationTarget: z.string().max(500).optional(),
+    /**
+     * #94 整體驗收：平台給的驗收條件（編號＋原文）與假劇本要的結果
+     * （fail = 哪幾項不過、交給哪個角色；notVerifiable = 哪幾項無法驗證；omit = 故意漏掉哪幾項）
+     */
+    acceptance: z
+      .object({
+        criteria: z.array(z.object({ id: idSchema, text: z.string().max(4000) }).strict()).max(300),
+        fail: z
+          .array(
+            z
+              .object({
+                id: idSchema,
+                role: idSchema.optional(),
+                reason: z.string().max(2000).optional(),
+              })
+              .strict(),
+          )
+          .max(300)
+          .default([]),
+        notVerifiable: z.array(idSchema).max(300).default([]),
+        omit: z.array(idSchema).max(300).default([]),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
 export type FakeResultSpec = z.infer<typeof fakeResultSpecSchema>
@@ -521,6 +545,55 @@ export function composeFakeDetails(
           `看到：${spec.rejectReason ?? '結果不對'}`,
         ]
       }
+      return d
+    }
+    case 'acceptance-report': {
+      const d = ex('acceptance-report')
+      const a = spec.acceptance
+      if (!a) {
+        // 沒有給驗收條件（直接測這個格式）：退件就讓第一項不過
+        if (reject) {
+          Object.assign(d.criteria[0]!, {
+            result: 'fail',
+            evidence: spec.rejectReason ?? '照驗收條件操作，結果不對',
+            fixRole: 'backend',
+            fixHint: '修好這一項',
+          })
+          d.verdict = 'fail'
+        }
+        return d
+      }
+      const fail = new Map(a.fail.map((f) => [f.id, f]))
+      // 劇本只寫退件、沒說哪一項：第一項不過
+      const first = a.criteria.find((c) => !a.omit.includes(c.id))
+      if (reject && fail.size === 0 && first) {
+        fail.set(first.id, {
+          id: first.id,
+          ...(spec.rejectReason ? { reason: spec.rejectReason } : {}),
+        })
+      }
+      d.criteria = a.criteria
+        .filter((c) => !a.omit.includes(c.id))
+        .map((c) => {
+          const f = fail.get(c.id)
+          const nv = a.notVerifiable.includes(c.id)
+          return {
+            id: c.id,
+            text: c.text || '（驗收條件）',
+            result: f ? ('fail' as const) : nv ? ('not-verifiable' as const) : ('pass' as const),
+            evidence: f
+              ? (f.reason ?? '照驗收條件操作，結果不對')
+              : nv
+                ? ''
+                : '（假 agent）在 main 跑完整測試，對應的測試通過',
+            howVerified: nv
+              ? '（假 agent）需要真的外部服務或真人判斷，測試環境沒辦法驗'
+              : '（假 agent）在 main 跑 npm test，再實際操作一次',
+            fixRole: f ? (f.role ?? 'backend') : null,
+            fixHint: f ? `修好「${c.text}」` : '',
+          }
+        })
+      d.verdict = d.criteria.some((c) => c.result === 'fail') ? 'fail' : 'pass'
       return d
     }
     case 'review-notes': {

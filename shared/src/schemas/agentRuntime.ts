@@ -449,6 +449,13 @@ export const startRunRequestSchema = z
     mode: z.enum(AGENT_MODES).optional(),
     /** 工作目錄（相對公司工作區）；不填 = 工作區本身。不能有 `..`、不能是絕對路徑 */
     workdir: workdirSchema.optional(),
+    /**
+     * 這次工作要交的交付格式（#94 整體驗收：不管誰做都交 acceptance-report）；不填 = 這個 agent 平常的格式。
+     * 只影響 claude 模式的工作說明與交付檢查
+     */
+    formatId: idSchema.optional(),
+    /** 這次工作只能寫這些路徑（#94 整體驗收在主線工作樹只能寫 verification/）；不填 = 工具權限原本的範圍 */
+    restrictWritePaths: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
     fake: z
       .object({
         outcome: z.enum(FAKE_OUTCOMES).optional(),

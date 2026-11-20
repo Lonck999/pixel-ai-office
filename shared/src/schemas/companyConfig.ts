@@ -370,6 +370,31 @@ function checkFlow(
       })
     }
   }
+  // 整體驗收（#94）：只能設在匯合節點，而且要有交下一關的邊、同一張圖要有拆分節點（不過時開修正工作項目）
+  flow.nodes.forEach((n, ni) => {
+    if (n.type !== 'department' || !n.acceptance) return
+    if (n.workItems !== 'join') {
+      errors.push({
+        file: f,
+        path: `${base}.nodes[${ni}].acceptance`,
+        message: `${where}的整體驗收節點「${n.id}」要設 workItems=join（所有工作項目都合併後才驗一次）`,
+      })
+    }
+    if (!flow.edges.some((e) => e.from === n.id && e.kind === 'handoff')) {
+      errors.push({
+        file: f,
+        path: `${base}.nodes[${ni}].acceptance`,
+        message: `${where}的整體驗收節點「${n.id}」要有一條交下一關（handoff）的邊`,
+      })
+    }
+    if (!flow.nodes.some((x) => x.type === 'department' && x.workItems === 'split')) {
+      errors.push({
+        file: f,
+        path: `${base}.nodes[${ni}].acceptance`,
+        message: `${where}有整體驗收節點「${n.id}」，但沒有拆分節點（workItems=split）：驗收不過時沒辦法開修正工作項目`,
+      })
+    }
+  })
   flow.nodes.forEach((n, ni) => {
     if (n.type !== 'department' || n.workItems !== 'split') return
     const ok = flow.edges.some(
