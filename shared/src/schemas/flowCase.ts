@@ -13,7 +13,12 @@ import {
   planOptionSchema,
   workItemSpecSchema,
 } from './handoff.ts'
-import { WORK_ITEM_PRIORITIES } from './deliverableDetails.ts'
+import {
+  OPTIMIZATION_SCOPES,
+  WORK_ITEM_PRIORITIES,
+  optimizationMetricSchema,
+  optimizationRequestSchema,
+} from './deliverableDetails.ts'
 
 /**
  * 流程引擎（#64）的資料格式：案件、交接單、工作項目、步驟、問題、確認關卡、時間軸。
@@ -129,6 +134,36 @@ export const workItemWorktreeSchema = z
   })
   .strict()
 export type WorkItemWorktree = z.infer<typeof workItemWorktreeSchema>
+/**
+ * #92 優化工作項目（role = optimization）的來源與數據：
+ * trigger：schedule = 排程規劃師排的；verification／review = 驗證或審查提出的優化需求；holistic = 必要的工作項目都合併後平台排的整體優化
+ */
+export const OPTIMIZATION_TRIGGERS = ['schedule', 'verification', 'review', 'holistic'] as const
+export type OptimizationTrigger = (typeof OPTIMIZATION_TRIGGERS)[number]
+export const workItemOptimizationSchema = z
+  .object({
+    trigger: z.enum(OPTIMIZATION_TRIGGERS),
+    /** 去重用：範圍＋目標（optimizationKey） */
+    key: z.string().min(1).max(300),
+    target: text(500),
+    evidence: text(4000).default(''),
+    scope: z.array(z.enum(OPTIMIZATION_SCOPES)).min(1).max(3),
+    /** 跟畫面有關：案件有畫面時由畫面驗證員驗證 */
+    ui: z.boolean().default(false),
+    /** 哪個工作項目的驗證／審查提出的（holistic、schedule 是 null） */
+    sourceWorkItemId: idSchema.nullable().default(null),
+    /** 誰提出的（agent id） */
+    requestedBy: idSchema.nullable().default(null),
+    /** holistic：哪一組優先程度的工作項目都合併後排的 */
+    group: z.enum(WORK_ITEM_PRIORITIES).nullable().default(null),
+    /** 優化工程師最後一次交出的優化前後數據 */
+    metrics: z.array(optimizationMetricSchema).max(50).default([]),
+    /** 平台照數據算的：至少一項變好、沒有一項變差（還沒交出是 null） */
+    improved: z.boolean().nullable().default(null),
+  })
+  .strict()
+export type WorkItemOptimization = z.infer<typeof workItemOptimizationSchema>
+
 export const workItemSchema = z
   .object({
     id: idSchema,
@@ -140,7 +175,7 @@ export const workItemSchema = z
     /** 結案前使用者試用發現問題而加的 */
     fromUserReturn: z.boolean(),
     /** 從哪裡來：plan = 規劃書；user-return = 結案前使用者回報；mismatch = 文件部門發現實作與文件對不上 */
-    source: z.enum(['plan', 'user-return', 'mismatch']).default('plan'),
+    source: z.enum(['plan', 'user-return', 'mismatch', 'optimization']).default('plan'),
     /** 因為需求變更重做過幾次 */
     redoCount: z.number().int().min(0).default(0),
     /**
@@ -164,6 +199,8 @@ export const workItemSchema = z
     lateNotifiedAt: iso.nullable().default(null),
     /** #88：平台略過這個工作項目的原因（例如案件不需要畫面，設計工作項目不做） */
     skipReason: text(1000).nullable().default(null),
+    /** #92：優化工作項目（role = optimization）的來源、目標與優化前後數據 */
+    optimization: workItemOptimizationSchema.nullable().default(null),
     createdAt: iso,
     updatedAt: iso,
   })
@@ -566,6 +603,10 @@ export const fakeRuleSchema = z
     reuseReports: z.boolean().optional(),
     /** 資料蒐集部：直接指定 reusedReports（測試引用不存在或過期的報告用） */
     reusedReports: z.array(fakeReusedReportSchema).max(20).optional(),
+    /** #92 驗證／審查這次提出的優化需求（平台開工作項目給優化工程師） */
+    optimizationRequests: z.array(optimizationRequestSchema).max(10).optional(),
+    /** #92 優化工程師這次的數據：ok（預設，有改善）／missing（沒附）／not-improved（沒有改善） */
+    metrics: z.enum(['ok', 'missing', 'not-improved']).optional(),
   })
   .strict()
 export type FakeRule = z.infer<typeof fakeRuleSchema>
@@ -651,6 +692,11 @@ export const flowCaseSchema = z
     reassignments: z.array(reassignmentSchema).default([]),
     /** 文件部門回報的「文件與實際對不上」 */
     mismatches: z.array(caseMismatchSchema).default([]),
+    /**
+     * #92：已經處理過整體優化的優先程度組（例如 must = 必要的工作項目都合併後，排過或略過了一次整體優化）；
+     * 每組只處理一次
+     */
+    holisticPasses: z.array(z.enum(WORK_ITEM_PRIORITIES)).default([]),
     nextSeq: z.number().int().min(1),
     createdAt: iso,
     updatedAt: iso,
