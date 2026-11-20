@@ -149,6 +149,12 @@ export const departmentPermissionsSchema = z
     reachableFromAnyDepartment: z.boolean().default(false),
     /** 每一關做完都交一份給它（文件部門） */
     receivesAllDeliverables: z.boolean().default(false),
+    /**
+     * 文件部門只在兩個時間點跑（#96）：架構文件（規劃書）核准後一次（記錄需求與架構）、
+     * 所有工作項目都合併且整體驗收結束後、完成報告之前一次（最終交接文件、成品說明、檢查文件與實際有沒有對不上）。
+     * false（舊設定）= 每一關交出都收一份副本、各跑一次。要跟 receivesAllDeliverables 一起設
+     */
+    documentsAtMilestones: z.boolean().default(false),
     /** 可以合併進正式版本（第一版只有審查部門） */
     canMerge: z.boolean().default(false),
     /**
@@ -183,6 +189,7 @@ export const departmentSchema = z
       canContactUser: false,
       reachableFromAnyDepartment: false,
       receivesAllDeliverables: false,
+      documentsAtMilestones: false,
       canMerge: false,
       maintainsRequirements: false,
       reviewsSkills: false,

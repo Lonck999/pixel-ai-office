@@ -6,7 +6,11 @@ import {
   FORMAT_DETAIL_SCHEMAS,
   HANDOFF_DECISIONS,
   SCHEDULE_WORK_ITEMS_EXAMPLE,
+  acceptanceCounts,
+  checkAcceptanceCoverage,
   checkDeliverableDetails,
+  describeAcceptance,
+  parseDetails,
   checkOptimizationMetrics,
   compareOptimizationMetrics,
   composeFakeDeliverable,
@@ -16,7 +20,7 @@ import {
   expectedFreshness,
   validateCompanyConfig,
 } from '../index.ts'
-import type { ConfigFileKey, FakeResultSpec, KnownFormatId } from '../index.ts'
+import type { AcceptanceRound, ConfigFileKey, FakeResultSpec, KnownFormatId } from '../index.ts'
 
 const defaultsDir = new URL('../../../config/defaults/', import.meta.url)
 const read = (name: string): unknown =>
@@ -461,5 +465,153 @@ describe('#69 假 agent：技能草稿與引用其他公司的報告', () => {
         .map((i) => i.message)
         .join(),
     ).toContain('30 天')
+  })
+})
+
+describe('#94 整體驗收報告（acceptance-report）', () => {
+  const ex = () => structuredClone(FORMAT_DETAIL_EXAMPLES['acceptance-report']) as Loose
+  const msgs = (decision: 'pass' | 'reject', details: unknown) =>
+    checkDeliverableDetails({ decision, formatId: 'acceptance-report', details }).map(
+      (i) => i.message,
+    )
+
+  it('範例合格：通過與無法驗證都不算不過，verdict 是 pass', () => {
+    expect(msgs('pass', ex())).toEqual([])
+    expect(msgs('reject', ex()).join()).toContain('退件（reject）要有不過的項目')
+  })
+
+  it('不過的項目要寫 fixRole 與證據；有不過的 verdict 要是 fail、decision 要是 reject', () => {
+    const d = ex()
+    d.criteria[0].result = 'fail'
+    d.criteria[0].evidence = ''
+    const m = msgs('pass', d).join('｜')
+    expect(m).toContain('不過的項目要寫交給哪個角色修（fixRole）')
+    expect(m).toContain('不過的項目要寫證據')
+    expect(m).toContain('verdict 要是 fail')
+    d.criteria[0].fixRole = 'backend'
+    d.criteria[0].evidence = '清單沒有多一筆'
+    d.verdict = 'fail'
+    expect(msgs('pass', d).join()).toContain('整體驗收沒過就不能交 pass')
+    expect(msgs('reject', d)).toEqual([])
+  })
+
+  it('完整測試沒過也算沒過；沒有哪一項不過時要寫 fullTest.fixRole', () => {
+    const d = ex()
+    d.fullTest.passed = false
+    expect(msgs('pass', d).join('｜')).toContain('fullTest.fixRole')
+    d.fullTest.fixRole = 'backend'
+    d.verdict = 'fail'
+    expect(msgs('reject', d)).toEqual([])
+    const b = ex()
+    b.build.passed = false
+    expect(msgs('pass', b).join()).toContain('verdict 要是 fail')
+  })
+
+  it('重複的編號、不認得的結果都擋下', () => {
+    const d = ex()
+    d.criteria[1].id = 'ac-1'
+    expect(msgs('pass', d).join()).toContain('驗收條件「ac-1」重複了')
+    const bad = ex()
+    bad.criteria[0].result = 'skipped'
+    expect(msgs('pass', bad).length).toBeGreaterThan(0)
+  })
+
+  it('平台檢查：每個驗收條件剛好一次、不能多、角色要存在', () => {
+    const d = parseDetails('acceptance-report', ex())!
+    const roles = new Set(['backend', 'frontend', 'db'])
+    expect(checkAcceptanceCoverage(d, [{ id: 'ac-1' }, { id: 'ac-2' }], roles)).toEqual([])
+    expect(
+      checkAcceptanceCoverage(d, [{ id: 'ac-1' }, { id: 'ac-2' }, { id: 'ac-3' }], roles).join(),
+    ).toContain('少了驗收條件 ac-3')
+    expect(checkAcceptanceCoverage(d, [{ id: 'ac-1' }], roles).join()).toContain(
+      '多了平台沒有給的驗收條件編號 ac-2',
+    )
+    const dup = parseDetails('acceptance-report', ex())!
+    dup.criteria.push({ ...dup.criteria[0]! })
+    expect(checkAcceptanceCoverage(dup, [{ id: 'ac-1' }, { id: 'ac-2' }], roles).join()).toContain(
+      '驗收條件 ac-1 出現不只一次',
+    )
+    const role = parseDetails('acceptance-report', ex())!
+    Object.assign(role.criteria[0]!, { result: 'fail', fixRole: 'devops', evidence: 'x' })
+    expect(checkAcceptanceCoverage(role, [{ id: 'ac-1' }, { id: 'ac-2' }], roles).join()).toContain(
+      'fixRole「devops」沒有 agent 負責（可用：backend、frontend、db）',
+    )
+  })
+
+  it('假 agent：照劇本產生不過、無法驗證、漏掉的報告', () => {
+    const spec: FakeResultSpec = {
+      decision: 'reject',
+      departmentName: '驗證',
+      formatId: 'acceptance-report',
+      formatName: '整體驗收報告',
+      sections: [],
+      acceptance: {
+        criteria: [
+          { id: 'ac-1', text: '一' },
+          { id: 'ac-2', text: '二' },
+          { id: 'ac-3', text: '三' },
+          { id: 'ac-4', text: '四' },
+        ],
+        fail: [{ id: 'ac-2', role: 'frontend', reason: '按了沒反應' }],
+        notVerifiable: ['ac-3'],
+        omit: ['ac-4'],
+      },
+    }
+    const d = composeFakeDeliverable(spec)
+    expect(checkDeliverableDetails(d)).toEqual([])
+    const a = parseDetails('acceptance-report', d.details)!
+    expect(a.criteria.map((c) => `${c.id}:${c.result}:${c.fixRole}`)).toEqual([
+      'ac-1:pass:null',
+      'ac-2:fail:frontend',
+      'ac-3:not-verifiable:null',
+    ])
+    expect(a.verdict).toBe('fail')
+  })
+
+  it('摘要：數字、完整測試、不過與無法驗證的項目逐項列出', () => {
+    const round: AcceptanceRound = {
+      round: 2,
+      status: 'passed',
+      requirementVersion: 3,
+      criteria: [],
+      criteriaHandoffId: null,
+      verifiers: [],
+      results: [
+        {
+          id: 'ac-1',
+          text: '一',
+          result: 'pass',
+          evidence: 'e',
+          howVerified: 'h',
+          fixRole: null,
+          fixHint: '',
+          by: ['t'],
+        },
+        {
+          id: 'ac-2',
+          text: '二',
+          result: 'not-verifiable',
+          evidence: '',
+          howVerified: '要真的金流',
+          fixRole: null,
+          fixHint: '',
+          by: ['t'],
+        },
+      ],
+      fullTests: [
+        { agentId: 'test-engineer', command: 'npm test', passed: true, summary: '52 個全過' },
+      ],
+      fixWorkItemIds: [],
+      summaryHandoffId: null,
+      startedAt: '2026-11-20T00:00:00.000Z',
+      finishedAt: null,
+    }
+    expect(acceptanceCounts(round)).toEqual({ total: 2, pass: 1, fail: 0, notVerifiable: 1 })
+    expect(describeAcceptance(round).split('\n')).toEqual([
+      '整體驗收通過（第 2 輪）：2 項驗收條件，1 項通過、0 項不過、1 項無法驗證（照需求文件 v3）',
+      '完整測試（test-engineer）：npm test → 通過（52 個全過）',
+      '無法驗證、請你自己確認的項目：',
+      '- ac-2 二：要真的金流',
+    ])
   })
 })

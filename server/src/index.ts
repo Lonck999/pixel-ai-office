@@ -147,13 +147,22 @@ async function main(): Promise<void> {
     },
   })
   // 流程引擎（#64）
+  const hostGit = !useDocker && config.flow.workspaceGit === 'host'
   const flowDirectory = new StoreFlowDirectory(store)
   const engine = new FlowEngine({
     manager,
     bus,
     directory: flowDirectory,
     store: new CaseStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`)),
-    settings: { ...config.flow, mode: agentCfg.defaultMode },
+    settings: {
+      maxRejects: config.flow.maxRejects,
+      stuckMinutes: config.flow.stuckMinutes,
+      reminderHours: config.flow.reminderHours,
+      tickMs: config.flow.tickMs,
+      mode: agentCfg.defaultMode,
+      // #95：git 在主機上跑的假模式，假 agent 真的寫檔、commit、合併
+      fakeGitActions: hostGit && agentCfg.defaultMode === 'fake',
+    },
     log: (level, message, data) => logAgent(level, message, data),
     now,
     skills: library.skills,
@@ -176,7 +185,19 @@ async function main(): Promise<void> {
             registerSafeDirectory: true,
           }),
         }
-      : {}),
+      : hostGit
+        ? {
+            // 沒有 Docker：git 直接在主機上的公司工作區跑（PAO_WORKSPACE_GIT=host，假模式端到端用）
+            git: new WorkspaceGit({
+              run: hostGitRunner((id) => store.workspaceDir(id)),
+              hostWorkspaceDir: (id) => store.workspaceDir(id),
+              workspacePath: '.',
+              posixPaths: true,
+              registerSafeDirectory: false,
+              initRepoIfMissing: true,
+            }),
+          }
+        : {}),
   })
   // 成品匯出（#93，docs/14）：把工作區 main 打包成 zip＋git bundle 存到主機的 exports/；案件結案時自動做一份。
   // git 在公司容器裡跑；沒開 Docker（本機 launcher，fake 模式）就在主機上跑，工作區還不是倉庫時先初始化

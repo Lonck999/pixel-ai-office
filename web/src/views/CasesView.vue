@@ -48,6 +48,17 @@ const statusText: Record<CaseStatus, string> = {
   cancelled: '已取消',
 }
 
+// #94 整體驗收
+const ACCEPTANCE_STATUS: Record<FlowCase['acceptanceRounds'][number]['status'], string> = {
+  running: '驗收中',
+  passed: '通過',
+  failed: '沒過（修正中）',
+  accepted: '沒過，你決定照現在的結果結案',
+  cancelled: '不算（中途有新工作）',
+  superseded: '不算（之後又有新工作，要再驗一次）',
+}
+const ACCEPTANCE_RESULT = { pass: '通過', fail: '不過', 'not-verifiable': '無法驗證' } as const
+
 const activeCompanies = computed(() => companies.companies.filter((c) => c.status !== 'archived'))
 
 function fail(err: unknown): void {
@@ -346,19 +357,26 @@ onUnmounted(() => {
             <RouterLink to="/skills">到技能庫看</RouterLink>
           </div>
         </template>
-        <div v-else class="row">
-          <button
-            type="button"
-            data-test="approve-close"
-            @click="act(() => api.approveClose(g.caseId))"
-          >
-            點頭結案
-          </button>
-          <input v-model="comments[g.id]" size="30" placeholder="試用發現的問題" />
-          <button type="button" @click="act(() => api.returnClose(g.caseId, comments[g.id] ?? ''))">
-            還不結案
-          </button>
-        </div>
+        <template v-else>
+          <!-- #94：結案確認附整體驗收的結果（幾項通過、無法驗證的項目） -->
+          <pre v-if="g.detail" class="detail" data-test="close-detail">{{ g.detail }}</pre>
+          <div class="row">
+            <button
+              type="button"
+              data-test="approve-close"
+              @click="act(() => api.approveClose(g.caseId))"
+            >
+              點頭結案
+            </button>
+            <input v-model="comments[g.id]" size="30" placeholder="試用發現的問題" />
+            <button
+              type="button"
+              @click="act(() => api.returnClose(g.caseId, comments[g.id] ?? ''))"
+            >
+              還不結案
+            </button>
+          </div>
+        </template>
       </div>
     </section>
 
@@ -528,6 +546,51 @@ onUnmounted(() => {
             {{ m.classification ?? '判斷中' }}／{{ m.status }}
           </li>
         </ul>
+      </template>
+      <!-- #94 整體驗收：每一輪逐項的結果 -->
+      <template v-if="(selected.acceptanceRounds ?? []).length > 0">
+        <h3>整體驗收</h3>
+        <div
+          v-for="r in selected.acceptanceRounds"
+          :key="r.round"
+          class="acceptance-round"
+          data-test="acceptance-round"
+        >
+          <p>
+            第 {{ r.round }} 輪：{{ ACCEPTANCE_STATUS[r.status] }}
+            <span v-if="r.requirementVersion">（照需求文件 v{{ r.requirementVersion }}）</span>
+            <span v-if="r.fixWorkItemIds.length > 0">
+              ；修正工作項目 {{ r.fixWorkItemIds.join('、') }}
+            </span>
+          </p>
+          <table v-if="r.results.length > 0">
+            <thead>
+              <tr>
+                <th>編號</th>
+                <th>驗收條件</th>
+                <th>結果</th>
+                <th>怎麼驗的／證據</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="x in r.results" :key="x.id" :data-result="x.result">
+                <td>{{ x.id }}</td>
+                <td>{{ x.text }}</td>
+                <td>
+                  {{ ACCEPTANCE_RESULT[x.result] }}
+                  <span v-if="x.result === 'fail' && x.fixRole">（交給 {{ x.fixRole }}）</span>
+                </td>
+                <td>{{ x.howVerified }}{{ x.evidence ? `｜${x.evidence}` : '' }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <ul v-if="r.fullTests.length > 0">
+            <li v-for="t in r.fullTests" :key="t.agentId">
+              完整測試（{{ t.agentId }}）：{{ t.command }} → {{ t.passed ? '通過' : '沒過' }}
+              {{ t.summary }}
+            </li>
+          </ul>
+        </div>
       </template>
       <h3>時間軸</h3>
       <ol class="timeline" data-test="timeline">

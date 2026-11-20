@@ -284,6 +284,30 @@ export class LineSplitter {
 export const FAKE_OUTCOMES = ['success', 'fail', 'needs-user-input'] as const
 export type FakeOutcome = (typeof FAKE_OUTCOMES)[number]
 
+/**
+ * 假 agent 真的在工作目錄做的事（#95；沒有 Docker 的假模式端到端用，讓 worktree、合併檢查、
+ * 「工程師動到主線」的檢查有真的檔案可以看）：寫檔、commit 全部改動、把工作分支合併進目前的分支。
+ * 只能寫這次工作的工作目錄或它所在的公司工作區（runner 會擋其他路徑）
+ */
+export const fakeActionSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('write'),
+      /** 相對工作目錄的路徑 */
+      path: z.string().trim().min(1).max(500),
+      content: z.string().max(20_000).default(''),
+    })
+    .strict(),
+  z.object({ kind: z.literal('commit'), message: z.string().trim().min(1).max(500) }).strict(),
+  z
+    .object({
+      kind: z.literal('merge'),
+      branch: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9/_.-]{0,150}$/, { error: '分支名稱不對' }),
+    })
+    .strict(),
+])
+export type FakeAction = z.infer<typeof fakeActionSchema>
+
 /** 假 agent 的劇本：做幾步、每步多久、最後怎麼結束 */
 export const fakeScriptSchema = z
   .object({
@@ -298,6 +322,8 @@ export const fakeScriptSchema = z
     jitter: z.boolean().default(true),
     /** 這次要交出什麼（流程引擎派的工作才有）；有的話結束前送一個 deliverable 事件 */
     result: fakeResultSpecSchema.optional(),
+    /** 交出交付前真的在工作目錄做的事（#95） */
+    actions: z.array(fakeActionSchema).max(50).optional(),
   })
   .strict()
 export type FakeScript = z.infer<typeof fakeScriptSchema>

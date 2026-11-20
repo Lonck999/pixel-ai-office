@@ -505,6 +505,19 @@
       ]
     },
     {
+      "id": "acceptance-report",
+      "name": "整體驗收報告",
+      "sections": [
+        "每項驗收條件的結果（通過／不過／無法驗證）",
+        "怎麼驗的與證據",
+        "完整測試與建置的指令與結果",
+        "不過的項目交給誰修",
+        "做了什麼",
+        "還缺什麼",
+        "要注意什麼"
+      ]
+    },
+    {
       "id": "review-notes",
       "name": "審查意見",
       "sections": [
@@ -789,7 +802,7 @@
     {
       "id": "documentation",
       "name": "文件",
-      "description": "每一關做完都更新交接文件、操作說明、進度紀錄、決定紀錄；每份附白話摘要",
+      "description": "整個案件只跑兩次：架構文件核准後記錄需求與架構；整體驗收結束後寫最終交接文件、成品說明並檢查文件與實際有沒有對不上；每份附白話摘要",
       "agents": [
         {
           "id": "documentation-1",
@@ -802,7 +815,8 @@
       "toolProfile": "documentation",
       "prompt": "prompts/documentation.md",
       "permissions": {
-        "receivesAllDeliverables": true
+        "receivesAllDeliverables": true,
+        "documentsAtMilestones": true
       },
       "deliverableFormat": "handover-doc"
     }

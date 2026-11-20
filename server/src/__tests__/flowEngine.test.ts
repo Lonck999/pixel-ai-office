@@ -673,6 +673,7 @@ describe('流程引擎：照設定，不寫死部門', () => {
             canContactUser: false,
             reachableFromAnyDepartment: false,
             receivesAllDeliverables: false,
+            documentsAtMilestones: false,
             canMerge: false,
             maintainsRequirements: false,
             reviewsSkills: false,

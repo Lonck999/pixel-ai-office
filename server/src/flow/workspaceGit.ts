@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, posix } from 'node:path'
 import type { WorkItemWorktree } from '@pixel-ai-office/shared'
 import type { CommandResult, CommandRunner } from '../docker/commandRunner.ts'
@@ -76,6 +77,22 @@ export interface CommitResult {
   error: string | null
 }
 
+/**
+ * 一個工作樹當下的狀態（#95 平台檢查「工程師有沒有動到主線」用）：
+ * HEAD、還沒 commit 的改動（路徑 → 狀態＋內容雜湊，看得出同一個檔案又被改）、
+ * 主線才有的 .git/config 與 hooks 內容
+ */
+export interface TreeState {
+  head: string | null
+  dirty: Record<string, string>
+  gitFiles: Record<string, string> | null
+}
+
+export interface MainCommit {
+  commit: string
+  parents: string[]
+}
+
 export interface WorkspaceGitOptions {
   run: GitRunner
   /** 主機上公司工作區資料夾（寫 .git/info/exclude、檢查資料夾在不在） */
@@ -89,6 +106,11 @@ export interface WorkspaceGitOptions {
    * 主機上（測試）不要設，不然會改到使用者自己的 git 設定
    */
   registerSafeDirectory: boolean
+  /**
+   * true = 工作區還不是 git 倉庫時，建第一個 worktree 前先初始化（main＋一個空的初始提交）。
+   * 在容器裡由 DockerManager 開公司時做；沒有 Docker、git 在主機上跑（PAO_WORKSPACE_GIT=host）才用
+   */
+  initRepoIfMissing?: boolean
 }
 
 /** 流程引擎用到的部分（測試可以換成假的） */
@@ -102,6 +124,25 @@ export interface WorkspaceGitApi {
   commitOutputs(companyId: string, workdir: string | null, message: string): Promise<CommitResult>
   /** 給 agent 看的路徑（容器裡的絕對路徑）；null = 工作區本身 */
   pathOf(rel: string | null): string
+  /* ─── #95 平台檢查主線工作樹有沒有被動到（沒實作的話流程引擎就不檢查） ─── */
+  /** 工作樹現在的狀態（workdir null = 主線工作樹）；讀不到回 null */
+  captureState?(companyId: string, workdir: string | null): Promise<TreeState | null>
+  /** main 上 from 之後（first-parent）的 commit，舊到新；from 不在 main 的歷史上回 null */
+  mainCommitsSince?(companyId: string, from: string): Promise<MainCommit[] | null>
+  /** commit 是不是 ref 的祖先（或同一個） */
+  isAncestor?(companyId: string, commit: string, ref: string): Promise<boolean>
+  /** base..tip 改了哪些檔案 */
+  changedFiles?(companyId: string, base: string, tip: string): Promise<string[]>
+  /** 把這些路徑還原成 HEAD 的樣子（不在 HEAD 裡的刪掉）；不會碰 .worktrees/ 與 .git/ */
+  restorePaths?(
+    companyId: string,
+    workdir: string | null,
+    paths: readonly string[],
+  ): Promise<{ restored: string[]; failed: string[] }>
+  /** 把工作樹的分支退回 commit（git reset --keep：沒 commit 的改動留著）；回錯誤原因或 null */
+  resetKeep?(companyId: string, workdir: string | null, commit: string): Promise<string | null>
+  /** 把主線的 .git/config、hooks 還原成 before；回被還原的檔名 */
+  restoreGitFiles?(companyId: string, before: Record<string, string>): Promise<string[]>
 }
 
 export class WorkspaceGit implements WorkspaceGitApi {
@@ -156,13 +197,24 @@ export class WorkspaceGit implements WorkspaceGitApi {
         '--quiet',
         'refs/heads/main',
       ])
-      if (main.code !== 0) {
+      let mainHead = main
+      if (main.code !== 0 && this.o.initRepoIfMissing) {
+        const err = await this.initRepo(companyId)
+        if (err) return { ok: false as const, error: err }
+        mainHead = await this.git(companyId, [
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          'refs/heads/main',
+        ])
+      }
+      if (mainHead.code !== 0) {
         return {
           ok: false as const,
           error: '工作區沒有 main 分支（公司工作區的 git 倉庫沒有初始化？）',
         }
       }
-      const base = main.stdout.trim()
+      const base = mainHead.stdout.trim()
       await this.addExclude(companyId).catch(() => undefined)
       const host = join(this.o.hostWorkspaceDir(companyId), wt.path)
       if (existsSync(join(host, '.git'))) {
@@ -366,6 +418,186 @@ export class WorkspaceGit implements WorkspaceGitApi {
     })
   }
 
+  /* ───────── #95 平台檢查主線工作樹有沒有被動到 ───────── */
+
+  private hostDir(companyId: string, workdir: string | null): string {
+    return workdir
+      ? join(this.o.hostWorkspaceDir(companyId), workdir)
+      : this.o.hostWorkspaceDir(companyId)
+  }
+
+  /** 工作區還不是 git 倉庫：初始化 main＋一個空的初始提交（只給主機上跑 git 的模式用） */
+  private async initRepo(companyId: string): Promise<string | null> {
+    await mkdir(this.o.hostWorkspaceDir(companyId), { recursive: true })
+    if (!existsSync(join(this.o.hostWorkspaceDir(companyId), '.git'))) {
+      const init = await this.git(companyId, ['init', '-q', '-b', 'main'])
+      if (init.code !== 0) {
+        return `git init 失敗：${(init.stderr || init.stdout).trim().slice(0, 300)}`
+      }
+    }
+    const c = await this.git(companyId, [
+      ...PLATFORM_IDENTITY,
+      'commit',
+      '-q',
+      '--allow-empty',
+      '--no-verify',
+      '-m',
+      '初始化：公司工作區',
+    ])
+    return c.code === 0 ? null : `建立初始提交失敗：${(c.stderr || c.stdout).trim().slice(0, 300)}`
+  }
+
+  captureState(companyId: string, workdir: string | null): Promise<TreeState | null> {
+    return this.serial(companyId, async () => {
+      const dir = this.hostDir(companyId, workdir)
+      if (!existsSync(join(dir, '.git'))) return null
+      const head = await this.git(companyId, ['rev-parse', '--verify', '--quiet', 'HEAD'], workdir)
+      const st = await this.git(
+        companyId,
+        // --no-optional-locks：不寫 index，不會擋到審查同時在主線工作樹的 git merge
+        ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all'],
+        workdir,
+      )
+      if (st.code !== 0) return null
+      const dirty: Record<string, string> = {}
+      const parts = st.stdout.split('\0')
+      for (let i = 0; i < parts.length; i++) {
+        const e = parts[i]!
+        if (e.length < 4) continue
+        const xy = e.slice(0, 2)
+        const path = e.slice(3)
+        // 改名／複製：下一段是原本的路徑
+        if (xy[0] === 'R' || xy[0] === 'C') i += 1
+        if (isProtectedPath(path)) continue
+        dirty[path] = `${xy}:${await contentHash(join(dir, path))}`
+      }
+      let gitFiles: Record<string, string> | null = null
+      if (!workdir) {
+        gitFiles = {}
+        const gitDir = join(dir, '.git')
+        const cfg = await readFile(join(gitDir, 'config'), 'utf8').catch(() => null)
+        if (cfg !== null) gitFiles.config = cfg
+        const hooks = await readdir(join(gitDir, 'hooks')).catch(() => [] as string[])
+        for (const h of hooks.sort()) {
+          if (h.endsWith('.sample')) continue
+          const body = await readFile(join(gitDir, 'hooks', h), 'utf8').catch(() => null)
+          if (body !== null) gitFiles[`hooks/${h}`] = body
+        }
+      }
+      return { head: head.code === 0 ? head.stdout.trim() : null, dirty, gitFiles }
+    })
+  }
+
+  mainCommitsSince(companyId: string, from: string): Promise<MainCommit[] | null> {
+    return this.serial(companyId, async () => {
+      const anc = await this.git(companyId, ['merge-base', '--is-ancestor', from, 'main'])
+      if (anc.code !== 0) return null
+      const r = await this.git(companyId, [
+        'rev-list',
+        '--first-parent',
+        '--parents',
+        '--reverse',
+        `${from}..main`,
+      ])
+      if (r.code !== 0) return null
+      return r.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim().split(/\s+/))
+        .filter((x) => x[0])
+        .map(([commit, ...parents]) => ({ commit: commit!, parents }))
+    })
+  }
+
+  isAncestor(companyId: string, commit: string, ref: string): Promise<boolean> {
+    return this.serial(
+      companyId,
+      async () =>
+        (await this.git(companyId, ['merge-base', '--is-ancestor', commit, ref])).code === 0,
+    )
+  }
+
+  changedFiles(companyId: string, base: string, tip: string): Promise<string[]> {
+    return this.serial(companyId, async () => {
+      const r = await this.git(companyId, ['diff', '--name-only', '-z', base, tip])
+      return r.code === 0 ? r.stdout.split('\0').filter((x) => x !== '') : []
+    })
+  }
+
+  restorePaths(
+    companyId: string,
+    workdir: string | null,
+    paths: readonly string[],
+  ): Promise<{ restored: string[]; failed: string[] }> {
+    return this.serial(companyId, async () => {
+      const dir = this.hostDir(companyId, workdir)
+      const restored: string[] = []
+      const failed: string[] = []
+      for (const raw of paths) {
+        const path = posix.normalize(raw.replace(/\\/g, '/'))
+        // 絕對不動 .worktrees/、.git/，也不跳出工作樹
+        if (path.startsWith('..') || posix.isAbsolute(path) || isProtectedPath(path)) {
+          failed.push(raw)
+          continue
+        }
+        const tracked =
+          (await this.git(companyId, ['cat-file', '-e', `HEAD:${path}`], workdir)).code === 0
+        if (tracked) {
+          const r = await this.git(companyId, ['checkout', '-q', 'HEAD', '--', path], workdir)
+          ;(r.code === 0 ? restored : failed).push(path)
+          continue
+        }
+        // 不在 HEAD 裡：從 index 拿掉（如果被 add 了）再刪檔
+        await this.git(companyId, ['rm', '-q', '--cached', '--ignore-unmatch', '--', path], workdir)
+        try {
+          await rm(join(dir, path), { recursive: true, force: true })
+          restored.push(path)
+        } catch {
+          failed.push(path)
+        }
+      }
+      return { restored, failed }
+    })
+  }
+
+  resetKeep(companyId: string, workdir: string | null, commit: string): Promise<string | null> {
+    return this.serial(companyId, async () => {
+      const r = await this.git(companyId, ['reset', '-q', '--keep', commit], workdir)
+      return r.code === 0 ? null : (r.stderr || r.stdout).trim().slice(0, 300)
+    })
+  }
+
+  restoreGitFiles(companyId: string, before: Record<string, string>): Promise<string[]> {
+    return this.serial(companyId, async () => {
+      const gitDir = join(this.o.hostWorkspaceDir(companyId), '.git')
+      const changed: string[] = []
+      const cur = await readFile(join(gitDir, 'config'), 'utf8').catch(() => null)
+      if (before.config !== undefined && cur !== before.config) {
+        await writeFile(join(gitDir, 'config'), before.config)
+        changed.push('config')
+      }
+      const hooks = await readdir(join(gitDir, 'hooks')).catch(() => [] as string[])
+      for (const h of hooks) {
+        if (h.endsWith('.sample')) continue
+        const key = `hooks/${h}`
+        const body = await readFile(join(gitDir, 'hooks', h), 'utf8').catch(() => null)
+        if (before[key] === undefined) {
+          await rm(join(gitDir, 'hooks', h), { force: true })
+          changed.push(key)
+        } else if (body !== before[key]) {
+          await writeFile(join(gitDir, 'hooks', h), before[key])
+          changed.push(key)
+        }
+      }
+      for (const key of Object.keys(before)) {
+        if (!key.startsWith('hooks/') || existsSync(join(gitDir, key))) continue
+        await mkdir(join(gitDir, 'hooks'), { recursive: true })
+        await writeFile(join(gitDir, key), before[key]!)
+        changed.push(key)
+      }
+      return changed
+    })
+  }
+
   /** 主線工作樹不要把 .worktrees/ 當成沒追蹤的檔案（寫在 .git/info/exclude，不改專案的 .gitignore） */
   private async addExclude(companyId: string): Promise<void> {
     const file = join(this.o.hostWorkspaceDir(companyId), '.git', 'info', 'exclude')
@@ -374,6 +606,24 @@ export class WorkspaceGit implements WorkspaceGitApi {
     if (cur.split(/\r?\n/).includes(line)) return
     await mkdir(dirname(file), { recursive: true })
     await appendFile(file, `${cur === '' || cur.endsWith('\n') ? '' : '\n'}${line}\n`)
+  }
+}
+
+/** 平台還原時絕對不碰的路徑：其他工作項目的 worktree、git 自己的資料 */
+export function isProtectedPath(path: string): boolean {
+  const seg = path.replace(/\\/g, '/').split('/')
+  return seg[0] === WORKTREES_DIR || seg.includes('.git')
+}
+
+async function contentHash(file: string): Promise<string> {
+  try {
+    const st = await stat(file)
+    if (st.isDirectory()) return 'dir'
+    return createHash('sha1')
+      .update(await readFile(file))
+      .digest('hex')
+  } catch {
+    return 'gone'
   }
 }
 

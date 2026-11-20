@@ -165,6 +165,7 @@ const flowCase = {
   reassignments: [],
   mismatches: [],
   holisticPasses: [],
+  acceptanceRounds: [],
   scheduleHandoffId: null,
   scheduleStartedAt: null,
   nextSeq: 2,
@@ -428,6 +429,64 @@ describe('CasesView：需求變更、改派選項、版本紀錄', () => {
       )
     } finally {
       fc.workItems = saved
+    }
+  })
+  it('#94 結案確認顯示整體驗收的結果；案件頁列出每一輪逐項的結果', async () => {
+    const fc = flowCase as FlowCase
+    const savedRounds = fc.acceptanceRounds
+    const detail =
+      '整體驗收通過（第 2 輪）：2 項驗收條件，1 項通過、0 項不過、1 項無法驗證\n無法驗證、請你自己確認的項目：\n- ac-2 用信用卡付款：要真的金流'
+    const inbox: InboxResponse = {
+      questions: [],
+      gates: [{ ...gate, id: 'case-1-g20', kind: 'close', options: [], detail }],
+      late: [],
+    }
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input) === '/api/inbox' ? json(inbox) : base(input, init),
+    )
+    fc.acceptanceRounds = [
+      {
+        round: 1,
+        status: 'failed',
+        requirementVersion: 1,
+        criteria: [{ id: 'ac-1', text: '可以新增一筆支出' }],
+        criteriaHandoffId: null,
+        verifiers: [],
+        results: [
+          {
+            id: 'ac-1',
+            text: '可以新增一筆支出',
+            result: 'fail',
+            evidence: '清單沒有多一筆',
+            howVerified: '實際新增一筆',
+            fixRole: 'backend',
+            fixHint: '',
+            by: ['test-engineer'],
+          },
+        ],
+        fullTests: [{ agentId: 'test-engineer', command: 'npm test', passed: true, summary: '' }],
+        fixWorkItemIds: ['wi-3'],
+        summaryHandoffId: null,
+        startedAt: T,
+        finishedAt: T,
+      },
+    ]
+    try {
+      const wrapper = mount(CasesView)
+      await flushPromises()
+      expect(wrapper.find('[data-test="close-detail"]').text()).toContain('1 項無法驗證')
+      expect(wrapper.find('[data-test="close-detail"]').text()).toContain('- ac-2 用信用卡付款')
+      expect(wrapper.find('[data-test="approve-close"]').exists()).toBe(true)
+      await wrapper.find('[data-test="case-row"]').trigger('click')
+      await flushPromises()
+      const round = wrapper.find('[data-test="acceptance-round"]')
+      expect(round.text()).toContain('第 1 輪：沒過（修正中）')
+      expect(round.text()).toContain('修正工作項目 wi-3')
+      expect(round.find('tr[data-result="fail"]').text()).toContain('（交給 backend）')
+      expect(round.text()).toContain('完整測試（test-engineer）：npm test → 通過')
+    } finally {
+      fc.acceptanceRounds = savedRounds
     }
   })
 })

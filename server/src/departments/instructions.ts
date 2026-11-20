@@ -182,6 +182,8 @@ export function composeInstructions(
   profile: ToolProfile,
   format: DeliverableFormat | undefined,
   extra: string[] = [],
+  /** 這次工作要交的交付格式（#94）；不填 = agent 平常的格式 */
+  formatId: string = agentFormatId(dept, agent),
 ): string {
   return [
     parts.preamble,
@@ -189,7 +191,7 @@ export function composeInstructions(
     parts.departmentPrompt,
     parts.agentPrompt,
     describeToolProfile(profile),
-    describeDeliverableContract(format, agentFormatId(dept, agent)),
+    describeDeliverableContract(format, formatId),
     ...extra,
   ]
     .filter((x): x is string => typeof x === 'string' && x.trim() !== '')
@@ -206,6 +208,8 @@ export async function claudeJobOptionsFor(
   departmentId: string,
   agentId: string,
   base: Partial<Pick<ClaudeJobOptions, 'model' | 'maxTurns'>> = {},
+  /** 這次工作要交的交付格式（#94 整體驗收）；不填 = agent 平常的格式 */
+  formatOverride?: string,
 ): Promise<ClaudeJobOptions | null> {
   const dept = file.departments.find((d) => d.id === departmentId)
   const agent = dept?.agents.find((a) => a.id === agentId)
@@ -213,7 +217,7 @@ export async function claudeJobOptionsFor(
     ? file.toolProfiles.find((p) => p.id === agentToolProfileId(dept, agent))
     : undefined
   if (!dept || !agent || !profile) return null
-  const formatId = agentFormatId(dept, agent)
+  const formatId = formatOverride ?? agentFormatId(dept, agent)
   const format = file.deliverableFormats.find((f) => f.id === formatId)
   const parts: InstructionParts = {
     preamble: await readPrompt(configDir, file.promptPreamble),
@@ -230,6 +234,7 @@ export async function claudeJobOptionsFor(
       profile,
       format,
       formatId === 'schedule' ? [describeWorkRoles(file)] : [],
+      formatId,
     ),
     promptFile: [dept.prompt, agent.prompt].filter(Boolean).join(' + '),
     toolProfile: profile,

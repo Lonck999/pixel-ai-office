@@ -3,6 +3,7 @@ import { composeFakeDeliverable, toolKindOf } from '@pixel-ai-office/shared'
 import type { FakeScript, RunnerJob } from '@pixel-ai-office/shared'
 import type { EventWriter } from './events.ts'
 import { clip } from './events.ts'
+import { describeFakeAction, performFakeAction } from './fakeActions.ts'
 
 /**
  * 假 agent：照劇本產生跟真的差不多的事件（讀檔、改檔、跑指令、說話、用量），
@@ -116,6 +117,35 @@ export async function runFake(
       costUsd: 0,
     })
     out.emit({ type: 'turn.finished', turn })
+
+    // #95：劇本要求真的在工作目錄做的事（寫檔、commit、合併）
+    if (script.actions && script.actions.length > 0) {
+      for (const [i, action] of script.actions.entries()) {
+        const toolUseId = `fake-action-${i + 1}`
+        const tool = action.kind === 'write' ? 'Write' : 'Bash'
+        const t0 = now()
+        out.emit({
+          type: 'tool.started',
+          toolUseId,
+          tool,
+          kind: toolKindOf(tool),
+          detail: clip(describeFakeAction(action), 300),
+        })
+        const err = await performFakeAction(job.cwd, action)
+        if (err)
+          out.emit({
+            type: 'assistant.text',
+            text: clip(`（假 agent 的動作沒有成功：${err}）`, 500),
+          })
+        out.emit({
+          type: 'tool.finished',
+          toolUseId,
+          tool,
+          ok: err === null,
+          durationMs: Math.max(0, now() - t0),
+        })
+      }
+    }
 
     // 流程引擎派的工作：照部門的交付格式交出一份結構化交付（#64）
     const deliverable = script.result ? composeFakeDeliverable(script.result) : null

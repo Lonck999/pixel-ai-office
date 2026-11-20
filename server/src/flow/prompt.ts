@@ -35,6 +35,7 @@ const KIND_NAMES: Record<Handoff['kind'], string> = {
   impact: '影響評估',
   reassign: '專案經理改派',
   mismatch: '文件與實際對不上',
+  acceptance: '整體驗收',
 }
 
 function party(p: Handoff['from'], deptName: (id: string) => string): string {

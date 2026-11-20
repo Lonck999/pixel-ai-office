@@ -101,6 +101,12 @@ export interface FlowSettings {
   reminderHours: number
   /** 多久檢查一次卡住與提醒（毫秒） */
   tickMs: number
+  /**
+   * 公司工作區的 git 在哪裡跑（PAO_WORKSPACE_GIT）：auto = 有 Docker 就在公司容器裡、沒有就不用 git（預設）；
+   * host = 沒有 Docker 時在主機上跑 git（假模式端到端用：worktree、合併檢查、#95 的主線檢查都會做，
+   * 假 agent 也會真的寫檔、commit、合併）
+   */
+  workspaceGit: 'auto' | 'host'
 }
 
 /** 技能庫、文件、紀錄、用量（#69）的設定 */
@@ -564,6 +570,12 @@ export function loadServerConfig(
         'PAO_FLOW_TICK_MS',
         200,
         3_600_000,
+      ),
+      workspaceGit: parseEnum(
+        env.PAO_WORKSPACE_GIT,
+        ['auto', 'host'] as const,
+        'auto',
+        'PAO_WORKSPACE_GIT',
       ),
     },
     library: {

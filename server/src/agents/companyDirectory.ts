@@ -54,7 +54,7 @@ export class StoreCompanyDirectory implements CompanyDirectory {
   }
 
   /** claude 模式的部門設定（每次重讀工作說明檔，改了說明不用重開平台） */
-  async claudeOptions(key: AgentKey): Promise<ClaudeJobOptions | null> {
+  async claudeOptions(key: AgentKey, formatId?: string): Promise<ClaudeJobOptions | null> {
     const dir = this.store.configDir(key.companyId)
     const config = await loadCompanyConfigDir(dir)
     return claudeJobOptionsFor(
@@ -63,6 +63,7 @@ export class StoreCompanyDirectory implements CompanyDirectory {
       key.departmentId,
       key.agentId,
       this.claudeBase,
+      formatId,
     )
   }
 

@@ -52,7 +52,7 @@ export interface CompanyDirectory {
    * claude 模式要帶進 runner 的部門設定（工作說明、工具權限、交付格式，#65）；
    * 找不到部門或 agent 回 null。沒有實作這個方法就不能用 claude 模式
    */
-  claudeOptions?(key: AgentKey): Promise<ClaudeJobOptions | null>
+  claudeOptions?(key: AgentKey, formatId?: string): Promise<ClaudeJobOptions | null>
 }
 
 export interface AgentRunManagerSettings {
@@ -364,7 +364,14 @@ export class AgentRunManager {
     // claude 模式：照部門設定帶工作說明與工具權限（沒有就不跑，不放寬）
     let claude: ClaudeJobOptions | null = null
     if (mode === 'claude') {
-      claude = (await this.o.directory.claudeOptions?.(key)) ?? null
+      claude = (await this.o.directory.claudeOptions?.(key, req.formatId)) ?? null
+      // #94：這次工作只能寫指定的路徑（整體驗收在主線工作樹只能寫 verification/）
+      if (claude?.toolProfile && req.restrictWritePaths) {
+        claude = {
+          ...claude,
+          toolProfile: { ...claude.toolProfile, writePaths: [...req.restrictWritePaths] },
+        }
+      }
       if (!claude) {
         throw new ServiceError(
           409,

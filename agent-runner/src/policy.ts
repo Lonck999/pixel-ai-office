@@ -8,12 +8,15 @@
  * 規則（所有部門都適用）：
  * - 寫檔（Write／Edit／NotebookEdit）：路徑要在工作目錄內，而且符合 toolProfile.writePaths
  * - Bash：照 toolProfile.bash（none／any／allowlist）；deny 片段任何政策都擋
+ * - Bash 政策是 any（開發、資料庫、優化、測試、畫面驗證）：只能寫、只能待在這次工作的工作目錄
+ *   （工作項目自己的 worktree），不能 cd 出去、不能 git -C 別的路徑、不能碰 .git（#95，見 confine.ts）
  * - 機密：不能讀或碰登入憑證（~/.claude/、.credentials.json）、不能印環境變數、不能碰 token 變數
  *
  * 容器是 Linux，所以一律用 POSIX 路徑判斷（Windows 的反斜線先換成 /）。
  */
 import { posix } from 'node:path'
 import type { ToolProfile } from '@pixel-ai-office/shared'
+import { checkConfinement } from './confine.ts'
 
 export type PolicyDecision = { allow: true } | { allow: false; reason: string }
 
@@ -126,7 +129,11 @@ export function containsCommand(cmd: string, fragment: string): boolean {
   return new RegExp(`(^|[\\s;&|(])${f}($|[\\s;&|)])`).test(cmd)
 }
 
-export function checkBash(profile: ToolProfile, command: string): PolicyDecision {
+/**
+ * cwd = 這次工作的工作目錄；有給而且 Bash 政策是 any，就加上「只能寫自己的工作目錄」的檢查（#95）。
+ * 沒給（舊的呼叫方式）只做原本的檢查。
+ */
+export function checkBash(profile: ToolProfile, command: string, cwd?: string): PolicyDecision {
   const cmd = squash(command)
   if (profile.bash.policy === 'none') {
     return { allow: false, reason: `「${profile.name}」不能執行指令（Bash）` }
@@ -147,6 +154,11 @@ export function checkBash(profile: ToolProfile, command: string): PolicyDecision
     if (containsCommand(cmd, d)) {
       return { allow: false, reason: `「${profile.name}」不能執行「${d}」` }
     }
+  }
+  if (profile.bash.policy === 'any' && cwd) {
+    // 用原本的指令檢查（換行是指令的分隔，不能先壓成空白）
+    const c = checkConfinement(cwd, command)
+    if (!c.allow) return c
   }
   if (profile.bash.policy === 'allowlist') {
     if (CHAINING.test(cmd)) {
@@ -188,7 +200,7 @@ export function checkToolUse(
   }
   if (tool === 'Bash') {
     const cmd = typeof input.command === 'string' ? input.command : ''
-    return checkBash(profile, cmd)
+    return checkBash(profile, cmd, cwd)
   }
   const p = pathOf(tool, input)
   if (p !== null) {
@@ -198,6 +210,17 @@ export function checkToolUse(
       const rel = relativeToCwd(cwd, abs)
       if (rel === null || rel === '') {
         return { allow: false, reason: `只能寫工作目錄（${toPosix(cwd)}）裡的檔案：${abs}` }
+      }
+      // #95：.git（git 設定、hooks 跟主線共用）與別的工作項目的 worktree 資料夾，任何部門都不能用寫檔工具改
+      const seg = rel.split('/')
+      if (seg.includes('.git')) {
+        return { allow: false, reason: `不能寫 .git（git 設定與 hooks）：${abs}` }
+      }
+      if (seg[0] === '.worktrees') {
+        return {
+          allow: false,
+          reason: `不能寫其他工作項目的 worktree（${abs}）：只能寫這次工作的工作目錄（${toPosix(cwd)}）`,
+        }
       }
       if (!matchesAny(rel, profile.writePaths)) {
         return {
