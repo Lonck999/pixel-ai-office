@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import type { CompanyRecord } from '@pixel-ai-office/shared'
+import type { CompanyRecord, UpgradeStatusResponse } from '@pixel-ai-office/shared'
 import CompaniesView from '../views/CompaniesView.vue'
+import { upgradePreview } from './upgradeFixtures'
 
 function company(over: Partial<CompanyRecord> = {}): CompanyRecord {
   return {
@@ -50,11 +51,18 @@ class FakeEventSource {
 }
 
 let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>
+let upgradeStatus: UpgradeStatusResponse = { templateVersion: 'cfg-new', companies: [] }
 
 beforeEach(() => {
   setActivePinia(createPinia())
+  upgradeStatus = { templateVersion: 'cfg-new', companies: [] }
   fetchMock = vi.fn<typeof fetch>()
-  vi.stubGlobal('fetch', fetchMock)
+  // 部門分工升級狀態（#89）另外回答，不佔用各測試排好的回應順序
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+    String(input) === '/api/companies/upgrade-status'
+      ? Promise.resolve(json(upgradeStatus))
+      : fetchMock(input as string, init),
+  )
 })
 
 afterEach(() => {
@@ -233,5 +241,49 @@ describe('CompaniesView（即時更新）', () => {
     expect(fetchMock.mock.calls.length).toBe(before + 1)
     wrapper.unmount()
     expect(es.readyState).toBe(2)
+  })
+})
+
+describe('CompaniesView（#89 部門分工升級）', () => {
+  it('有新版的公司顯示「有新版部門分工可升級」；升級過的顯示可還原；點了打開預覽', async () => {
+    upgradeStatus = {
+      templateVersion: 'cfg-new',
+      companies: [
+        {
+          companyId: 'acme',
+          state: 'available',
+          companyVersion: null,
+          rollbackAvailable: false,
+          error: null,
+        },
+        {
+          companyId: 'beta',
+          state: 'current',
+          companyVersion: 'cfg-new',
+          rollbackAvailable: true,
+          error: null,
+        },
+      ],
+    }
+    fetchMock.mockResolvedValueOnce(
+      json({ companies: [company(), company({ id: 'beta', name: '乙公司', floor: 2 })] }),
+    )
+    fetchMock.mockResolvedValueOnce(
+      json(upgradePreview({ companyId: 'acme', companyName: '甲公司' })),
+    )
+    const wrapper = mount(CompaniesView, { attachTo: document.body })
+    await flushPromises()
+    const acme = wrapper.find('[data-company="acme"]')
+    expect(acme.find('[data-testid="upgrade-available"]').text()).toBe('有新版部門分工可升級')
+    expect(
+      wrapper.find('[data-company="beta"] [data-testid="upgrade-rollback-open"]').exists(),
+    ).toBe(true)
+    await acme.find('[data-testid="upgrade-available"]').trigger('click')
+    await flushPromises()
+    expect(fetchMock.mock.calls[fetchMock.mock.calls.length - 1]?.[0]).toBe(
+      '/api/companies/acme/upgrade/preview',
+    )
+    expect(wrapper.find('[data-testid="upgrade-dialog"]').text()).toContain('沒辦法保留')
+    wrapper.unmount()
   })
 })

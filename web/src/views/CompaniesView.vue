@@ -2,15 +2,26 @@
 import { onMounted, ref } from 'vue'
 import type { CompanyStatus, ContainerState } from '@pixel-ai-office/shared'
 import { useCompanyEvents } from '@/building/useCompanyEvents'
+import CompanyUpgradeDialog from '@/components/CompanyUpgradeDialog.vue'
 import { useCompaniesStore } from '@/stores/companies'
+import { useUpgradeStore } from '@/stores/upgrade'
 
 // 第一版的簡單公司清單（/companies）；像素大樓總覽在首頁（#67）
 const store = useCompaniesStore()
+// 部門分工升級（#89）：哪些公司有新版可升級、哪些可以還原
+const upgrade = useUpgradeStore()
+const upgradeTarget = ref<{ id: string; name: string } | null>(null)
 // 即時更新：別的分頁、API 開／暫停／恢復／改優先／封存公司，表格馬上換掉那一筆（跟大樓總覽同一個 reducer）
 const live = useCompanyEvents({
-  onEvent: (e) => store.applyEvent(e),
+  onEvent: (e) => {
+    store.applyEvent(e)
+    upgrade.onCompanyEvent(e)
+  },
   // 連上與重連時重抓清單（補上連線前、斷線期間的變化；較新的事件不會被舊清單蓋掉）
-  onReady: () => void store.load(),
+  onReady: () => {
+    void store.load()
+    void upgrade.load()
+  },
 })
 const newName = ref('')
 const newPriority = ref(false)
@@ -53,6 +64,7 @@ function confirmArchive(id: string, name: string): void {
 
 onMounted(() => {
   void store.load()
+  void upgrade.load()
   live.connect()
 })
 </script>
@@ -114,6 +126,26 @@ onMounted(() => {
               :href="`/companies/${encodeURIComponent(c.id)}/office`"
               >看辦公室</a
             >
+            <div v-if="c.status !== 'archived'" class="upgrade-row">
+              <button
+                v-if="upgrade.of(c.id)?.state === 'available'"
+                type="button"
+                class="upgrade-tag"
+                data-testid="upgrade-available"
+                @click="upgradeTarget = { id: c.id, name: c.name }"
+              >
+                有新版部門分工可升級
+              </button>
+              <button
+                v-else-if="upgrade.of(c.id)?.rollbackAvailable"
+                type="button"
+                class="link"
+                data-testid="upgrade-rollback-open"
+                @click="upgradeTarget = { id: c.id, name: c.name }"
+              >
+                已升級（可還原）
+              </button>
+            </div>
           </td>
           <td>{{ statusText[c.status] }}</td>
           <td>
@@ -160,6 +192,14 @@ onMounted(() => {
         </tr>
       </tbody>
     </table>
+
+    <CompanyUpgradeDialog
+      v-if="upgradeTarget"
+      :company-id="upgradeTarget.id"
+      :company-name="upgradeTarget.name"
+      @changed="upgrade.load()"
+      @close="upgradeTarget = null"
+    />
   </main>
 </template>
 
@@ -222,5 +262,25 @@ onMounted(() => {
 }
 .empty {
   color: #666;
+}
+.upgrade-row {
+  margin-top: 4px;
+}
+.upgrade-tag {
+  font-size: 12px;
+  background: #fff4d6;
+  border: 1px solid #e6c36a;
+  color: #6b4b00;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.link {
+  font-size: 12px;
+  background: none;
+  border: none;
+  color: #1d5a7a;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
 }
 </style>

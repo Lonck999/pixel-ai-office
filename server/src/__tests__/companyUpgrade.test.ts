@@ -1,7 +1,7 @@
 import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FastifyInstance } from 'fastify'
 import type {
   ApiErrorResponse,
@@ -34,6 +34,8 @@ import type { Harness } from './flowHarness.ts'
  */
 
 const HISTORY_DIR = join(REPO_ROOT, 'config', 'history')
+// 每個測試都會複製整份設定資料夾好幾次（Windows 上跟其他測試一起跑時比較慢）
+vi.setConfig({ testTimeout: 60_000 })
 
 let tmp: string
 let store: CompanyStore

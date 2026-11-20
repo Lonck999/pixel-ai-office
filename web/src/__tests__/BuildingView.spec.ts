@@ -3,7 +3,12 @@ import { flushPromises, mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import type { AgentStatus, CompanyRecord, QuotaStatus } from '@pixel-ai-office/shared'
+import type {
+  AgentStatus,
+  CompanyRecord,
+  QuotaStatus,
+  UpgradeStatusResponse,
+} from '@pixel-ai-office/shared'
 
 // 大樓總覽頁（#67）：用假 API 測公司管理、待你處理、額度暫停與恢復、即時事件（Canvas 用替身）
 
@@ -21,6 +26,7 @@ vi.mock('@/office/sprites', async (orig) => {
 })
 
 import BuildingView from '../views/BuildingView.vue'
+import { upgradePreview } from './upgradeFixtures'
 
 const T0 = '2026-11-19T00:00:00.000Z'
 
@@ -117,6 +123,8 @@ interface ServerState {
   companies: CompanyRecord[]
   agents: AgentStatus[]
   quota: QuotaStatus
+  /** 部門分工升級狀態（#89） */
+  upgrade?: UpgradeStatusResponse['companies']
 }
 
 let server: ServerState
@@ -128,6 +136,11 @@ function routeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   const method = init?.method ?? 'GET'
   const body = init?.body ? (JSON.parse(String(init.body)) as unknown) : undefined
   calls.push({ method, url, body })
+  // 部門分工升級狀態（#89）
+  if (method === 'GET' && url === '/api/companies/upgrade-status')
+    return Promise.resolve(json({ templateVersion: 'cfg-new', companies: server.upgrade ?? [] }))
+  if (method === 'GET' && url === '/api/companies/a/upgrade/preview')
+    return Promise.resolve(json(upgradePreview()))
   if (method === 'GET' && url.startsWith('/api/companies'))
     return Promise.resolve(json({ companies: server.companies }))
   if (method === 'GET' && url === '/api/agents')
@@ -434,7 +447,8 @@ describe('BuildingView', () => {
     const es = FakeEventSource.last!
     es.emit('ready', { at: T0 })
     await flushPromises()
-    const listCalls = () => calls.filter((c) => c.url.startsWith('/api/companies')).length
+    const listCalls = () =>
+      calls.filter((c) => c.url.startsWith('/api/companies') && !c.url.includes('upgrade')).length
     const before = listCalls()
     const T1 = '2026-11-19T10:00:00.000Z'
     es.emit('company.updated', {
@@ -508,5 +522,59 @@ describe('BuildingView', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('#89 有新版部門分工可升級：橫幅列出公司，按「看差異並升級」打開預覽對話框', async () => {
+    server.upgrade = [
+      {
+        companyId: 'a',
+        state: 'available',
+        companyVersion: null,
+        rollbackAvailable: false,
+        error: null,
+      },
+      {
+        companyId: 'b',
+        state: 'current',
+        companyVersion: 'cfg-new',
+        rollbackAvailable: true,
+        error: null,
+      },
+      {
+        companyId: 'c',
+        state: 'current',
+        companyVersion: 'cfg-new',
+        rollbackAvailable: false,
+        error: null,
+      },
+    ]
+    const w = await mountView()
+    const banner = w.find('[data-testid="upgrade-banner"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('有新版部門分工可升級')
+    expect(banner.text()).toContain('公司a')
+    expect(banner.text()).toContain('已升級（可以還原成升級前的設定）')
+    expect(banner.text()).toContain('公司b')
+    expect(banner.text()).not.toContain('公司c')
+    await banner.findAll('button')[0]!.trigger('click')
+    await flushPromises()
+    const dialog = w.find('[data-testid="upgrade-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('11 個 agent → 16 個')
+    expect(calls.some((c) => c.url === '/api/companies/a/upgrade/preview')).toBe(true)
+  })
+
+  it('#89 都是新版也沒有可還原的：不顯示升級橫幅', async () => {
+    server.upgrade = [
+      {
+        companyId: 'a',
+        state: 'current',
+        companyVersion: 'cfg-new',
+        rollbackAvailable: false,
+        error: null,
+      },
+    ]
+    const w = await mountView()
+    expect(w.find('[data-testid="upgrade-banner"]').exists()).toBe(false)
   })
 })

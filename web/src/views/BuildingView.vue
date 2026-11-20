@@ -16,15 +16,31 @@ import FloorTooltip from '@/components/building/FloorTooltip.vue'
 import InboxPanel from '@/components/building/InboxPanel.vue'
 import ModalDialog from '@/components/building/ModalDialog.vue'
 import QuotaPanel from '@/components/building/QuotaPanel.vue'
+import CompanyUpgradeDialog from '@/components/CompanyUpgradeDialog.vue'
 import NightModePanel from '@/components/NightModePanel.vue'
 import { loadAssetPack } from '@/office/sprites'
 import type { LoadedPack } from '@/office/sprites'
 import { useCompaniesStore } from '@/stores/companies'
+import { useUpgradeStore } from '@/stores/upgrade'
 
 // 大樓總覽（#67）：一層一家公司；窗戶亮燈 = 有人在忙，驚嘆號 = 在等你
 const route = useRoute()
 const router = useRouter()
 const store = useCompaniesStore()
+// 部門分工升級（#89）：有新版可升級的公司、升級過可以還原的公司
+const upgrade = useUpgradeStore()
+const upgradeTarget = ref<{ id: string; name: string } | null>(null)
+const upgradable = computed(() =>
+  store.companies.filter((c) => c.status !== 'archived' && upgrade.of(c.id)?.state === 'available'),
+)
+const rollbackable = computed(() =>
+  store.companies.filter(
+    (c) =>
+      c.status !== 'archived' &&
+      upgrade.of(c.id)?.state === 'current' &&
+      upgrade.of(c.id)?.rollbackAvailable,
+  ),
+)
 const packId = typeof route.query.pack === 'string' ? route.query.pack : null
 
 const ORDER_KEY = 'pao.building.order'
@@ -46,7 +62,10 @@ const loadError = ref<string | null>(null)
 const feed = useBuildingFeed({
   companyIds: () => store.companies.filter((c) => c.status !== 'archived').map((c) => c.id),
   // 別的分頁／API 開公司、暫停、恢復、改優先、封存 → 馬上換掉那一筆
-  onCompany: (e) => store.applyEvent(e),
+  onCompany: (e) => {
+    store.applyEvent(e)
+    upgrade.onCompanyEvent(e)
+  },
 })
 const now = ref(Date.now())
 let clock: ReturnType<typeof setInterval> | null = null
@@ -207,7 +226,10 @@ watch(
 watch(
   () => feed.connected.value,
   (c) => {
-    if (c) void store.load()
+    if (c) {
+      void store.load()
+      void upgrade.load()
+    }
   },
 )
 
@@ -218,6 +240,7 @@ onMounted(async () => {
   window.addEventListener('resize', onViewport)
   clock = setInterval(() => (now.value = Date.now()), 30_000)
   await store.load()
+  void upgrade.load()
   feed.connect()
   void feed.snapshot()
   try {
@@ -256,6 +279,29 @@ onUnmounted(() => {
     </div>
     <p v-if="store.error" class="error" role="alert">{{ store.error }}</p>
     <p v-if="feed.error.value" class="error" role="alert">{{ feed.error.value }}</p>
+    <section
+      v-if="upgradable.length || rollbackable.length"
+      class="upgrade-banner"
+      aria-label="部門分工升級"
+      data-testid="upgrade-banner"
+    >
+      <p v-if="upgradable.length">
+        <b>有新版部門分工可升級</b>（架構師、排程規劃師，設計／開發／驗證照角色分工）：
+        <span v-for="c in upgradable" :key="c.id" class="upgrade-item">
+          {{ c.name }}
+          <button type="button" @click="upgradeTarget = { id: c.id, name: c.name }">
+            看差異並升級
+          </button>
+        </span>
+      </p>
+      <p v-if="rollbackable.length">
+        已升級（可以還原成升級前的設定）：
+        <span v-for="c in rollbackable" :key="c.id" class="upgrade-item">
+          {{ c.name }}
+          <button type="button" @click="upgradeTarget = { id: c.id, name: c.name }">還原…</button>
+        </span>
+      </p>
+    </section>
 
     <div class="grid">
       <div class="building-col">
@@ -376,6 +422,14 @@ onUnmounted(() => {
         </button>
       </div>
     </ModalDialog>
+
+    <CompanyUpgradeDialog
+      v-if="upgradeTarget"
+      :company-id="upgradeTarget.id"
+      :company-name="upgradeTarget.name"
+      @changed="upgrade.load()"
+      @close="upgradeTarget = null"
+    />
 
     <p class="sr-only" aria-live="polite">{{ announce }}</p>
   </main>
@@ -521,6 +575,24 @@ ul.hint {
 }
 .muted {
   color: #666;
+}
+.upgrade-banner {
+  background: #fff4d6;
+  border: 1px solid #e6c36a;
+  color: #4d3600;
+  border-radius: 6px;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  font-size: 14px;
+}
+.upgrade-banner p {
+  margin: 4px 0;
+}
+.upgrade-item {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  margin-right: 12px;
 }
 .sr-only {
   position: absolute;
