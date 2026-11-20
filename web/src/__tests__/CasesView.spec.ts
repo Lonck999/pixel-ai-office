@@ -164,6 +164,7 @@ const flowCase = {
   changeRequests: [],
   reassignments: [],
   mismatches: [],
+  holisticPasses: [],
   scheduleHandoffId: null,
   scheduleStartedAt: null,
   nextSeq: 2,
@@ -365,5 +366,68 @@ describe('CasesView：需求變更、改派選項、版本紀錄', () => {
     await flushPromises()
     const cr = calls('POST', '/api/cases/case-1/change-requests')
     expect(JSON.parse(String(cr[0]?.[1]?.body))).toEqual({ change: '加上月報', reason: '老闆要看' })
+  })
+
+  it('#92 優化工作項目顯示從哪來、優化前後數據與有沒有改善', async () => {
+    const fc = flowCase as FlowCase
+    const saved = fc.workItems
+    fc.workItems = [
+      {
+        id: 'wi-4',
+        title: '優化（驗證提出）：清單 API 200 ms 內',
+        doneWhen: '200 ms 內',
+        status: 'open',
+        rejects: 1,
+        fromUserReturn: false,
+        source: 'optimization',
+        redoCount: 0,
+        worktree: null,
+        mergedCommit: null,
+        role: 'optimization',
+        dependsOn: ['wi-2'],
+        priority: null,
+        estimateHours: null,
+        dueAt: null,
+        lateNotifiedAt: null,
+        skipReason: null,
+        optimization: {
+          trigger: 'verification',
+          key: 'performance|清單api200ms內',
+          target: '清單 API 200 ms 內',
+          evidence: '量到 840 ms',
+          scope: ['performance'],
+          ui: false,
+          sourceWorkItemId: 'wi-2',
+          requestedBy: 'test-engineer',
+          group: null,
+          metrics: [
+            {
+              name: '回應時間',
+              unit: 'ms',
+              before: 840,
+              after: 120,
+              betterWhen: 'lower',
+              method: 'curl 20 次中位數',
+            },
+          ],
+          improved: true,
+        },
+        createdAt: T,
+        updatedAt: T,
+      },
+    ]
+    try {
+      const wrapper = mount(CasesView)
+      await flushPromises()
+      await wrapper.find('[data-test="case-row"]').trigger('click')
+      await flushPromises()
+      const row = wrapper.find('[data-test="work-item-row"]')
+      expect(row.text()).toContain('optimization')
+      expect(wrapper.find('[data-test="work-item-optimization"]').text()).toBe(
+        '驗證提出的優化：清單 API 200 ms 內（有改善：回應時間 840→120 ms）',
+      )
+    } finally {
+      fc.workItems = saved
+    }
   })
 })
