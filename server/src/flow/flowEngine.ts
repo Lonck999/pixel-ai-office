@@ -1852,9 +1852,9 @@ export class FlowEngine {
     }
     if (!after) return null
     // 這段時間在主線工作樹工作的其他部門：它們能寫的範圍不算；審查合併的工作分支改到的檔案也不算
-    const others = (this.mainWriters.get(companyId) ?? []).filter(
-      (w) => w.runId !== run.id && (w.end === null || w.end > snap.seq),
-    )
+    // （用清掉舊紀錄之前的清單：這次工作自己的快照已經拿掉，剛才那次清理會把「在它期間結束的審查」也清掉，
+    //   審查的合併就會被當成這次工作多出來的 commit、把 main 退回去）
+    const others = writers.filter((w) => w.runId !== run.id && (w.end === null || w.end > snap.seq))
     const merges = others.flatMap((w) => (w.merge ? [w.merge] : []))
     const allowedPaths = new Set<string>()
     for (const m of merges) {

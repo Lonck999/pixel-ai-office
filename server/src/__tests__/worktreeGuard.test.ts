@@ -340,6 +340,55 @@ describe('#95 平台檢查主線工作樹（真的 git）', { timeout: 120_000 }
   })
 })
 
+describe('#95 審查的合併在別人工作期間做完（端到端試跑抓到的）', { timeout: 120_000 }, () => {
+  it('驗證還在跑的時候，另一個工作項目的審查合併進 main 並結束 → 不算違規、main 不會被退回', async () => {
+    const x = await setup()
+    let c = await x.engine.createCase('acme', {
+      title: '記帳工具',
+      idea: '做一個記帳工具',
+      fake: script([], {
+        options: 0,
+        workItems: [
+          { title: '資料表', doneWhen: 'ok', role: 'db', priority: 'must' },
+          { title: '清單 API', doneWhen: 'ok', role: 'backend', priority: 'must' },
+        ] as never,
+      }),
+    })
+    c = await settle(x, c.id, 30_000)
+    const caseId = c.id
+    const wait = async (ok: () => boolean) => {
+      for (let i = 0; i < 3000 && !ok(); i++) await new Promise((r) => setTimeout(r, 10))
+    }
+    // wi-2 的驗證先開始（平台記下 main 的狀態）→ wi-1 才驗證、審查合併、整個做完 → wi-2 的驗證才結束。
+    // 這時沒有別的工作在跑：以前平台會把剛結束的審查紀錄清掉，把它的合併當成 wi-2 驗證多出來的 commit
+    let verify2 = false
+    launcher.extra = async (spec) => {
+      if (spec.job.fake?.result?.formatId !== 'verification-report') return
+      if (spec.job.cwd.endsWith('/wi-2')) {
+        verify2 = true
+        await wait(
+          () => x.engine.getCase(caseId).workItems.find((w) => w.id === 'wi-1')?.status === 'done',
+        )
+      } else if (spec.job.cwd.endsWith('/wi-1')) {
+        await wait(() => verify2)
+      }
+    }
+    await x.engine.approvePlan(caseId, {})
+    c = await settle(x, caseId, 90_000)
+    expect(c.status).toBe('waiting_close_approval')
+    expect(types(c, 'guard.violation')).toHaveLength(0)
+    expect(c.workItems.map((w) => `${w.id}:${w.status}:${w.rejects}`)).toEqual([
+      'wi-1:done:0',
+      'wi-2:done:0',
+    ])
+    // 兩個工作項目的合併都還在 main 上
+    expect(sh(ws, 'log', '--merges', '--format=%s', 'main')).toContain('work/wi-1')
+    expect(sh(ws, 'log', '--merges', '--format=%s', 'main')).toContain('work/wi-2')
+    expect(existsSync(join(ws, 'src', 'wi-1.txt'))).toBe(true)
+    expect(existsSync(join(ws, 'src', 'wi-2.txt'))).toBe(true)
+  })
+})
+
 describe('#94 整體驗收在主線工作樹（真的 git）', { timeout: 120_000 }, () => {
   it('驗收的人只寫 verification/：平台 commit 進 main，不算違規', async () => {
     const x = await setup()
