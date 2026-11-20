@@ -18,6 +18,8 @@
 
 部門角色化（看板 #88，分支 `feat/department-roles`）：預設 16 個 agent——規劃拆成架構師（架構文件要你核准）與排程規劃師（排程平台檢查過直接派工）、設計 2、開發 3（資料庫／後端／前端）、驗證 2（測試工程師／畫面驗證員）；工作項目照角色跨部門派工、依賴的合併進 main 才開工、沒有畫面略過設計；專案經理照排程追進度，落後通知你。已經開的公司照舊設定跑。說明見 `docs/13_部門角色化說明.md`。
 
+已開公司一鍵升級（看板 #89，分支 `feat/company-upgrade`）：大樓總覽與公司清單顯示「有新版部門分工可升級」，預覽差異（agent、工具權限、流程關卡、座位、你改過的地方與沒辦法保留的）後按「升級」，升級前自動備份、之後可以「還原」；有 agent 工作在跑或案件進行中（停在舊的規劃書確認關卡也算）會擋下來並列出原因。API：`GET /api/companies/upgrade-status`、`GET /api/companies/:id/upgrade/preview`、`POST /api/companies/:id/upgrade`、`POST /api/companies/:id/upgrade/rollback`。說明見 `docs/13_部門角色化說明.md`「舊公司怎麼辦」。
+
 ## 需要的環境
 
 - Node.js 24（見 `.nvmrc`），npm 11
@@ -45,6 +47,7 @@
 
 ```
 config/defaults/        預設公司範本：company.json、departments.json、flows.json、layout.json、fake-scenario.json（假 agent 劇本，選用）
+config/history/         以前的預設範本（v1-11-agents = #88 之前），一鍵升級用來分辨哪些設定是使用者自己改的
 docker/company-base/    公司容器的 Dockerfile
 docs/                   需求、流程圖、時程、研究報告、骨架說明、進度紀錄
 shared/                 前後端共用：設定檔格式（zod schema）、跨檔驗證、API 型別、agent 事件格式
