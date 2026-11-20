@@ -115,7 +115,10 @@ onMounted(load)
         的工作分支不會包進去。
       </p>
       <p v-if="done" class="done" role="status" data-testid="export-done">{{ done }}</p>
-      <p v-if="error" class="error" role="alert" data-testid="export-error">{{ error }}</p>
+      <!-- 被機密掃描擋下時原因寫在下面的紅框，不重複顯示 -->
+      <p v-if="error && !blocked" class="error" role="alert" data-testid="export-error">
+        {{ error }}
+      </p>
       <p v-if="otherFailure" class="error" role="alert" data-testid="export-last-failure">
         上次{{ otherFailure.trigger === 'auto-close' ? '結案自動' : '' }}匯出沒做成（{{
           time(otherFailure.at)

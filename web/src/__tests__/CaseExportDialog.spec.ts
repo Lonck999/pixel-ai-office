@@ -195,7 +195,8 @@ describe('CaseExportDialog', () => {
       )
     await wrapper.find('[data-testid="export-create"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="export-error"]').text()).toContain('機密掃描擋下這次匯出')
+    // 原因寫在紅框裡，不重複顯示一般的錯誤訊息
+    expect(wrapper.find('[data-testid="export-error"]').exists()).toBe(false)
     const blocked = wrapper.find('[data-testid="export-blocked"]')
     expect(blocked.text()).toContain('沒有產生任何檔案')
     const items = blocked.findAll('[data-testid="export-finding"]').map((li) => li.text())
