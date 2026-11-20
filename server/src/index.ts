@@ -15,10 +15,11 @@ import { REPO_ROOT, loadServerConfig } from './config.ts'
 import { loadCompanyConfigDir } from './configLoader.ts'
 import { execFileRunner } from './docker/commandRunner.ts'
 import { DockerManager } from './docker/dockerManager.ts'
+import { CaseExportService } from './exports/caseExport.ts'
 import { CaseStore } from './flow/caseStore.ts'
 import { StoreFlowDirectory } from './flow/flowDirectory.ts'
 import { FlowEngine } from './flow/flowEngine.ts'
-import { WorkspaceGit, dockerGitRunner } from './flow/workspaceGit.ts'
+import { WorkspaceGit, dockerGitRunner, hostGitRunner } from './flow/workspaceGit.ts'
 import { attachLibrary, createLibrary } from './library/index.ts'
 import { NightModeController } from './nightMode/controller.ts'
 import { CriticalAlertMonitor } from './nightMode/criticalAlerts.ts'
@@ -177,6 +178,25 @@ async function main(): Promise<void> {
         }
       : {}),
   })
+  // 成品匯出（#93，docs/14）：把工作區 main 打包成 zip＋git bundle 存到主機的 exports/；案件結案時自動做一份。
+  // git 在公司容器裡跑；沒開 Docker（本機 launcher，fake 模式）就在主機上跑，工作區還不是倉庫時先初始化
+  const caseExports = new CaseExportService({
+    dataDir: config.dataDir,
+    run: useDocker
+      ? dockerGitRunner({
+          dockerBin: config.docker.bin,
+          run: execFileRunner,
+          containerName: (id) => docker.containerName(id),
+          containerWorkspace: config.docker.containerWorkspace,
+        })
+      : hostGitRunner((id) => store.workspaceDir(id)),
+    hostWorkspaceDir: (id) => store.workspaceDir(id),
+    getCase: (id) => engine.getCase(id),
+    initRepoIfMissing: !useDocker,
+    now,
+    log: (level, message, data) => logAgent(level, message, data),
+  })
+  const detachExports = caseExports.attach(bus)
   // 判斷能不能升級部門分工（#89）：這家公司排隊／執行中／暫停中的工作與案件
   service.setUpgradeActivity({
     runs: (id) => manager.listRuns({ companyId: id }),
@@ -271,6 +291,7 @@ async function main(): Promise<void> {
       settings: library.settings,
     },
     telegram: { status: () => (telegram ? telegram.status() : { enabled: false }) },
+    exports: { exports: caseExports },
     nightMode: {
       night: nightCtl,
       devClock,
@@ -329,6 +350,8 @@ async function main(): Promise<void> {
     await nightCtl.close()
     await telegram?.stop()
     await engine.close()
+    detachExports()
+    await caseExports.idle()
     await manager.close()
     attached.records.stop()
     await library.flush()
