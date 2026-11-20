@@ -211,6 +211,29 @@ describe('PreToolUse hook 的規則（policy.ts）', () => {
     expect(checkBash(p, 'git merge-base main HEAD').allow).toBe(true)
   })
 
+  it('照名稱停程序（pkill、killall）任何部門都擋；kill <PID>、pkill -P <PID> 可以（第二次角色實跑）', () => {
+    for (const id of ['development', 'verification']) {
+      const p = profile(id)
+      for (const cmd of [
+        'pkill -f "server/index.js"',
+        'pkill -u $(id -u) -f "server/index.js" 2>/dev/null; node verification/wi8.js',
+        'npm test; killall node',
+        'pkill node',
+        'pkill -P 123; killall node',
+      ]) {
+        const d = checkBash(p, cmd)
+        expect(d.allow, cmd).toBe(false)
+        if (!d.allow) expect(d.reason).toContain('kill <PID>')
+      }
+      expect(
+        checkBash(p, 'PORT=20001 npm start >/tmp/s.log 2>&1 & P=$!; sleep 1; kill $P').allow,
+      ).toBe(true)
+      expect(checkBash(p, 'pkill -P 1234').allow).toBe(true)
+      expect(checkBash(p, 'pkill -TERM -P 1234; kill 1234').allow).toBe(true)
+      expect(checkBash(p, 'grep -rn pkillx tests').allow).toBe(true)
+    }
+  })
+
   it('git worktree 只有平台能用（#70 第二次試跑）：任何部門、任何寫法都擋；路徑裡的 .worktrees 不算', () => {
     for (const id of ['development', 'verification', 'review']) {
       const p = profile(id)
@@ -255,6 +278,15 @@ describe('PreToolUse hook 的規則（policy.ts）', () => {
     expect(checkToolUse(p, '/workspace', 'Read', { file_path: '/workspace/.env' }).allow).toBe(
       false,
     )
+    // .env.local 這類還是機密；.env.example／.sample／.template 是放假值的範例檔，可以讀（審查要檢查它）
+    expect(
+      checkToolUse(p, '/workspace', 'Read', { file_path: '/workspace/.env.local' }).allow,
+    ).toBe(false)
+    for (const name of ['.env.example', '.env.sample', '.env.template']) {
+      expect(checkToolUse(p, '/workspace', 'Read', { file_path: `/workspace/${name}` }).allow).toBe(
+        true,
+      )
+    }
     expect(
       checkToolUse(p, '/workspace', 'Grep', { pattern: 'CLAUDE_CODE_OAUTH_TOKEN' }).allow,
     ).toBe(false)

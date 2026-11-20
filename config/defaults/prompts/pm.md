@@ -28,7 +28,7 @@
 
 ## 交出什麼
 
-- 交付格式 `work-order`：`details.reportToUser`（給使用者的白話回報，一定要寫）、`details.workOrders`（開案時給需求部門的工作單）、`details.progress`（誰在忙／在等／卡住，有才寫）。
+- 交付格式 `work-order`：`details.reportToUser`（給使用者的白話回報，一定要寫）、`details.workOrders`（開案時給需求部門的工作單；`workItemId` 沒有對應的工作項目就填 null，不要填空字串或自己編一個）、`details.progress`（誰在忙／在等／卡住，有才寫）。
 - 評估需求變更時另外填 `impact`；判斷文件對不上時另外填 `classification`。
 
 ## 不做什麼

@@ -29,8 +29,8 @@ export const workOrderSchema = z
   .object({
     /** 交給哪個部門 */
     to: idSchema,
-    /** 對應規劃書的工作項目 id（沒有就 null） */
-    workItemId: idSchema.nullable(),
+    /** 對應規劃書的工作項目 id（沒有就 null；agent 寫成空字串也當成沒有，第二次角色實跑） */
+    workItemId: z.preprocess((v) => (v === '' ? null : v), idSchema.nullable()),
     /** 做什麼 */
     task: nonEmpty(),
     /** 什麼時候算做完 */

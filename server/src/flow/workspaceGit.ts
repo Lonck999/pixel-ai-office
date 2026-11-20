@@ -30,7 +30,7 @@ export type GitRunner = (
 
 export const WORKTREES_DIR = '.worktrees'
 /** 平台 commit 的資料夾 */
-export const COMMITTED_OUTPUT_DIRS = ['docs', 'verification'] as const
+export const COMMITTED_OUTPUT_DIRS = ['docs', 'verification', 'prototype'] as const
 /** 不管 .gitignore 有沒有寫，這些都不 commit */
 const EXCLUDE_PATHSPECS = [
   ':(exclude,glob)**/.env',
@@ -103,10 +103,10 @@ export function isProjectPath(path: string): boolean {
   return !(NON_PROJECT_DIRS as readonly string[]).includes(first)
 }
 
-/** 只改到文件與驗證結果（不會影響程式與測試）的路徑 */
+/** 只改到文件、驗證結果、原型、技能草稿（不會影響程式與測試）的路徑 */
 function isDocsOnlyPath(path: string): boolean {
   const first = path.replace(/\\/g, '/').split('/')[0] ?? ''
-  return (COMMITTED_OUTPUT_DIRS as readonly string[]).includes(first)
+  return (NON_PROJECT_DIRS as readonly string[]).includes(first)
 }
 
 /**
@@ -380,7 +380,8 @@ export class WorkspaceGit implements WorkspaceGitApi {
   }
 
   /**
-   * 把工作目錄（null = 主線工作樹，必須在 main 上）裡的 docs/、verification/ commit 起來。
+   * 把工作目錄（null = 主線工作樹，必須在 main 上）裡的 docs/、verification/、prototype/ commit 起來
+   * （設計師不能跑 git，原型只有平台能 commit；沒 commit 的話 worktree 移除時原型就不見了）。
    * 沒有改動就不 commit；有合併進行中、或內容看起來有 token 就不 commit（回 error）。
    */
   commitOutputs(companyId: string, workdir: string | null, message: string): Promise<CommitResult> {
@@ -717,9 +718,17 @@ export class WorkspaceGit implements WorkspaceGitApi {
       if (anc.code !== 1) {
         return { kind: 'error', error: (anc.stderr || anc.stdout).trim().slice(0, 300) }
       }
+      // 工作分支已經整個在 main 上（審查合併過了，例如合併之後交付格式不對而重做）：沒有東西要併，
+      // 不要再做一個合併 commit、也不用重新驗證
+      const merged = await this.git(companyId, ['merge-base', '--is-ancestor', 'HEAD', 'main'], dir)
+      if (merged.code === 0) return { kind: 'up-to-date' }
       // main 在分岔之後改了哪些檔案
       const diff = await this.git(companyId, ['diff', '--name-only', '-z', 'HEAD...main'], dir)
       const files = diff.code === 0 ? diff.stdout.split('\0').filter((x) => x !== '') : []
+      // 這個工作分支自己改了哪些檔案（只有文件、原型這類：main 的程式怎麼變都不影響它，不用重新驗證）
+      const own = await this.git(companyId, ['diff', '--name-only', '-z', 'main...HEAD'], dir)
+      const ownFiles = own.code === 0 ? own.stdout.split('\0').filter((x) => x !== '') : []
+      const ownDocsOnly = own.code === 0 && ownFiles.length > 0 && ownFiles.every(isDocsOnlyPath)
       const merge = await this.git(
         companyId,
         [
@@ -739,7 +748,9 @@ export class WorkspaceGit implements WorkspaceGitApi {
         return {
           kind: 'merged',
           commit: head.stdout.trim(),
-          codeChanged: files.length === 0 || files.some((f) => !isDocsOnlyPath(f)),
+          // 看不出 main 改了什麼（diff 失敗）才保守地當成程式變了；
+          // main 多的 commit 沒有改到任何檔案（例如內容一樣的合併 commit）不算
+          codeChanged: !ownDocsOnly && (diff.code !== 0 || files.some((f) => !isDocsOnlyPath(f))),
           files,
         }
       }

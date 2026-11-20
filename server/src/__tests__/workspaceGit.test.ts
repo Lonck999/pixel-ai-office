@@ -147,6 +147,33 @@ describe('WorkspaceGit（真的 git）', { timeout: 30_000 }, () => {
     expect(sh(ws, 'ls-tree', '-r', '--name-only', 'main')).not.toContain('verification/report.md')
   })
 
+  it('設計師寫的 prototype/ 也由平台 commit 進工作分支（設計師不能跑 git；沒 commit 的話移除 worktree 原型就不見了）', async () => {
+    const wt = await git.ensureWorktree('acme', 'wi-4')
+    if (!wt.ok) throw new Error(wt.error)
+    const wtDir = join(ws, '.worktrees', 'wi-4')
+    await mkdir(join(wtDir, 'prototype'), { recursive: true })
+    await mkdir(join(wtDir, 'docs', 'design'), { recursive: true })
+    await writeFile(join(wtDir, 'prototype', 'index.html'), '<!doctype html><title>原型</title>\n')
+    await writeFile(join(wtDir, 'prototype', 'tokens.css'), ':root { --color-primary: #1d4ed8; }\n')
+    await writeFile(join(wtDir, 'docs', 'design', '設計說明.md'), '# 設計說明\n')
+    await writeFile(join(wtDir, 'scratch.txt'), '不在平台 commit 的資料夾裡\n')
+    const r = await git.commitOutputs('acme', '.worktrees/wi-4', '文件：「設計」交出的文件')
+    expect(r).toMatchObject({ committed: true, error: null })
+    const tracked = sh(
+      ws,
+      '-c',
+      'core.quotepath=false',
+      'ls-tree',
+      '-r',
+      '--name-only',
+      'work/wi-4',
+    )
+    expect(tracked).toContain('prototype/index.html')
+    expect(tracked).toContain('prototype/tokens.css')
+    expect(tracked).toContain('docs/design/設計說明.md')
+    expect(tracked).not.toContain('scratch.txt')
+  })
+
   it('內容看起來有 token：不 commit、取消 staged；主線不在 main：不 commit', async () => {
     await mkdir(join(ws, 'docs'), { recursive: true })
     // 假的 token（字串拆開寫，原始碼與 git 歷史裡不會出現完整的 token 字樣）

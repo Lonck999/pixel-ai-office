@@ -2151,7 +2151,7 @@ export class FlowEngine {
   }
 
   /** 工作內容裡的「專案的指令」：做工作項目的人、驗證、審查、整體驗收、最終文件都會看到 */
-  private commandsSection(c: FlowCase, s: FlowStep): string[] {
+  private commandsSection(c: FlowCase, s: FlowStep, formatId: string | null = null): string[] {
     const onItem = s.kind === 'main' && !!s.workItemId
     if (!onItem && s.kind !== 'acceptance' && !this.isFinalDocs(s)) return []
     const item = s.workItemId ? c.workItems.find((w) => w.id === s.workItemId) : undefined
@@ -2174,10 +2174,15 @@ export class FlowEngine {
         `- 最近一次改動說明寫的啟動方式：\`${howToRun.start}\`${howToRun.env ? `；環境：${howToRun.env}` : ''}${howToRun.seed ? `；測試資料：${howToRun.seed}` : ''}`,
       )
     }
+    // 「實際的指令寫在 details.commandsChanged」只對交程式改動說明的人說：
+    // 驗證、審查的交付格式沒有這個欄位，照著寫整份交付會被擋下來
+    const writesChangeNote = formatId === null || formatId === 'change-note'
     lines.push(
-      item?.scaffold
-        ? '- 你做的是**專案骨架**：把上面的指令真的建起來，實際的指令寫在 `details.commandsChanged`（至少 install、test；有的話 build、start、port）。沒寫平台會退回。'
-        : '- 照這些指令做。指令跑不起來、或跟實際不一樣：工程師改好後寫在 `details.commandsChanged`／`details.howToRun`，其他人寫在交付的 notes 或退件原因。',
+      item?.scaffold && !writesChangeNote
+        ? '- 這個工作項目是**專案骨架**：請確認上面的指令真的跑得起來。指令跑不起來、或跟實際不一樣，寫在交付的 notes 或退件原因（你的交付格式沒有 `commandsChanged` 這個欄位，不要加）。'
+        : item?.scaffold
+          ? '- 你做的是**專案骨架**：把上面的指令真的建起來，實際的指令寫在 `details.commandsChanged`（至少 install、test；有的話 build、start、port）。沒寫平台會退回。'
+          : '- 照這些指令做。指令跑不起來、或跟實際不一樣：工程師改好後寫在 `details.commandsChanged`／`details.howToRun`，其他人寫在交付的 notes 或退件原因。',
     )
     return [lines.join('\n')]
   }
@@ -6272,7 +6277,7 @@ export class FlowEngine {
       extraSections: [
         ...this.worktreeSection(c, dept, s, workdir),
         ...this.planningSection(c, formatId),
-        ...this.commandsSection(c, s),
+        ...this.commandsSection(c, s, formatId),
         ...this.acceptanceSection(c, cfg, s),
         ...this.optimizationSection(c, dept, agent, s),
         ...this.librarySections(c, dept),

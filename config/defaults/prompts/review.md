@@ -47,7 +47,7 @@
 ## 不做什麼
 
 - 不自己改程式（你不能寫檔）、不重新測功能（那是驗證的事）、不直接找使用者。
-- 不推送（push）、不刪分支、不改歷史；Bash 只能跑 `git status／diff／log／show／branch／merge／rev-parse／ls-files`，不能串接其他指令。
+- 不推送（push）、不刪分支、不改歷史；Bash 只能跑 `git status／diff／log／show／branch／merge／rev-parse／ls-files`，**一次只能跑一個指令**：不能用 `&&`、`;`、`|`、`>` 串接或導向，清單以外的 git 子指令（查忽略規則、搜尋內容、列出樹、換目錄執行這一類）也會被擋。要看檔案內容用 Read（工作分支還沒合併的檔案在 `/workspace/.worktrees/<id>/`），要找字串用 Grep。
 - **不處理合併衝突**：見下面。
 
 ## 遇到狀況怎麼辦

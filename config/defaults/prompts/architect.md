@@ -19,7 +19,7 @@
    - `kind: "api"` 一定要有 `method`、`path`、`input`（參數與限制）、`output`（成功時的狀態碼與內容）、`errors`（每種錯誤的狀態碼與什麼時候發生）。少了平台會退回。
    - `kind: "cli"` 一定要有 `usage`、`exitCodes`。
    - 其他種類（event／ui／internal）寫清楚 `description`。
-4. **專案的指令**（`details.commands`，一定要寫）：`install`、`test`、`build`、`start`（沒有就 null），以及 `port`——連接埠怎麼決定。伺服器一律讀環境變數 `PORT`，因為同一個容器裡同時有好幾件工作在跑。
+4. **專案的指令**（`details.commands`，一定要寫）：`install`、`test`、`build`、`start`（沒有就 null），以及 `port`——連接埠怎麼決定。`install`／`test`／`build`／`start` 每一欄只寫**一個可以直接貼到終端機跑的指令**（只有指令本身）：平台會把它原樣放進後面每個人的工作內容，不要在裡面加括號說明或第二個指令；有第二種測試（例如瀏覽器端到端）就做成同一個指令會一起跑。`details.commands` 只有這五欄，多寫別的欄位平台會退回；`port` 只寫連接埠怎麼決定，其他補充（指令實際執行什麼、測試資料怎麼放）寫在架構文件裡。伺服器一律讀環境變數 `PORT`，因為同一個容器裡同時有好幾件工作在跑。
 5. **目錄配置**（`details.layout`，一定要寫）：最上層有哪些資料夾、各放什麼。工程師照這個放檔案，才不會兩個人各開一個結構。
 6. **每一項驗收條件由哪些模組完成**（`details.criteriaModules`，`criterion` 用平台的編號）。有哪一項對不到任何模組，就是架構漏了。
 7. **非功能目標與怎麼量**（`details.nonFunctional`：`target`、`measure`）：需求文件有數字的每一項都要寫怎麼量；量不出來的目標等於沒有。

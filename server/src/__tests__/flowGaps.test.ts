@@ -261,6 +261,72 @@ describe('平台的 git：併 main、有沒有專案（真的 git）', { timeout
     expect(await git.mergeInProgress('acme', null)).toBeNull()
   })
 
+  it('updateFromMain：工作分支已經合併進 main（審查合併後格式不對重做）→ 不再併、不用重新驗證', async () => {
+    w = await createGitWorld()
+    const { ws, git } = w
+    const a = await git.ensureWorktree('acme', 'wi-a')
+    if (!a.ok) throw new Error(a.error)
+    const wt = a.worktree
+    const dir = join(ws, '.worktrees', 'wi-a')
+    await writeFile(join(dir, 'src', 'app.txt'), '工作分支改的\n')
+    await gitAsync(dir, ['commit', '-q', '-am', '功能：改 app'])
+    // 審查已經用 --no-ff 合併了（main 多一個合併 commit，內容跟工作分支一樣）
+    await gitAsync(ws, [...GIT_ID, 'merge', '--no-ff', '-q', '-m', '合併：功能', 'work/wi-a'])
+    const head = sh(dir, 'rev-parse', 'HEAD')
+    expect(await git.updateFromMain('acme', wt)).toEqual({ kind: 'up-to-date' })
+    // 工作分支沒有多出平台的合併 commit
+    expect(sh(dir, 'rev-parse', 'HEAD')).toBe(head)
+  })
+
+  it('updateFromMain：main 多的 commit 沒有改到任何檔案 → 不算程式變了；只改文件與原型的工作分支 → main 的程式變了也不用重新驗證', async () => {
+    w = await createGitWorld()
+    const { ws, git } = w
+    // 兩個工作項目：wi-a 寫程式、wi-d 只寫設計（docs/、prototype/）
+    const a = await git.ensureWorktree('acme', 'wi-a')
+    const d = await git.ensureWorktree('acme', 'wi-d')
+    if (!a.ok || !d.ok) throw new Error('建 worktree 失敗')
+    const dirA = join(ws, '.worktrees', 'wi-a')
+    const dirD = join(ws, '.worktrees', 'wi-d')
+    await writeFile(join(dirA, 'src', 'app.txt'), '工作分支改的\n')
+    await gitAsync(dirA, ['commit', '-q', '-am', '功能：改 app'])
+    // main 多一個沒有內容的 commit（例如同一個分支被合併兩次留下的合併 commit）
+    await gitAsync(ws, [...GIT_ID, 'commit', '-q', '--allow-empty', '-m', '沒有改任何檔案'])
+    expect(await git.updateFromMain('acme', a.worktree)).toMatchObject({
+      kind: 'merged',
+      codeChanged: false,
+      files: [],
+    })
+    // main 只多了原型：對寫程式的工作項目不算程式變了
+    await mkdir(join(ws, 'prototype'), { recursive: true })
+    await writeFile(join(ws, 'prototype', 'index.html'), '<!doctype html>\n')
+    await gitAsync(ws, ['add', '-A'])
+    await gitAsync(ws, [...GIT_ID, 'commit', '-q', '-m', '原型'])
+    expect(await git.updateFromMain('acme', a.worktree)).toMatchObject({
+      kind: 'merged',
+      codeChanged: false,
+      files: ['prototype/index.html'],
+    })
+    // 設計的工作項目只改了 docs/ 與 prototype/
+    await mkdir(join(dirD, 'docs', 'design'), { recursive: true })
+    await writeFile(join(dirD, 'docs', 'design', 'spec.md'), '設計說明\n')
+    await gitAsync(dirD, ['add', '-A'])
+    await gitAsync(dirD, [...GIT_ID, 'commit', '-q', '-m', '設計說明'])
+    // main 的程式變了
+    await writeFile(join(ws, 'src', 'other.txt'), '別的功能\n')
+    await gitAsync(ws, ['add', '-A'])
+    await gitAsync(ws, [...GIT_ID, 'commit', '-q', '-m', '別的功能'])
+    expect(await git.updateFromMain('acme', d.worktree)).toMatchObject({
+      kind: 'merged',
+      codeChanged: false,
+    })
+    // 寫程式的工作項目照舊要重新驗證
+    expect(await git.updateFromMain('acme', a.worktree)).toMatchObject({
+      kind: 'merged',
+      codeChanged: true,
+      files: ['src/other.txt'],
+    })
+  })
+
   it('abortMerge：主線工作樹卡在衝突的合併可以放棄，回到合併前', async () => {
     w = await createGitWorld()
     const { ws, git } = w
@@ -335,6 +401,24 @@ describe(
         (p) => p.includes('你做的是**專案骨架**') && p.includes('工作項目 wi-1'),
       )
       expect(scaffoldPrompt.length).toBeGreaterThan(0)
+      // 「實際的指令寫在 details.commandsChanged」只對工程師說；驗證與審查的交付格式沒有這個欄位
+      const askedToWrite = prompts(
+        w,
+        (p) =>
+          p.includes('實際的指令寫在 `details.commandsChanged`') && p.includes('工作項目 wi-1'),
+      )
+      expect(askedToWrite.length).toBeGreaterThan(0)
+      for (const p of askedToWrite) expect(p).toContain('的「開發」部門成員')
+      const others = prompts(
+        w,
+        (p) => p.includes('這個工作項目是**專案骨架**') && p.includes('工作項目 wi-1'),
+      )
+      expect(others.some((p) => p.includes('的「驗證」部門成員'))).toBe(true)
+      expect(others.some((p) => p.includes('的「審查」部門成員'))).toBe(true)
+      for (const p of others) {
+        expect(p).not.toContain('實際的指令寫在 `details.commandsChanged`')
+        expect(p).toMatch(/的「(驗證|審查)」部門成員/)
+      }
       // 骨架合併後，後面的工程師、驗證、審查、整體驗收、最終文件的工作內容都有指令
       const withCmd = prompts(w, (p) => p.includes('## 專案的指令（平台整理的目前版本）'))
       const has = (frag: string) => withCmd.some((p) => p.includes(frag) && p.includes('`npm ci`'))

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
+  FORMAT_DETAIL_EXAMPLES,
   FORMAT_DETAIL_SCHEMAS,
   agentFormatId,
   agentToolProfileId,
@@ -130,6 +131,25 @@ describe('預設範本的工作說明（#99）', () => {
         const missing = requiredKeys(formatId).filter((k) => !a.text.includes(k))
         expect(missing, `${a.id} 的工作說明沒有提到 ${formatId} 的欄位`).toEqual([])
       }
+    }
+  })
+
+  it('工作說明提到的 commands.<欄位> 都是 details.commands 真的有的欄位（第二次角色實跑：architect 被叫去寫不存在的 commands.notes）', async () => {
+    const { agents, preamble } = await load()
+    const example = FORMAT_DETAIL_EXAMPLES['architecture-doc'] as unknown as {
+      commands: Record<string, unknown>
+    }
+    const keys = Object.keys(example.commands)
+    expect(keys).toEqual(expect.arrayContaining(['install', 'test', 'build', 'start', 'port']))
+    for (const [id, text] of [['共同規則', preamble], ...agents.map((a) => [a.id, a.text])] as [
+      string,
+      string,
+    ][]) {
+      const used = [...text.matchAll(/`(?:details\.)?commands\.([A-Za-z]+)`/g)].map((m) => m[1]!)
+      expect(
+        used.filter((k) => !keys.includes(k)),
+        `${id} 提到 details.commands 沒有的欄位`,
+      ).toEqual([])
     }
   })
 
