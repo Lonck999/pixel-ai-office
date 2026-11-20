@@ -588,6 +588,16 @@ export class NightModeController {
           text: e.text.slice(0, 4000),
         })
         break
+      case 'schedule.late':
+        this.queue({
+          at,
+          kind: 'schedule-late',
+          companyId: e.companyId,
+          caseId: e.caseId,
+          itemId: e.workItemId,
+          text: e.text.slice(0, 4000),
+        })
+        break
       case 'quota.paused':
         this.queue({
           at,

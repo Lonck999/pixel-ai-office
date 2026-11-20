@@ -252,8 +252,11 @@ describe('窗戶與標示的對應', () => {
 
   it('案件階段的說法', () => {
     expect(casePhase(caseSummary('a', { status: 'waiting_close_approval' }))).toBe('等你確認結案')
+    expect(casePhase(caseSummary('a', { status: 'waiting_architecture_approval' }))).toBe(
+      '等你核准架構文件',
+    )
     expect(casePhase(caseSummary('a', { openQuestions: 1 }))).toBe('等你回答問題')
-    expect(casePhase(caseSummary('a'))).toBe('圖 1 需求到規劃')
+    expect(casePhase(caseSummary('a'))).toBe('圖 1 需求到排程')
     expect(
       casePhase(caseSummary('a', { flowId: 'dispatch-to-done', workItems: { total: 3, done: 1 } })),
     ).toBe('圖 2 分派到完成（工作項目 1／3）')

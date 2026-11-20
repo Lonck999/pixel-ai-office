@@ -88,6 +88,28 @@ export async function returnPlan(caseId: string, comment: string): Promise<FlowC
     .case
 }
 
+/** #88 核准架構文件（comment 可以不寫；有方案時 optionId 選一個，不填用建議的） */
+export async function approveArchitecture(
+  caseId: string,
+  opts: { optionId?: string; comment?: string } = {},
+): Promise<FlowCase> {
+  const body: Record<string, string> = {}
+  if (opts.optionId) body.optionId = opts.optionId
+  if (opts.comment?.trim()) body.comment = opts.comment.trim()
+  return (
+    await request<CaseResponse>('POST', `/api/cases/${enc(caseId)}/architecture/approve`, body)
+  ).case
+}
+
+/** #88 架構文件要求修改（一定要寫意見） */
+export async function returnArchitecture(caseId: string, comment: string): Promise<FlowCase> {
+  return (
+    await request<CaseResponse>('POST', `/api/cases/${enc(caseId)}/architecture/return`, {
+      comment,
+    })
+  ).case
+}
+
 export async function approveClose(caseId: string): Promise<FlowCase> {
   return (await request<CaseResponse>('POST', `/api/cases/${enc(caseId)}/close/approve`)).case
 }
@@ -113,4 +135,5 @@ export const CASE_EVENT_TYPES = [
   'gate.opened',
   'gate.resolved',
   'reminder.due',
+  'schedule.late',
 ] as const

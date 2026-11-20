@@ -26,6 +26,7 @@ import {
   formatQuestion,
   formatQuotaPaused,
   formatQuotaResumed,
+  formatScheduleLate,
   questionDepartmentLine,
   questionNumber,
   splitText,
@@ -236,6 +237,7 @@ export class TelegramBot {
       (e.type === 'question.opened' ||
         e.type === 'gate.opened' ||
         e.type === 'reminder.due' ||
+        e.type === 'schedule.late' ||
         e.type === 'quota.paused' ||
         e.type === 'quota.resumed')
     ) {
@@ -262,6 +264,21 @@ export class TelegramBot {
         void this.serial(async () => {
           const c = this.caseOrNull(g.caseId)
           await this.finishItem('gate', g.id, gateResult(g, c))
+        })
+        break
+      }
+      case 'schedule.late': {
+        const ev = e
+        void this.serial(async () => {
+          const c = this.caseOrNull(ev.caseId)
+          const cfg = await this.o.directory.load(ev.companyId).catch(() => null)
+          await this.sendText(
+            formatScheduleLate(ev, {
+              companyName: cfg?.company.name ?? ev.companyId,
+              caseTitle: c?.title ?? ev.caseId,
+              webBaseUrl: this.web,
+            }),
+          )
         })
         break
       }
@@ -613,9 +630,23 @@ export class TelegramBot {
           await this.o.engine.approvePlan(c.id, { optionId: opt.id })
           return this.answerCallback(cq, `已確認：${opt.title}`)
         }
-        case 'pr':
+        case 'aa': {
+          const g = c.gates.find((x) => x.id === item.id)
+          if (!g || g.kind !== 'architecture') return this.answerCallback(cq, '找不到架構文件')
+          await this.o.engine.approvePlan(c.id, {})
+          return this.answerCallback(cq, '已核准架構文件')
+        }
+        case 'pr': {
+          const g = c.gates.find((x) => x.id === item.id)
           await this.answerCallback(cq, '請寫哪裡要改')
-          return this.promptText(item, 'plan-return', '請寫規劃書哪裡要改（會退回規劃部門重做）')
+          return this.promptText(
+            item,
+            'plan-return',
+            g?.kind === 'architecture'
+              ? '請寫架構文件哪裡要改（會退回架構師重做，改好再給你核准）'
+              : '請寫規劃書哪裡要改（會退回規劃部門重做）',
+          )
+        }
         case 'ca':
         case 'cd': {
           if (!item.changeRequestId) return this.answerCallback(cq, '找不到變更單')
@@ -798,7 +829,7 @@ export class TelegramBot {
     await this.store.save()
     const done =
       action === 'plan-return'
-        ? '已退回規劃書'
+        ? `已退回${c.gates.find((x) => x.id === item.id)?.kind === 'architecture' ? '架構文件' : '規劃書'}`
         : action === 'close-return'
           ? '已送出，還不結案'
           : '已送出回答'
@@ -839,6 +870,7 @@ export class TelegramBot {
 
 const GATE_LABEL: Record<string, string> = {
   plan: '規劃書確認',
+  architecture: '架構文件核准',
   close: '結案確認',
   change: '需求變更確認',
   skill: '外來技能確認',
@@ -859,6 +891,13 @@ function gateResult(g: CaseGate, c: FlowCase | null): string {
       return `已確認，選「${o?.title ?? g.chosenOptionId ?? '?'}」${g.auto ? '（自動）' : ''}`
     }
     if (g.status === 'returned') return `已退回：${clip(g.comment ?? '', 200)}`
+  }
+  if (g.kind === 'architecture') {
+    if (g.status === 'approved') {
+      const o = g.options.find((x) => x.id === g.chosenOptionId)
+      return `已核准${o ? `，選「${o.title}」` : ''}${g.auto ? '（自動）' : ''}`
+    }
+    if (g.status === 'returned') return `已要求修改：${clip(g.comment ?? '', 200)}`
   }
   if (g.kind === 'change') {
     if (g.status === 'approved') return '已同意需求變更'

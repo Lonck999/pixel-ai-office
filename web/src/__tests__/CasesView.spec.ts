@@ -164,6 +164,8 @@ const flowCase = {
   changeRequests: [],
   reassignments: [],
   mismatches: [],
+  scheduleHandoffId: null,
+  scheduleStartedAt: null,
   nextSeq: 2,
   createdAt: T,
   updatedAt: T,

@@ -25,7 +25,7 @@ const title = ref('')
 const idea = ref('做一個記帳的小工具')
 const cases = ref<CaseSummary[]>([])
 const selected = ref<FlowCase | null>(null)
-const inbox = ref<InboxResponse>({ questions: [], gates: [] })
+const inbox = ref<InboxResponse>({ questions: [], gates: [], late: [] })
 const answers = ref<Record<string, string>>({})
 const comments = ref<Record<string, string>>({})
 const chosen = ref<Record<string, string>>({})
@@ -39,6 +39,7 @@ let timer: ReturnType<typeof setTimeout> | null = null
 const statusText: Record<CaseStatus, string> = {
   active: '進行中',
   waiting_plan_approval: '等你確認規劃書',
+  waiting_architecture_approval: '等你核准架構文件',
   waiting_close_approval: '等你點頭結案',
   closed: '已結案',
   cancelled: '已取消',
@@ -101,8 +102,11 @@ function party(p: Handoff['from']): string {
 function gateLabel(g: CaseGate): string {
   if (g.kind === 'change') return '需求變更等你決定（看過影響評估才改）'
   if (g.kind === 'skill') return `外來技能「${g.skillId ?? ''}」等你點頭才放進共用技能庫`
+  if (g.kind === 'architecture') return '架構文件等你核准（核准後排程直接派工，不用再問你）'
   return g.kind === 'plan' ? '規劃書等你確認' : '完成報告等你點頭結案'
 }
+
+const priorityText: Record<string, string> = { must: '必要', important: '重要', nice: '加分' }
 
 const versionStatus: Record<RequirementVersion['status'], string> = {
   current: '現行',
@@ -174,6 +178,16 @@ onUnmounted(() => {
     <section class="panel" data-test="inbox">
       <h2>待你處理（所有公司）</h2>
       <p v-if="inbox.questions.length === 0 && inbox.gates.length === 0">目前沒有</p>
+      <div v-if="(inbox.late ?? []).length > 0" class="late" data-test="late" role="status">
+        <strong>進度落後（專案經理通知，不用回答）</strong>
+        <ul>
+          <li v-for="l in inbox.late" :key="`${l.caseId}-${l.workItemId}`">
+            {{ l.companyName }}・{{ l.caseTitle }}：工作項目「{{ l.title }}」<span v-if="l.role"
+              >（{{ l.role }}）</span
+            >預計 {{ l.dueAt.slice(0, 16).replace('T', ' ') }} 前完成，還沒做完
+          </li>
+        </ul>
+      </div>
       <div v-for="q in inbox.questions" :key="q.id" class="item" data-test="question">
         <div>
           <strong>{{ q.companyName }}・{{ q.caseTitle }}</strong
@@ -232,6 +246,44 @@ onUnmounted(() => {
               @click="act(() => api.returnPlan(g.caseId, comments[g.id] ?? ''))"
             >
               退回規劃
+            </button>
+          </div>
+        </template>
+        <template v-else-if="g.kind === 'architecture'">
+          <pre class="detail" data-test="architecture-detail">{{ g.detail }}</pre>
+          <label v-for="o in g.options" :key="o.id" class="option">
+            <input
+              type="radio"
+              :name="`opt-${g.id}`"
+              :value="o.id"
+              :checked="(chosen[g.id] ?? recommended(g)) === o.id"
+              @change="chosen[g.id] = o.id"
+            />
+            {{ o.title }}<span v-if="o.recommended">（建議）</span>：{{ o.summary }}
+          </label>
+          <div class="row">
+            <button
+              type="button"
+              data-test="approve-architecture"
+              @click="
+                act(() =>
+                  api.approveArchitecture(g.caseId, {
+                    optionId: g.options.length > 0 ? (chosen[g.id] ?? recommended(g)) : undefined,
+                    comment: comments[g.id] ?? '',
+                  }),
+                )
+              "
+            >
+              核准架構
+            </button>
+            <input v-model="comments[g.id]" size="30" placeholder="意見（要求修改時一定要寫）" />
+            <button
+              type="button"
+              data-test="return-architecture"
+              :disabled="!(comments[g.id] ?? '').trim()"
+              @click="act(() => api.returnArchitecture(g.caseId, comments[g.id] ?? ''))"
+            >
+              要求修改
             </button>
           </div>
         </template>
@@ -347,13 +399,37 @@ onUnmounted(() => {
           取消案件
         </button>
       </p>
-      <ul v-if="selected.workItems.length > 0">
-        <li v-for="w in selected.workItems" :key="w.id">
-          {{ w.id }} {{ w.title }}：{{ w.status }}（退件 {{ w.rejects }} 次<span v-if="w.redoCount"
-            >、需求變更重做 {{ w.redoCount }} 次</span
-          ><span v-if="w.source === 'mismatch'">、文件對不上而開的</span>）
-        </li>
-      </ul>
+      <table v-if="selected.workItems.length > 0" data-test="work-items">
+        <thead>
+          <tr>
+            <th>工作項目</th>
+            <th>角色</th>
+            <th>優先</th>
+            <th>依賴</th>
+            <th>預計完成</th>
+            <th>狀態</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="w in selected.workItems" :key="w.id" data-test="work-item-row">
+            <td>{{ w.id }} {{ w.title }}</td>
+            <td>{{ w.role ?? '' }}</td>
+            <td>{{ w.priority ? priorityText[w.priority] : '' }}</td>
+            <td>{{ w.dependsOn.join('、') }}</td>
+            <td>
+              {{ w.dueAt ? w.dueAt.slice(0, 16).replace('T', ' ') : '' }}
+              <span v-if="w.lateNotifiedAt && w.status === 'open'" class="error">（落後）</span>
+            </td>
+            <td>
+              {{ w.status }}（退件 {{ w.rejects }} 次<span v-if="w.redoCount"
+                >、需求變更重做 {{ w.redoCount }} 次</span
+              ><span v-if="w.source === 'mismatch'">、文件對不上而開的</span
+              ><span v-if="w.skipReason">、{{ w.skipReason }}</span
+              >）
+            </td>
+          </tr>
+        </tbody>
+      </table>
 
       <h3>需求文件版本</h3>
       <p v-if="selected.requirementVersions.length === 0">還沒有需求文件</p>
@@ -517,6 +593,12 @@ tbody tr[data-test='case-row'] {
 }
 .ok {
   color: green;
+}
+.late {
+  background: #fff4e0;
+  border: 1px solid #f0c060;
+  padding: 6px 8px;
+  margin: 6px 0;
 }
 .error {
   color: #b00;
