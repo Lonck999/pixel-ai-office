@@ -2,7 +2,8 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import {
-  formatTaipeiTime,
+  criticalAlertSchema,
+  formatTimeInZone,
   morningReportSchema,
   nightEventSchema,
   nightNoAutoResumeSchema,
@@ -12,6 +13,7 @@ import {
 } from '@pixel-ai-office/shared'
 import type {
   AgentRun,
+  CriticalAlert,
   FlowCase,
   InboxResponse,
   MorningReport,
@@ -61,6 +63,10 @@ const stateSchema = z
     queued: z.array(nightQueuedNotificationSchema),
     droppedQueued: z.number().int().min(0),
     reports: z.array(morningReportSchema),
+    /** 這個夜間的重大失敗（晨報用；舊的存檔沒有這欄） */
+    alerts: z.array(criticalAlertSchema).default([]),
+    /** 最近的重大失敗（網頁橫幅用，白天也記；舊的存檔沒有這欄） */
+    recentAlerts: z.array(criticalAlertSchema).default([]),
   })
   .strict()
 type NightState = z.infer<typeof stateSchema>
@@ -76,8 +82,15 @@ function emptyState(): NightState {
     queued: [],
     droppedQueued: 0,
     reports: [],
+    alerts: [],
+    recentAlerts: [],
   }
 }
+
+/** 網頁橫幅列多久內的重大失敗 */
+export const RECENT_ALERT_MS = 24 * 60 * 60_000
+const KEEP_RECENT_ALERTS = 20
+const MAX_NIGHT_ALERTS = 100
 
 export function nightModeFile(dataDir: string): string {
   return join(dataDir, 'agent-runtime', 'night-mode.json')
@@ -117,6 +130,10 @@ export interface NightModeControllerOptions {
   now?: () => Date
   log?: NightLog
   newReportId?: () => string
+  /** PAO_CRITICAL_ALERTS（顯示用；不給當成 on） */
+  criticalAlertsMode?: 'on' | 'morning'
+  /** 寫夜間模式存檔失敗時（重大失敗偵測） */
+  onPersistError?: (what: string, err: unknown) => void
 }
 
 export class NightModeController {
@@ -131,6 +148,8 @@ export class NightModeController {
   private unsubscribe: (() => void) | null = null
   /** 自己在做自動恢復（收到 quota.resumed 時分辨是不是使用者按的） */
   private autoResuming = false
+  /** 上次發 night_mode.updated 的內容（有變才發） */
+  private lastPublished = ''
 
   constructor(options: NightModeControllerOptions) {
     this.o = options
@@ -223,7 +242,16 @@ export class NightModeController {
           }
         : null,
       devClock: s.devClock,
+      criticalAlertsMode: this.o.criticalAlertsMode ?? 'on',
+      criticalAlerts: this.state.recentAlerts
+        .filter((a) => now.getTime() - Date.parse(a.at) <= RECENT_ALERT_MS)
+        .slice(0, 10),
     }
+  }
+
+  /** 時間顯示（PAO_NIGHT_TZ） */
+  private fmt(iso: string | null | undefined): string {
+    return formatTimeInZone(iso, this.o.settings.timeZone) ?? '?'
   }
 
   reports(): MorningReport[] {
@@ -247,6 +275,31 @@ export class NightModeController {
     }
     if (this.isNightNow() && !this.state.currentNight) await this.beginNight(now)
     if (this.state.currentNight) await this.handlePause(now)
+    this.publishIfChanged()
+  }
+
+  /**
+   * 換時段、排好／取消自動恢復、新晨報、重大失敗：發 night_mode.updated（畫面馬上重讀，不用等 30 秒輪詢）
+   */
+  private publishIfChanged(): void {
+    const mode = this.isNightNow() ? 'night' : 'day'
+    const sched = this.state.scheduledResume?.at ?? null
+    const sig = JSON.stringify([
+      mode,
+      sched,
+      this.state.noAutoResume?.pauseAt ?? null,
+      this.state.reports[0]?.id ?? null,
+      this.state.recentAlerts[0]?.id ?? null,
+      this.state.currentNight?.start ?? null,
+    ])
+    if (sig === this.lastPublished) return
+    this.lastPublished = sig
+    this.o.bus.publish({
+      type: 'night_mode.updated',
+      mode,
+      scheduledResumeAt: sched,
+      at: this.now().toISOString(),
+    })
   }
 
   private async beginNight(now: Date): Promise<void> {
@@ -260,13 +313,10 @@ export class NightModeController {
     this.state.events = []
     this.state.queued = []
     this.state.droppedQueued = 0
+    this.state.alerts = []
     this.state.scheduledResume = null
     this.state.noAutoResume = null
-    this.addEvent(
-      now,
-      'night-start',
-      `夜間自動模式開始（到 ${formatTaipeiTime(w.end.toISOString()) ?? '?'}）`,
-    )
+    this.addEvent(now, 'night-start', `夜間自動模式開始（到 ${this.fmt(w.end.toISOString())}）`)
     this.log('info', `夜間自動模式開始：${w.start.toISOString()}～${w.end.toISOString()}`)
     await this.save()
   }
@@ -278,7 +328,7 @@ export class NightModeController {
       this.addEvent(
         now,
         'auto-resume-cancelled',
-        `夜間結束，取消原本 ${formatTaipeiTime(this.state.scheduledResume.at) ?? '?'} 的自動恢復，照白天規則等你恢復`,
+        `夜間結束，取消原本 ${this.fmt(this.state.scheduledResume.at)} 的自動恢復，照白天規則等你恢復`,
       )
       this.state.scheduledResume = null
     }
@@ -306,6 +356,8 @@ export class NightModeController {
       inbox,
       events: [...this.state.events],
       queued: [...this.state.queued],
+      alerts: [...this.state.alerts],
+      timeZone: this.o.settings.timeZone,
       companyName: this.o.companyName ?? (() => null),
       webBaseUrl: this.o.webBaseUrl,
       telegram: { status: sender ? 'failed' : 'disabled', error: null },
@@ -315,6 +367,7 @@ export class NightModeController {
     this.state.events = []
     this.state.queued = []
     this.state.droppedQueued = 0
+    this.state.alerts = []
     this.state.reports = [report, ...this.state.reports].slice(0, KEEP_REPORTS)
     await this.save()
     if (sender) {
@@ -378,7 +431,7 @@ export class NightModeController {
         return this.setNoAutoResume(
           now,
           pause,
-          `5 小時額度 ${formatTaipeiTime(resetsAt) ?? '?'} 才重置，在夜間結束之後，不自動恢復（白天照平常規則等你恢復）`,
+          `5 小時額度 ${this.fmt(resetsAt)} 才重置，在夜間結束之後，不自動恢復（白天照平常規則等你恢復）`,
         )
       }
       return this.schedule(now, pause, at, 'resetsAt', resetsAt)
@@ -429,14 +482,14 @@ export class NightModeController {
     this.state.noAutoResume = null
     const why =
       basis === 'resetsAt'
-        ? `5 小時額度 ${formatTaipeiTime(resetsAt) ?? '?'} 重置，重置後 60 秒`
+        ? `5 小時額度 ${this.fmt(resetsAt)} 重置，重置後 60 秒`
         : basis === 'night-start'
           ? '夜間規則下額度夠用'
           : '不知道重置時間，過一陣子再試'
     this.addEvent(
       now,
       'auto-resume-scheduled',
-      `排好自動恢復：${formatTaipeiTime(at.toISOString()) ?? '?'}（${why}）`,
+      `排好自動恢復：${this.fmt(at.toISOString())}（${why}）`,
     )
     this.log('info', `夜間自動恢復排在 ${at.toISOString()}（${basis}）`)
     await this.save()
@@ -488,6 +541,10 @@ export class NightModeController {
   /* ───────── 平台事件 ───────── */
 
   private onEvent(e: PlatformEvent): void {
+    if (e.type === 'alert.critical') {
+      this.recordAlert(e.alert)
+      return
+    }
     if (e.type === 'quota.paused' && this.state.currentNight) {
       this.addEvent(this.now(), 'paused', e.pause.reason)
       void this.tick()
@@ -556,6 +613,15 @@ export class NightModeController {
     }
   }
 
+  /** 重大失敗：網頁橫幅用的最近清單；夜間另外記進晨報 */
+  private recordAlert(a: CriticalAlert): void {
+    this.state.recentAlerts = [a, ...this.state.recentAlerts].slice(0, KEEP_RECENT_ALERTS)
+    if (this.state.currentNight && this.state.alerts.length < MAX_NIGHT_ALERTS) {
+      this.state.alerts.push(a)
+    }
+    void this.save()
+  }
+
   private queue(n: z.infer<typeof nightQueuedNotificationSchema>): void {
     if (this.state.queued.length >= MAX_QUEUED) this.state.droppedQueued++
     else this.state.queued.push(n)
@@ -603,9 +669,15 @@ export class NightModeController {
         await writeFile(tmp, `${snapshot}\n`, 'utf8')
         await rename(tmp, this.file)
       })
-    this.writing = next.catch((err: unknown) =>
-      this.log('error', `寫入夜間模式存檔失敗：${String(err)}`),
-    )
+    this.writing = next.catch((err: unknown) => {
+      this.log('error', `寫入夜間模式存檔失敗：${String(err)}`)
+      try {
+        this.o.onPersistError?.('夜間模式存檔（agent-runtime/night-mode.json）', err)
+      } catch {
+        // 通知出錯不影響存檔流程
+      }
+    })
+    this.publishIfChanged()
     return this.writing
   }
 }
