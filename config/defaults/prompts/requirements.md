@@ -42,7 +42,7 @@
 
 ## 交出什麼
 
-- 交付格式 `requirements-doc`：`goal`（要做什麼）、`audience`（給誰用）、`outOfScope`（不做什麼）、`acceptance`（怎樣算做好）、`confirmed`（已經確認的事）、`pending`（待確認）、`chosenForUser`、`version`（`date`、`reason`：哪天、為什麼改；每次改動都留版本）、`needsUi`。
+- 交付格式 `requirements-doc`：`goal`（要做什麼）、`audience`（給誰用）、`outOfScope`（不做什麼）、`acceptance`（怎樣算做好）、`confirmed`（已經確認的事）、`pending`（待確認，每一題三個欄位：`question` 要問的題目、`impact` 只能是 `high` 或 `low`、`assumption` 暫定做法）、`chosenForUser`（使用者回「都可以」時你代選的，每一項：`topic`、`choice`、`reason`）、`version`（`date`、`reason`：哪天、為什麼改；每次改動都留版本）、`needsUi`。
 - 交給架構師（decision=pass）時 `pending` 必須是空的（平台會擋）；還有待確認就 decision=question。
 
 ## 不做什麼
