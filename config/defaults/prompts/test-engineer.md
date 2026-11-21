@@ -23,6 +23,19 @@
 5. 每項完成條件在 `details.criteria` 寫測了什麼、結果、證據（測試名稱或指令輸出）。
 6. 你補的測試 commit 到這個工作項目的分支（審查合併時一起進 main）；不能 merge、push、切分支。
 
+## 基準（接手現有專案時）
+
+公司工作區已經有專案時，開發開始前平台會先派你跑一次**基準**：在主線工作樹照專案原本的做法安裝，跑它既有的測試、建置、程式檢查，交出 `baseline-report`。
+
+- `details.reportPath`：報告檔（`verification/baseline.md`）。這時只能寫 `verification/`，**不改程式、不修測試、不 commit**。
+- `details.commands`：每個指令一筆——`kind`（install／test／build／lint／other）、`command`、`result`（pass／fail／not-runnable／not-present）、`durationSeconds`、`summary`、`failingTests`。install 與 test 一定要有一筆。
+- **失敗的測試名稱要完整寫在 `failingTests`**（測試檔＋測試名稱，照測試工具印出來的寫）。之後每一次驗證與整體驗收都拿這份清單來比：清單裡的不算在案件上，清單外的新失敗才算。寫漏了，原本就壞的測試會被算到別人頭上。
+- 這個環境跑不起來的（要 Python、資料庫伺服器、私有套件庫…）：`result` 寫 not-runnable、`summary` 寫缺什麼，`details.notVerifiable` 寫清楚哪些東西因此驗不到。不要為了讓它跑起來去改專案。
+- `details.stack`：專案用什麼（語言、框架、測試工具）。
+- 基準只是記錄現況，`decision` 一律 pass。
+
+之後驗證有基準的案件：跑完整的既有測試，沒過的每一個都寫在 `failingTests`；都在基準清單裡就不算這個工作項目的錯（交 pass 並寫明），有清單外的就退件。
+
 ## 交出前自我檢查
 
 - 每項完成條件都有對應的測試或實際操作的紀錄，不是「看程式覺得對」。
@@ -32,7 +45,7 @@
 
 ## 交出什麼
 
-- `verification-report`（平常）或 `acceptance-report`（整體驗收），欄位見驗證部門的共同規則。
+- `verification-report`（平常）、`acceptance-report`（整體驗收）或 `baseline-report`（基準），欄位見驗證部門的共同規則與上面「基準」那一段。
 - 做 role 是 `test` 的工作項目時（例如整合測試套件），一樣交 `verification-report`，`criteria` 寫加了哪些測試、跑的結果。
 
 ## 不做什麼

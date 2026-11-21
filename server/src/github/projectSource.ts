@@ -349,11 +349,7 @@ export class ProjectSourceService {
     const heads = await this.hostGit(['ls-remote', '--heads', url, `refs/heads/${branch}`])
     if (heads.code !== 0) throw this.explainRemoteError('讀取來源倉庫的分支', slug, heads)
     if (heads.stdout.trim() === '') {
-      throw new ServiceError(
-        404,
-        'IMPORT_BRANCH_NOT_FOUND',
-        `倉庫「${slug}」沒有分支「${branch}」`,
-      )
+      throw new ServiceError(404, 'IMPORT_BRANCH_NOT_FOUND', `倉庫「${slug}」沒有分支「${branch}」`)
     }
     const tmpDir = await this.tmpDir('import')
     try {
@@ -729,7 +725,11 @@ export class ProjectSourceService {
     // 1. 只掃新的 commit（匯入進來的舊歷史不掃）
     const findings = await this.scanNew(companyId, source, head)
     if (findings.length > 0) {
-      this.log('warn', '推回 GitHub 被機密掃描擋下', { caseId, companyId, findings: findings.length })
+      this.log('warn', '推回 GitHub 被機密掃描擋下', {
+        caseId,
+        companyId,
+        findings: findings.length,
+      })
       throw new ServiceError(
         409,
         'PR_BLOCKED_SECRETS',
@@ -786,7 +786,11 @@ export class ProjectSourceService {
         repoDir,
       )
       if (fetch.code !== 0) {
-        throw new ServiceError(409, 'PR_GIT_FAILED', `把工作區的 main 放進暫存倉庫失敗：${tail(fetch)}`)
+        throw new ServiceError(
+          409,
+          'PR_GIT_FAILED',
+          `把工作區的 main 放進暫存倉庫失敗：${tail(fetch)}`,
+        )
       }
       const local = await this.hostGit(['rev-parse', '--verify', `refs/heads/${branch}`], repoDir)
       if (local.code !== 0 || local.stdout.trim() !== head) {
@@ -808,7 +812,8 @@ export class ProjectSourceService {
         ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`],
         repoDir,
       )
-      if (remote.code !== 0) throw this.explainRemoteError('讀取來源倉庫的分支', source.repo, remote)
+      if (remote.code !== 0)
+        throw this.explainRemoteError('讀取來源倉庫的分支', source.repo, remote)
       const remoteTip = remote.stdout.trim().split(/\s+/)[0] ?? ''
       let pushed = true
       if (remoteTip !== '') {
@@ -927,7 +932,9 @@ export class ProjectSourceService {
       await this.o.recordPullRequest?.(
         c.id,
         pr,
-        created ? `PR 開好了：${prUrl}（目標分支 ${source.baseBranch}）` : `沿用開著的 PR：${prUrl}`,
+        created
+          ? `PR 開好了：${prUrl}（目標分支 ${source.baseBranch}）`
+          : `沿用開著的 PR：${prUrl}`,
       )
       await this.noteCompany(
         companyId,
@@ -983,7 +990,10 @@ export function buildPrBody(
   lines.push('## 完成報告摘要', '')
   lines.push(
     report
-      ? plain([report.done, report.missing && `還缺：${report.missing}`].filter(Boolean).join('\n'), 6000)
+      ? plain(
+          [report.done, report.missing && `還缺：${report.missing}`].filter(Boolean).join('\n'),
+          6000,
+        )
       : '（還沒有完成報告）',
     '',
   )
@@ -1014,7 +1024,8 @@ export async function workspaceCredentialProblems(workspaceDir: string): Promise
   const out: string[] = []
   const cfg = await readFile(join(workspaceDir, '.git', 'config'), 'utf8').catch(() => '')
   if (/^\s*\[remote\b/im.test(cfg)) out.push('有 remote')
-  if (/^\s*\[credential\b/im.test(cfg) || /^\s*helper\s*=/im.test(cfg)) out.push('有 credential 設定')
+  if (/^\s*\[credential\b/im.test(cfg) || /^\s*helper\s*=/im.test(cfg))
+    out.push('有 credential 設定')
   if (/extraheader/i.test(cfg)) out.push('有 http.extraheader')
   if (/^\s*url\s*=/im.test(cfg) || /:\/\/[^/\s]*@/.test(cfg)) out.push('有遠端網址')
   if (/^\s*\[(url|http|branch)\b/im.test(cfg)) out.push('有 url／http／branch 追蹤設定')

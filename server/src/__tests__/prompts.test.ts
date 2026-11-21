@@ -36,6 +36,7 @@ const SECTIONS = [
 const ENFORCED_EXTRA: Record<string, string[]> = {
   'architecture-doc': ['commands', 'layout', 'interfaces', 'criteriaModules'],
   schedule: [
+    'behaviourChange',
     'workItems',
     'covers',
     'scaffold',
@@ -45,10 +46,23 @@ const ENFORCED_EXTRA: Record<string, string[]> = {
     'dependsOn',
   ],
   'change-note': ['commandsChanged', 'howToRun'],
-  'optimization-report': ['metrics'],
-  'acceptance-report': ['fixRole', 'howVerified', 'evidence'],
+  'optimization-report': ['metrics', 'failingTests'],
+  'acceptance-report': ['fixRole', 'howVerified', 'evidence', 'failingTests'],
+  'baseline-report': [
+    'kind',
+    'command',
+    'result',
+    'durationSeconds',
+    'summary',
+    'failingTests',
+    'notVerifiable',
+    'stack',
+    'not-runnable',
+    'not-present',
+  ],
+  'verification-report': ['failingTests'],
   'review-notes': ['comments', 'severity'],
-  'requirements-doc': ['pending'],
+  'requirements-doc': ['pending', 'measurableTargets', 'chosenForUser'],
 }
 
 /** 已經不成立、不該再出現的說法 */
@@ -95,6 +109,14 @@ async function load(): Promise<{ cfg: CompanyConfig; preamble: string; agents: A
       const formatIds = [agentFormatId(dept, agent)]
       // 驗證部門的人在整體驗收時交 acceptance-report
       if (dept.permissions.verifiesSkills) formatIds.push('acceptance-report')
+      // 基準由「會驗證、不用畫面」的人跑（測試工程師）：他的工作說明要寫 baseline-report 的欄位
+      if (
+        dept.permissions.verifiesSkills &&
+        !agent.requiresUi &&
+        (agent.verifiesRoles ?? []).length > 0
+      ) {
+        formatIds.push('baseline-report')
+      }
       agents.push({
         id: agent.id,
         departmentId: dept.id,
@@ -221,6 +243,38 @@ describe('預設範本的工作說明（#99）', () => {
     const used = [...review.text.matchAll(/`(git [a-z-]+)[^`]*`/g)].map((m) => m[1]!)
     const notAllowed = [...new Set(used)].filter((c) => !rp.bash.allow.includes(c))
     expect(notAllowed).toEqual([])
+  })
+
+  it('接手現有專案、基準、優化案件：每個相關角色的工作說明都寫了自己要做的事（#101）', async () => {
+    const { agents } = await load()
+    const text = (id: string) => agents.find((a) => a.id === id)!.text
+    const must: Record<string, string[]> = {
+      architect: [
+        '接手現有專案',
+        '現況',
+        '這次要改哪裡、不改哪裡',
+        '照專案現在的樣子抄',
+        '優化計畫',
+      ],
+      scheduler: ['現有的模組或檔案', '不能改同一個檔案', 'behaviourChange', '優化案件'],
+      'requirements-1': ['measurableTargets', '最多問使用者一題', '優化案件'],
+      'test-engineer': ['baseline-report', 'failingTests', 'not-runnable', 'notVerifiable', '基準'],
+      'ui-verifier': ['基準', 'failingTests'],
+      'review-1': ['無關的改動要退回', '基準就已經失敗'],
+      optimizer: ['基準', 'failingTests', '優化前後對照表'],
+      'backend-engineer': ['照現有的風格', '不升級、不更換套件', '只改工作項目要你改的地方'],
+      'frontend-engineer': ['照現有的風格'],
+      'db-engineer': ['照現有的風格'],
+      'pm-1': ['優化前後對照表', '基準'],
+      'documentation-1': ['優化前後對照表', '基準'],
+    }
+    for (const [id, words] of Object.entries(must)) {
+      const missing = words.filter((w) => !text(id).includes(w))
+      expect(missing, `${id} 的工作說明少了`).toEqual([])
+    }
+    // 基準報告的範例本身通過檢查（工作說明照範例寫）
+    const ex = FORMAT_DETAIL_EXAMPLES['baseline-report']
+    expect(FORMAT_DETAIL_SCHEMAS['baseline-report'].safeParse(ex).success).toBe(true)
   })
 
   it('共同規則：語言、連接埠、機密與交付 JSON 的規則都在', async () => {

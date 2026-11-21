@@ -469,7 +469,13 @@ export function loadGithubSettings(env: NodeJS.ProcessEnv): GithubSettings {
       1,
       1_000_000,
     ),
-    maxSizeMb: parseIntIn(env.PAO_IMPORT_MAX_MB, DEFAULTS.importMaxMb, 'PAO_IMPORT_MAX_MB', 1, 100_000),
+    maxSizeMb: parseIntIn(
+      env.PAO_IMPORT_MAX_MB,
+      DEFAULTS.importMaxMb,
+      'PAO_IMPORT_MAX_MB',
+      1,
+      100_000,
+    ),
   }
 }
 

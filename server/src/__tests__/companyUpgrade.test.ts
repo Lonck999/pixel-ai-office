@@ -166,6 +166,7 @@ describe('預覽差異', () => {
     expect(p.deliverableFormats.added.sort()).toEqual([
       'acceptance-report',
       'architecture-doc',
+      'baseline-report',
       'optimization-report',
       'schedule',
     ])
@@ -506,7 +507,11 @@ describe('#92 16 個 agent 的公司 → 17 個（加優化工程師）', () => 
     expect(p.toolProfiles.added).toEqual(['optimization'])
     expect(p.toolProfiles.changed).toEqual(['review'])
     // #94 之後範本還多了整體驗收報告
-    expect(p.deliverableFormats.added).toEqual(['optimization-report', 'acceptance-report'])
+    expect(p.deliverableFormats.added).toEqual([
+      'optimization-report',
+      'acceptance-report',
+      'baseline-report',
+    ])
     // 關卡一樣（架構核准、結案），進行到一半的流程節點也一樣
     expect(p.gates.removed).toEqual([])
     expect(p.gates.added).toEqual([])
@@ -629,7 +634,7 @@ describe('#94 17 個 agent（沒有整體驗收）的公司 → 加整體驗收'
     expect(p.agents.added).toEqual([])
     expect(p.agents.removed).toEqual([])
     expect(p.toolProfiles.added).toEqual([])
-    expect(p.deliverableFormats.added).toEqual(['acceptance-report'])
+    expect(p.deliverableFormats.added).toEqual(['acceptance-report', 'baseline-report'])
     expect(p.gates.removed).toEqual([])
     expect(p.gates.added).toEqual([])
     expect(p.flows.map((f) => f.flowId)).toContain('dispatch-to-done')
@@ -783,7 +788,8 @@ describe('#98／#99 流程收斂後的 17 個 agent 公司 → 流程缺口的�
     expect(p.agents.removed).toEqual([])
     expect(p.toolProfiles.added).toEqual([])
     expect(p.toolProfiles.removed).toEqual([])
-    expect(p.deliverableFormats.added).toEqual([])
+    // #101 之後範本多了基準報告
+    expect(p.deliverableFormats.added).toEqual(['baseline-report'])
     expect(p.gates.added).toEqual([])
     expect(p.gates.removed).toEqual([])
     // 23 個工作說明檔全部重寫了
@@ -864,6 +870,91 @@ describe('#98／#99 流程收斂後的 17 個 agent 公司 → 流程缺口的�
     expect(await readFile(join(dir, 'prompts', 'review.md'), 'utf8')).toBe(mine)
     expect(await readFile(join(dir, 'prompts', 'development.md'))).toEqual(
       await readFile(join(V4_TEMPLATE_DIR, 'prompts', 'development.md')),
+    )
+  })
+})
+
+describe('#100／#101 角色實跑後的 17 個 agent 公司 → 接手現有專案（基準報告、現有專案與優化案件的工作說明）', () => {
+  const V5_TEMPLATE_DIR = join(HISTORY_DIR, 'v5-17-agents-real-run')
+  const CHANGED = [
+    'prompts/architect.md',
+    'prompts/development.md',
+    'prompts/documentation.md',
+    'prompts/optimizer.md',
+    'prompts/pm.md',
+    'prompts/requirements.md',
+    'prompts/review.md',
+    'prompts/scheduler.md',
+    'prompts/test-engineer.md',
+    'prompts/verification.md',
+  ]
+
+  it('預覽：基準是 v5-17-agents-real-run，agent、工具權限、關卡、流程都一樣，多了基準報告格式、10 份工作說明更新', async () => {
+    await legacyCompany('c17c', V5_TEMPLATE_DIR)
+    const p = await service.previewUpgrade('c17c')
+    expect(p.state).toBe('available')
+    expect(p.baseline).toBe('v5-17-agents-real-run')
+    expect(p.customised).toBe(false)
+    expect(p.agentsBefore).toBe(17)
+    expect(p.agentsAfter).toBe(17)
+    expect(p.agents.added).toEqual([])
+    expect(p.agents.removed).toEqual([])
+    expect(p.toolProfiles.added).toEqual([])
+    expect(p.toolProfiles.removed).toEqual([])
+    expect(p.deliverableFormats.added).toEqual(['baseline-report'])
+    expect(p.gates.added).toEqual([])
+    expect(p.gates.removed).toEqual([])
+    expect([...p.prompts.updated].sort()).toEqual(CHANGED)
+    expect(p.prompts.added).toEqual([])
+    expect(p.blockers.ok).toBe(true)
+    // 預覽不會動到公司的設定
+    expect(await snapshot(store.configDir('c17c'))).toEqual(await snapshot(V5_TEMPLATE_DIR))
+  })
+
+  it('升級 → 設定跟新範本一樣（有基準報告格式、工作說明有「接手現有專案」）；還原逐位元組一樣；再升級', async () => {
+    await legacyCompany('c17c', V5_TEMPLATE_DIR)
+    const dir = store.configDir('c17c')
+    const before = await snapshot(dir)
+    const r = await service.upgrade('c17c')
+    expect(r).toMatchObject({ changed: true, agentsAfter: 17 })
+    const template = await snapshot(TEMPLATE_DIR)
+    const after = await snapshot(dir)
+    for (const [k, buf] of template) {
+      if (k === 'company.json') continue
+      expect(after.get(k)?.equals(buf), k).toBe(true)
+    }
+    const cfg = await loadCompanyConfigDir(dir)
+    expect(cfg.departments.deliverableFormats.map((f) => f.id)).toContain('baseline-report')
+    expect(await readFile(join(dir, 'prompts', 'architect.md'), 'utf8')).toContain('接手現有專案')
+    expect(await readFile(join(dir, 'prompts', 'test-engineer.md'), 'utf8')).toContain(
+      'baseline-report',
+    )
+    expect((await service.previewUpgrade('c17c')).state).toBe('current')
+
+    await service.rollbackUpgrade('c17c')
+    const back = await snapshot(dir)
+    expect([...back.keys()].sort()).toEqual([...before.keys()].sort())
+    for (const [k, buf] of before) expect(back.get(k)!.equals(buf), k).toBe(true)
+    expect(await readFile(join(dir, 'prompts', 'architect.md'), 'utf8')).not.toContain(
+      '接手現有專案',
+    )
+    expect((await service.previewUpgrade('c17c')).state).toBe('available')
+    expect((await service.upgrade('c17c')).changed).toBe(true)
+  })
+
+  it('使用者改過審查的工作說明：保留他的那一份，其他 9 份換成新版', async () => {
+    await legacyCompany('c17c', V5_TEMPLATE_DIR)
+    const dir = store.configDir('c17c')
+    const mine = '# 審查部門\n\n我自己寫的審查規則\n'
+    await writeFile(join(dir, 'prompts', 'review.md'), mine)
+    const p = await service.previewUpgrade('c17c')
+    expect(p.customised).toBe(true)
+    expect(p.prompts.updated).toHaveLength(9)
+    expect(p.prompts.updated).not.toContain('prompts/review.md')
+    await service.upgrade('c17c')
+    expect(await readFile(join(dir, 'prompts', 'review.md'), 'utf8')).toBe(mine)
+    expect(await readFile(join(dir, 'prompts', 'scheduler.md'))).toEqual(
+      await readFile(join(TEMPLATE_DIR, 'prompts', 'scheduler.md')),
     )
   })
 })

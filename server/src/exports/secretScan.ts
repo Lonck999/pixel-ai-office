@@ -263,8 +263,7 @@ export async function scanRangeForSecrets(
   const order = new Map(SECRET_RULES.map((r, i) => [r, i]))
   return {
     findings: [...found.values()].sort(
-      (a, b) =>
-        (order.get(a.rule) ?? 0) - (order.get(b.rule) ?? 0) || a.path.localeCompare(b.path),
+      (a, b) => (order.get(a.rule) ?? 0) - (order.get(b.rule) ?? 0) || a.path.localeCompare(b.path),
     ),
     scannedCommits: Number(count.stdout.trim()) || commits.size,
   }

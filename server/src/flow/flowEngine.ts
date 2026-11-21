@@ -175,7 +175,14 @@ const BASELINE_MAX_RETRIES = 2
 const BASELINE_FORMAT_FALLBACK: DeliverableFormat = {
   id: BASELINE_FORMAT,
   name: '基準報告',
-  sections: ['每個指令的結果', '基準就失敗的測試', '這個環境沒辦法驗證的', '做了什麼', '還缺什麼', '要注意什麼'],
+  sections: [
+    '每個指令的結果',
+    '基準就失敗的測試',
+    '這個環境沒辦法驗證的',
+    '做了什麼',
+    '還缺什麼',
+    '要注意什麼',
+  ],
 }
 /** #94 整體驗收的交付格式、退件次數的 key、驗證的人在主線工作樹能寫的範圍 */
 export const ACCEPTANCE_FORMAT = 'acceptance-report'
@@ -6341,7 +6348,7 @@ export class FlowEngine {
   /** 開案時工作區已經有專案：排一次基準（測試工程師在主線工作樹跑專案既有的安裝、測試、建置、檢查） */
   private async startBaseline(c: FlowCase, cfg: FlowCompanyConfig): Promise<void> {
     const who = this.baselineVerifier(c, cfg)
-    let commit: string | null = null
+    let commit: string | null
     try {
       commit = (await this.o.git?.captureState?.(c.companyId, null))?.head ?? null
     } catch {
@@ -6465,11 +6472,16 @@ export class FlowEngine {
         inputHandoffIds: [...step.inputHandoffIds.filter((id) => id !== h.id), h.id],
       })
       c.baseline.stepId = again.id
-      this.note(c, 'baseline.report-rejected', `「${who}」的基準報告不合格，平台請它重交：${reason}`, {
-        stepId: step.id,
-        runId: run.id,
-        handoffId: h.id,
-      })
+      this.note(
+        c,
+        'baseline.report-rejected',
+        `「${who}」的基準報告不合格，平台請它重交：${reason}`,
+        {
+          stepId: step.id,
+          runId: run.id,
+          handoffId: h.id,
+        },
+      )
       return
     }
     const sum = summarizeBaseline(details)
@@ -6545,9 +6557,7 @@ export class FlowEngine {
     if (b.status === 'done') {
       out.push('基準（開工前在原本的程式上跑的結果）：', describeBaseline(b))
       if (b.notVerifiable.length > 0) {
-        out.push(
-          '注意：上面「沒辦法驗證」的部分這個案件驗不到，要你自己確認；其他的照常驗證。',
-        )
+        out.push('注意：上面「沒辦法驗證」的部分這個案件驗不到，要你自己確認；其他的照常驗證。')
       }
     } else if (b.status === 'failed' || b.status === 'skipped') {
       out.push(`基準沒有結果（${b.note}）：之後測試沒過都會算在這個案件上。`)
@@ -6573,7 +6583,8 @@ export class FlowEngine {
       if (w.role !== OPTIMIZATION_ROLE || w.status !== 'done' || !w.optimization) continue
       for (const m of w.optimization.metrics) {
         const diff = m.after - m.before
-        const pct = m.before !== 0 ? `${diff > 0 ? '+' : ''}${((diff / m.before) * 100).toFixed(1)}%` : '—'
+        const pct =
+          m.before !== 0 ? `${diff > 0 ? '+' : ''}${((diff / m.before) * 100).toFixed(1)}%` : '—'
         rows.push(
           `| ${w.id} | ${m.name.replace(/\|/g, '／')} | ${m.before} ${m.unit} | ${m.after} ${m.unit} | ${pct} | ${m.betterWhen === 'lower' ? '越小越好' : '越大越好'} |`,
         )
@@ -6619,7 +6630,9 @@ export class FlowEngine {
     }
     const cap = this.optimizationCap(c)
     if (opt.length > cap) {
-      out.push(`優化工作項目有 ${opt.length} 個，超過這個案件的上限 ${cap} 個：合併相近的、或只留最重要的`)
+      out.push(
+        `優化工作項目有 ${opt.length} 個，超過這個案件的上限 ${cap} 個：合併相近的、或只留最重要的`,
+      )
     }
     const devRoles = new Set(this.fixRoles(cfg, c))
     for (const w of d.workItems) {
@@ -6815,7 +6828,8 @@ export class FlowEngine {
       }
       const b = c.baseline
       if (b?.status === 'done') {
-        const head = lines.length > 0 ? '### 基準' : '## 基準（開工前在 main 上跑專案既有測試的結果）'
+        const head =
+          lines.length > 0 ? '### 基準' : '## 基準（開工前在 main 上跑專案既有測試的結果）'
         lines.push(head, describeBaseline(b))
         if (formatId === 'verification-report' || s.kind === 'acceptance') {
           lines.push(
@@ -6860,7 +6874,6 @@ export class FlowEngine {
       return c
     })
   }
-
 
   /* ───────── 派工作 ───────── */
 
@@ -6941,7 +6954,10 @@ export class FlowEngine {
     if (this.o.manager.hasActiveRun(key)) return
     // #101 基準還在跑：架構師（要照基準寫現況）與所有工作項目先等它
     if (c.baseline?.status === 'running' && s.kind === 'main') {
-      const fmt = agentFormatId(dept, dept.agents.find((a) => a.id === agentId))
+      const fmt = agentFormatId(
+        dept,
+        dept.agents.find((a) => a.id === agentId),
+      )
       if (s.workItemId || fmt === 'architecture-doc' || fmt === 'plan') return
     }
     // 審查前：平台先把 main 併進工作分支（有衝突交給工程師解、main 有新的程式就重新驗證）

@@ -11,7 +11,7 @@
 - 工作目錄是這個工作項目自己的 git worktree（分支 `work/<工作項目 id>`），就在這裡跑；不要切分支、不要動主線工作樹（/workspace）或其他工作項目的 worktree。
 - 照工作內容「專案的指令」安裝、跑測試、啟動；做這一項的人在 `howToRun` 寫了怎麼跑起來。
 - **照工作單的完成條件與它要完成的驗收條件逐項測**，每一項都要有紀錄（`details.criteria`：`id`、`criterion`、`source`、`tested` 測了什麼、`result`、`evidence`；不過的要寫 `reproSteps` 重現步驟）。
-- **跑自動測試**（`details.automatedTests`：`command`、`passed`）。
+- **跑自動測試**（`details.automatedTests`：`command`、`passed`、`failingTests`——沒過的測試名稱）。工作內容有「基準」時：沒過的測試都在基準的失敗清單裡，就不算這個工作項目的錯（其他都過就交 pass，`notes` 寫明哪些是原本就失敗的）；有清單外的新失敗一定退件。
 - 有時候平台會請你**再驗一次**（交接單寫「重新驗證」）：別的工作項目先合併進 main，平台把 main 併進這個分支了。程式跟你上次驗的不一樣，要在合起來之後的程式上重跑全部測試、重測完成條件。
 - 全部通過 → `decision=pass`，交給審查；任何一項不過 → `decision=reject`，退回做這個工作項目的人（`rejectReason` 寫哪幾項不過）。
 - 交付格式 `verification-report`。
@@ -21,7 +21,7 @@
 測試工程師先驗；案件有畫面時畫面驗證員接著驗（看得到前一個人的報告）。這是使用者結案前最後一次檢查，規則不一樣：
 
 1. **工作目錄是主線工作樹（main）**。**不改程式、不 commit、不切分支**；只能寫 `verification/` 底下（報告、腳本、截圖），交出後平台會 commit 進 main。寫到別的地方平台會還原並把這份報告退回。
-2. 跑**完整**的測試與建置（照「專案的指令」），指令與結果寫在 `details.fullTest`、`details.build`。
+2. 跑**完整**的測試與建置（照「專案的指令」），指令與結果寫在 `details.fullTest`、`details.build`。測試沒有全過時在 `details.fullTest` 的 `failingTests` 列出每一個沒過的測試；有基準時，只有基準沒有的失敗才算這個案件的。
 3. 平台會列出**需求文件每一項驗收條件與編號**（`ac-1`、`ac-2`…）。**每一個編號都要在 `details.criteria` 出現剛好一次**：`result` 是 `pass`、`fail` 或 `not-verifiable`；`howVerified` 寫怎麼驗的、`evidence` 寫證據。少一項、多一項、重複，平台都會退回請你重交。
 4. **不過**的項目一定要寫 `fixRole`（交給哪個角色修，平台會列出可以用的角色）與 `evidence`（看到什麼）。平台照角色開修正工作項目，修好再整體驗收一次。
 5. **無法驗證**只用在真的驗不了的（要真的金流、要真人判斷、你的工具做不到）：`howVerified` 寫為什麼。平台會把這些逐項列給使用者自己確認。不要因為麻煩就寫無法驗證。

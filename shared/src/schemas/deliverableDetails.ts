@@ -67,6 +67,19 @@ export function testsAcceptable(
   return failing.length > 0 && newFailures(failing, baseline).length === 0
 }
 
+/**
+ * 測試結果在交付檢查裡算哪一種：ok = 算過；bad = 沒過；undecided = 沒過、有列出是哪些測試，
+ * 但檢查的人不知道基準（runner、事件格式檢查）——過或不過都先收，平台收到後照真的基準再檢查一次
+ */
+function testsState(
+  run: { passed: boolean; failingTests?: readonly string[] },
+  baseline: BaselineContext | 'unknown' | null | undefined,
+): 'ok' | 'bad' | 'undecided' {
+  if (run.passed) return 'ok'
+  if (baseline === 'unknown') return (run.failingTests ?? []).length > 0 ? 'undecided' : 'bad'
+  return testsAcceptable(run, baseline) ? 'ok' : 'bad'
+}
+
 /** 測試沒過時給交付的人看的說明（有基準才有） */
 function baselineTestProblem(
   run: { passed: boolean; failingTests?: readonly string[] },
@@ -1527,15 +1540,20 @@ export function checkDeliverableDetails(
         if (c.result === 'fail' && c.reproSteps.length === 0)
           add(['criteria', i, 'reproSteps'], '不過的項目要寫重現步驟')
       })
-      const testsOk = testsAcceptable(r.automatedTests, baseline)
-      if (d.decision === 'pass' && (failed.length > 0 || uiFailed.length > 0 || !testsOk)) {
+      const tests = testsState(r.automatedTests, baseline)
+      if (d.decision === 'pass' && (failed.length > 0 || uiFailed.length > 0 || tests === 'bad')) {
         add(
           [],
           baselineTestProblem(r.automatedTests, baseline) ??
             '有不過的項目（或自動測試沒過）就不能交 pass；不能降低標準讓它過',
         )
       }
-      if (d.decision === 'reject' && failed.length === 0 && uiFailed.length === 0 && testsOk) {
+      if (
+        d.decision === 'reject' &&
+        failed.length === 0 &&
+        uiFailed.length === 0 &&
+        tests === 'ok'
+      ) {
         add(
           [],
           r.automatedTests.passed
@@ -1558,24 +1576,30 @@ export function checkDeliverableDetails(
           add(['criteria', i, 'evidence'], '不過的項目要寫證據（看到什麼）')
       })
       const failed = r.criteria.filter((c) => c.result === 'fail').length
-      const testsOk = testsAcceptable(r.fullTest, baseline)
-      const broken = !testsOk || (r.build !== null && !r.build.passed)
+      const tests = testsState(r.fullTest, baseline)
+      const buildBroken = r.build !== null && !r.build.passed
       const testProblem = baselineTestProblem(r.fullTest, baseline)
-      if (testProblem && !testsOk && r.fullTest.failingTests.length === 0)
+      if (testProblem && tests === 'bad' && r.fullTest.failingTests.length === 0)
         add(['fullTest', 'failingTests'], testProblem)
-      if (!testsOk && failed === 0 && !r.fullTest.fixRole)
+      // 測試沒過、又沒有哪一項驗收條件不過：要寫交給誰修（不知道基準時，只在報告自己說不過的時候要求）
+      if (
+        failed === 0 &&
+        !r.fullTest.fixRole &&
+        (tests === 'bad' || (tests === 'undecided' && r.verdict === 'fail' && !buildBroken))
+      )
         add(
           ['fullTest', 'fixRole'],
           '完整測試沒過、又沒有哪一項驗收條件不過時，要寫交給哪個角色修（fullTest.fixRole）',
         )
-      const shouldFail = failed > 0 || broken
+      const shouldFail = failed > 0 || buildBroken || tests === 'bad'
+      const shouldPass = failed === 0 && !buildBroken && tests === 'ok'
       if (shouldFail && r.verdict !== 'fail')
         add(
           ['verdict'],
           testProblem ??
             '有不過的項目（或完整測試、建置沒過），verdict 要是 fail；不能降低標準讓它過',
         )
-      if (!shouldFail && r.verdict !== 'pass')
+      if (shouldPass && r.verdict !== 'pass')
         add(
           ['verdict'],
           r.fullTest.passed
@@ -1613,7 +1637,10 @@ export function checkDeliverableDetails(
           add(['commands', i, 'failingTests'], '沒有失敗的指令不能列失敗的測試')
       })
       if (r.commands.some((c) => c.result === 'not-runnable') && r.notVerifiable.length === 0)
-        add(['notVerifiable'], '有跑不起來的指令時，要在 notVerifiable 寫清楚哪些東西沒辦法驗證、為什麼')
+        add(
+          ['notVerifiable'],
+          '有跑不起來的指令時，要在 notVerifiable 寫清楚哪些東西沒辦法驗證、為什麼',
+        )
       break
     }
     case 'review-notes': {
@@ -1942,7 +1969,10 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
         result: 'fail',
         durationSeconds: 8,
         summary: '42 個測試：40 過、2 失敗',
-        failingTests: ['test/report.test.js > 月報表四捨五入', 'test/export.test.js > 匯出 CSV 的編碼'],
+        failingTests: [
+          'test/report.test.js > 月報表四捨五入',
+          'test/export.test.js > 匯出 CSV 的編碼',
+        ],
       },
       {
         kind: 'build',

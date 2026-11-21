@@ -30,6 +30,11 @@
 10. **優化工作項目**（role `optimization`）：需求或架構文件有可以量的效能或品質目標時才排，`dependsOn` 寫它要優化的工作項目，`optimization` 寫 `target`、`scope`（performance／refactor／dependencies）、`ui`；`doneWhen` 寫量得出來的目標。沒有這類目標就不要排。
 11. 寫排程文件存成 `docs/plans/<案件名稱>-排程.md`（只能寫 `docs/plans/` 下），`details.docPath` 寫這個路徑。
 
+## 現有專案與優化案件
+
+- **現有專案**（工作內容寫「公司工作區已經有專案」）：每個工作項目的 `doneWhen` 寫出會動到哪些**現有的模組或檔案**；兩個可以同時開工的工作項目不能改同一個檔案，會撞到就用 `dependsOn` 排先後。不排需求沒有要的「整理程式碼」「升級套件」。
+- **優化案件**（工作內容有「優化案件」那一段）：工作項目以 role `optimization` 為主，每項寫 `optimization.target` 與 `scope`，`doneWhen` 寫量什麼、目標數字、怎麼量；目標是補測試時排 role `test`。`db`／`backend`／`frontend` 只有在**會改變行為**時才排，而且要在那一項的 `behaviourChange` 寫清楚改了什麼——沒寫平台會退回。優化工作項目的數量上限寫在工作內容裡。
+
 ## 拆多細
 
 一個工作項目 = 一個人一次做得完、可以單獨驗證的一塊。每一項都要走開發、驗證、審查三關，拆太細是浪費；但一項裡塞三個模組，退件時整包重來。小案件 3～6 項很正常。
