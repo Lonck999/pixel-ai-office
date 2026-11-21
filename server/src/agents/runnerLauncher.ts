@@ -11,11 +11,29 @@ import type { CommandRunner } from '../docker/commandRunner.ts'
  * 測試用假的 launcher，不需要真的開程序。
  */
 
-/** 這些環境變數是登入機密：除非 auth=oauth-token-env 且是 claude 模式，否則一律不傳給子程序 */
+/**
+ * 這些環境變數是登入機密：除非 auth=oauth-token-env 且是 claude 模式，否則一律不傳給子程序。
+ * #100：GitHub 的 token（gh／git 用的）也在裡面——推回 GitHub 只在平台（主機）做，agent 與公司容器拿不到
+ */
 export const SECRET_ENV_NAMES = [
   'CLAUDE_CODE_OAUTH_TOKEN',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_ENTERPRISE_TOKEN',
+  'GITHUB_ENTERPRISE_TOKEN',
+] as const
+/** 會讓子程序用到主機 git 憑證的環境變數（不是 token 本身，但一樣不傳給 agent 的程序） */
+export const GIT_CREDENTIAL_ENV_NAMES = [
+  'GIT_ASKPASS',
+  'SSH_ASKPASS',
+  'SSH_AUTH_SOCK',
+  'GIT_SSH',
+  'GIT_SSH_COMMAND',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_PARAMETERS',
+  'GCM_INTERACTIVE',
 ] as const
 export const OAUTH_TOKEN_ENV = 'CLAUDE_CODE_OAUTH_TOKEN'
 
@@ -213,6 +231,10 @@ export function buildChildEnv(
   const env: NodeJS.ProcessEnv = { ...base }
   for (const name of SECRET_ENV_NAMES) {
     if (!(options.passOauthToken && name === OAUTH_TOKEN_ENV)) delete env[name]
+  }
+  for (const name of GIT_CREDENTIAL_ENV_NAMES) delete env[name]
+  for (const name of Object.keys(env)) {
+    if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(name)) delete env[name]
   }
   return env
 }

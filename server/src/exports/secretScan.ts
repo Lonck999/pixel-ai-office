@@ -164,3 +164,108 @@ export async function scanForSecrets(git: ScanGit, commit: string): Promise<Secr
     rules: [...SECRET_RULES],
   }
 }
+
+/* ───────── 只掃新的 commit（#100 推回 GitHub 前） ───────── */
+
+/** 內容規則換成 JavaScript 的正規表示式（ERE 的 [[:space:]] 換成 \s，其他寫法兩邊一樣） */
+const CONTENT_RULES_JS = CONTENT_RULES.map((r) => ({
+  rule: r.rule,
+  re: new RegExp(r.pattern.replaceAll('[[:space:]]', '\\s')),
+}))
+
+export interface RangeScanResult {
+  findings: SecretFinding[]
+  /** 掃了幾個 commit */
+  scannedCommits: number
+}
+
+/**
+ * 只掃 base..tip 這段新的 commit：每個 commit **加進去的那幾行**與**新增的檔名**。
+ * 匯入進來的舊歷史不掃——別人的專案本來就可能有長得像 token 的測試資料，那不是這個案件加的。
+ * 只回檔案路徑、規則、哪個 commit；diff 的內容只在這個函式裡逐行比對，不留、不回傳、不寫進紀錄。
+ * git 指令失敗（含 diff 太大讀不完）就丟 SecretScanError（掃不了 = 不能推）。
+ */
+export async function scanRangeForSecrets(
+  git: ScanGit,
+  base: string,
+  tip: string,
+): Promise<RangeScanResult> {
+  for (const c of [base, tip]) {
+    if (!/^[0-9a-f]{40,64}$/.test(c)) throw new SecretScanError('commit 格式不對')
+  }
+  const range = `${base}..${tip}`
+  const log = await git([
+    '-c',
+    'core.quotePath=false',
+    'log',
+    '--no-color',
+    '--no-ext-diff',
+    '--no-textconv',
+    '-m',
+    '-p',
+    '-U0',
+    '--no-renames',
+    '--format=%x01%H',
+    range,
+  ])
+  if (log.code !== 0) fail('掃描新的 commit', log)
+  const found = new Map<string, SecretFinding>()
+  const add = (path: string, rule: SecretRule, commit: string) => {
+    const key = `${rule}\0${path}`
+    if (!found.has(key)) {
+      found.set(key, { path, rule, where: 'history', commit: commit.slice(0, 12) })
+    }
+  }
+  let commit = ''
+  let path = ''
+  let isNew = false
+  const commits = new Set<string>()
+  for (const line of log.stdout.split('\n')) {
+    if (line.startsWith('\x01')) {
+      commit = line.slice(1).trim().split(' ')[0] ?? ''
+      commits.add(commit)
+      path = ''
+      continue
+    }
+    if (line.startsWith('diff --git ')) {
+      path = ''
+      isNew = false
+      continue
+    }
+    if (line.startsWith('new file mode')) {
+      isNew = true
+      continue
+    }
+    if (line.startsWith('+++ ')) {
+      const p = line.slice(4).trim()
+      path = p === '/dev/null' ? '' : p.replace(/^b\//, '')
+      if (path && isNew) {
+        const rule = pathRule(path)
+        if (rule) add(path, rule, commit)
+      }
+      continue
+    }
+    if (line.startsWith('Binary files ') && isNew) {
+      // 新增的二進位檔：沒有 +++ 那一行，檔名在這一行（… and b/<路徑> differ）
+      const m = / and b\/(.+) differ$/.exec(line)
+      const rule = m?.[1] ? pathRule(m[1]) : null
+      if (m?.[1] && rule) add(m[1], rule, commit)
+      continue
+    }
+    if (!path || !line.startsWith('+') || line.startsWith('+++')) continue
+    const added = line.slice(1)
+    for (const { rule, re } of CONTENT_RULES_JS) {
+      if (re.test(added)) add(path, rule, commit)
+    }
+  }
+  const count = await git(['rev-list', '--count', range])
+  if (count.code !== 0) fail('數 commit', count)
+  const order = new Map(SECRET_RULES.map((r, i) => [r, i]))
+  return {
+    findings: [...found.values()].sort(
+      (a, b) =>
+        (order.get(a.rule) ?? 0) - (order.get(b.rule) ?? 0) || a.path.localeCompare(b.path),
+    ),
+    scannedCommits: Number(count.stdout.trim()) || commits.size,
+  }
+}

@@ -16,9 +16,11 @@ import {
 import {
   OPTIMIZATION_SCOPES,
   WORK_ITEM_PRIORITIES,
+  baselineCommandSchema,
   optimizationMetricSchema,
   optimizationRequestSchema,
 } from './deliverableDetails.ts'
+import { casePullRequestSchema } from './projectSource.ts'
 
 /**
  * 流程引擎（#64）的資料格式：案件、交接單、工作項目、步驟、問題、確認關卡、時間軸。
@@ -258,6 +260,8 @@ export const STEP_KINDS = [
   'skill-revise',
   /** #94 整體驗收（在主線工作樹，所有工作項目都合併之後） */
   'acceptance',
+  /** #101 基準（接手現有專案：開發開始前在 main 上跑專案既有的安裝、測試、建置、檢查） */
+  'baseline',
 ] as const
 export type StepKind = (typeof STEP_KINDS)[number]
 
@@ -571,6 +575,62 @@ export function describeAcceptance(r: AcceptanceRound): string {
  * waiting_plan_approval = 規劃書等使用者確認；waiting_architecture_approval = 架構文件等使用者核准（#88）；
  * waiting_close_approval = 完成報告等使用者點頭結案；closed = 已結案；cancelled = 已取消
  */
+/* ───────── #101 案件種類、優化目標、基準 ───────── */
+
+/** 案件種類：standard = 一般（做功能、改東西）；optimize = 優化案件（整個案件都是優化，由優化工程師主導） */
+export const CASE_KINDS = ['standard', 'optimize'] as const
+export type CaseKind = (typeof CASE_KINDS)[number]
+export const CASE_KIND_NAMES: Record<CaseKind, string> = { standard: '一般', optimize: '優化' }
+
+/** 優化案件可以勾的範圍：效能、重構、套件、補測試 */
+export const OPTIMIZE_GOAL_SCOPES = [...OPTIMIZATION_SCOPES, 'tests'] as const
+export type OptimizeGoalScope = (typeof OPTIMIZE_GOAL_SCOPES)[number]
+export const OPTIMIZE_GOAL_SCOPE_NAMES: Record<OptimizeGoalScope, string> = {
+  performance: '效能',
+  refactor: '重構',
+  dependencies: '套件',
+  tests: '補測試',
+}
+
+export const caseGoalsSchema = z
+  .object({
+    /** 使用者寫的優化目標（白話） */
+    text: text(20_000),
+    scopes: z.array(z.enum(OPTIMIZE_GOAL_SCOPES)).max(4).default([]),
+  })
+  .strict()
+export type CaseGoals = z.infer<typeof caseGoalsSchema>
+
+/**
+ * 基準：running = 測試工程師正在跑；done = 跑完了（結果在下面）；
+ * skipped = 沒有跑（沒有可以跑的人、案件取消）；failed = 跑不出結果（報告一直不合格、工作失敗），案件照常繼續、沒有基準可以比
+ */
+export const BASELINE_STATUSES = ['running', 'done', 'skipped', 'failed'] as const
+export const caseBaselineSchema = z
+  .object({
+    status: z.enum(BASELINE_STATUSES),
+    /** 跑基準時 main 的 commit（平台看不到就是 null） */
+    commit: z.string().max(100).nullable().default(null),
+    stepId: z.string().nullable().default(null),
+    handoffId: z.string().nullable().default(null),
+    commands: z.array(baselineCommandSchema).max(30).default([]),
+    /** 測試跑不跑得起來（跑不起來 = 之後測試沒過不算在案件上，但會列成「無法驗證」） */
+    testsRunnable: z.boolean().default(false),
+    /** 基準就已經失敗的測試 */
+    failingTests: z.array(z.string().max(500)).max(1000).default([]),
+    /** 這個環境沒辦法驗證的東西 */
+    notVerifiable: z.array(z.string().max(4000)).max(100).default([]),
+    stack: text(4000).default(''),
+    /** 沒有跑或跑不出結果的原因 */
+    note: text(4000).default(''),
+    /** 已經把「無法驗證的東西」告訴過使用者（架構核准關卡或另外的通知） */
+    notifiedUser: z.boolean().default(false),
+    startedAt: iso,
+    finishedAt: iso.nullable().default(null),
+  })
+  .strict()
+export type CaseBaseline = z.infer<typeof caseBaselineSchema>
+
 export const CASE_STATUSES = [
   'active',
   'waiting_plan_approval',
@@ -793,6 +853,21 @@ export const fakeRuleSchema = z
       .optional(),
     /** 專案骨架的程式改動說明故意不附指令（測平台會不會退回重交） */
     omitCommands: z.boolean().optional(),
+    /**
+     * #101 基準這次的結果（配 stepKind: baseline）：failingTests = 基準就失敗的測試；
+     * notRunnable = 專案在這個環境裝不起來（測試跑不了）
+     */
+    baseline: z
+      .object({
+        failingTests: z.array(z.string().trim().min(1).max(500)).max(100).default([]),
+        notRunnable: z.boolean().default(false),
+      })
+      .strict()
+      .optional(),
+    /** #101 需求文件與架構文件這次都不寫可以量的目標 */
+    noTargets: z.boolean().optional(),
+    /** #101 驗證、整體驗收、優化工程師這次跑測試時沒過的測試（平台拿來跟基準比） */
+    failingTests: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
     /** 排程規劃師這次故意不排專案骨架、或漏掉某些驗收條件（測平台會不會退回重排） */
     schedule: z
       .object({
@@ -849,6 +924,8 @@ export const fakeCaseScriptSchema = z
             scaffold: z.boolean().optional(),
             /** 這一項完成哪些驗收條件（ac-N）；整份劇本都沒寫 = 假排程自己把每一項都排到 */
             covers: z.array(idSchema).max(300).optional(),
+            /** #101 優化案件：這一項會改變行為時寫改了什麼 */
+            behaviourChange: z.string().trim().max(2000).optional(),
             /** #92：role 是 optimization 時的目標、範圍、跟畫面有沒有關 */
             optimization: z
               .object({
@@ -924,6 +1001,16 @@ export const flowCaseSchema = z
     holisticPasses: z.array(z.enum(WORK_ITEM_PRIORITIES)).default([]),
     /** #94 整體驗收的每一輪（舊的案件檔沒有 = 空的） */
     acceptanceRounds: z.array(acceptanceRoundSchema).default([]),
+    /** #101 案件種類（舊的案件檔沒有 = 一般） */
+    kind: z.enum(CASE_KINDS).default('standard'),
+    /** #101 優化案件的目標（一般案件是 null） */
+    goals: caseGoalsSchema.nullable().default(null),
+    /** #101 開案時公司工作區已經有專案（接手現有專案的流程：先看現況、跑基準、不排骨架） */
+    existingProject: z.boolean().default(false),
+    /** #101 基準（沒有跑過就是 null） */
+    baseline: caseBaselineSchema.nullable().default(null),
+    /** #100 推回 GitHub 的 PR（沒推過就是 null） */
+    pullRequest: casePullRequestSchema.nullable().default(null),
     nextSeq: z.number().int().min(1),
     createdAt: iso,
     updatedAt: iso,
@@ -943,6 +1030,10 @@ export interface CaseSummary {
   workItems: { total: number; done: number }
   /** 現在用的需求文件版本（還沒有就是 null） */
   requirementVersion: number | null
+  /** #101 案件種類（舊資料沒有 = 一般） */
+  kind?: CaseKind
+  /** #100 推回 GitHub 的 PR 網址 */
+  pullRequestUrl?: string | null
   createdAt: string
   updatedAt: string
 }
@@ -958,6 +1049,8 @@ export const caseSummarySchema = z
     openGates: z.number().int().min(0),
     workItems: z.object({ total: z.number().int(), done: z.number().int() }).strict(),
     requirementVersion: z.number().int().nullable(),
+    kind: z.enum(CASE_KINDS).optional(),
+    pullRequestUrl: z.string().nullable().optional(),
     createdAt: iso,
     updatedAt: iso,
   })
@@ -977,6 +1070,8 @@ export function summarizeCase(c: FlowCase): CaseSummary {
       done: c.workItems.filter((w) => w.status === 'done').length,
     },
     requirementVersion: c.requirementVersions.find((v) => v.status === 'current')?.version ?? null,
+    kind: c.kind,
+    pullRequestUrl: c.pullRequest?.url ?? null,
     createdAt: c.createdAt,
     updatedAt: c.updatedAt,
   }
@@ -1054,11 +1149,46 @@ export const flowPlatformEventSchemas = [
 export const createCaseRequestSchema = z
   .object({
     title: z.string().trim().min(1).max(200).optional(),
-    idea: z.string().trim().min(1, { error: '想法或工作不能是空的' }).max(20_000),
+    /** 想法或工作；優化案件可以不填（用 goals.text） */
+    idea: z.string().trim().max(20_000).optional(),
+    /** #101 案件種類：standard（預設，一般）／optimize（優化案件） */
+    kind: z.enum(CASE_KINDS, { error: `kind 只能是 ${CASE_KINDS.join('、')}` }).optional(),
+    /** #101 優化案件的目標：白話的目標＋可以勾的範圍 */
+    goals: z
+      .object({
+        text: z.string().trim().max(20_000).optional(),
+        scopes: z
+          .array(
+            z.enum(OPTIMIZE_GOAL_SCOPES, {
+              error: `scopes 只能是 ${OPTIMIZE_GOAL_SCOPES.join('、')}`,
+            }),
+          )
+          .max(4)
+          .optional(),
+      })
+      .strict()
+      .optional(),
     /** 假 agent 劇本（fake 模式）；不填就用公司設定資料夾的 fake-scenario.json，沒有就全部「過」 */
     fake: fakeCaseScriptSchema.optional(),
   })
   .strict()
+  .superRefine((v, ctx) => {
+    const idea = (v.idea ?? '').trim()
+    const goal = (v.goals?.text ?? '').trim()
+    if (v.kind === 'optimize') {
+      if (idea === '' && goal === '')
+        ctx.addIssue({ code: 'custom', path: ['goals', 'text'], message: '優化目標不能是空的' })
+    } else {
+      if (idea === '')
+        ctx.addIssue({ code: 'custom', path: ['idea'], message: '想法或工作不能是空的' })
+      if (v.goals !== undefined)
+        ctx.addIssue({
+          code: 'custom',
+          path: ['goals'],
+          message: 'goals 只有優化案件（kind=optimize）才能填',
+        })
+    }
+  })
 export type CreateCaseRequest = z.input<typeof createCaseRequestSchema>
 
 export const answerQuestionRequestSchema = z

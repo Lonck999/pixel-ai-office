@@ -109,6 +109,27 @@ export interface FlowSettings {
    * 假 agent 也會真的寫檔、commit、合併）
    */
   workspaceGit: 'auto' | 'host'
+  /** #101：優化案件（kind=optimize）最多幾個優化工作項目（PAO_OPTIMIZE_CASE_MAX_ITEMS，預設 8） */
+  optimizeCaseMaxItems: number
+}
+
+/**
+ * 接手現有專案（#100，docs/18）：從 GitHub 匯入、開 PR 推回去。
+ * 全部在主機上用主機已經登入的 git／gh 做；agent 與公司容器拿不到任何憑證。
+ */
+export interface GithubSettings {
+  /**
+   * 允許匯入／推回的 owner（PAO_GITHUB_ALLOWED_OWNERS，逗號分隔，不分大小寫）。
+   * 空的（預設）= 整個功能關掉
+   */
+  allowedOwners: string[]
+  /** 遠端的開頭（PAO_GITHUB_REMOTE_BASE，預設 https://github.com/）；測試時指到本機的 bare 倉庫資料夾 */
+  remoteBase: string
+  /** gh 指令（PAO_GH_BIN，預設 gh）；結尾是 .js／.mjs 時用 node 執行（測試用的假 gh） */
+  ghBin: string
+  /** 匯入的上限：檔案數（PAO_IMPORT_MAX_FILES，預設 20000）、倉庫大小 MB（PAO_IMPORT_MAX_MB，預設 500） */
+  maxFiles: number
+  maxSizeMb: number
 }
 
 /** 技能庫、文件、紀錄、用量（#69）的設定 */
@@ -178,6 +199,7 @@ export interface ServerConfig {
   docker: DockerSettings
   agents: AgentSettings
   flow: FlowSettings
+  github: GithubSettings
   library: LibrarySettings
   telegram: TelegramSettings
   nightMode: NightModeSettings
@@ -275,6 +297,11 @@ export const DEFAULTS = {
   flowStuckMinutes: PLATFORM_RULES.stuckMinutesBeforeEscalate,
   flowReminderHours: 24,
   flowTickMs: 60_000,
+  optimizeCaseMaxItems: 8,
+  githubRemoteBase: 'https://github.com/',
+  ghBin: 'gh',
+  importMaxFiles: 20_000,
+  importMaxMb: 500,
   skillsMountTarget: '/opt/skills',
   telegramApiBase: 'https://api.telegram.org',
   telegramPollTimeoutSec: 30,
@@ -407,6 +434,42 @@ export function loadTelegramSettings(env: NodeJS.ProcessEnv): TelegramSettings {
     apiBase,
     webBaseUrl,
     pollTimeoutSec,
+  }
+}
+
+/** 讀「接手現有專案」的設定（#100） */
+export function loadGithubSettings(env: NodeJS.ProcessEnv): GithubSettings {
+  const owners = (env.PAO_GITHUB_ALLOWED_OWNERS ?? '')
+    .split(',')
+    .map((x) => x.trim().toLowerCase())
+    .filter((x) => x !== '')
+  for (const o of owners) {
+    if (!/^[a-z0-9][a-z0-9-]{0,38}$/.test(o)) {
+      throw new ConfigError(
+        `環境變數 PAO_GITHUB_ALLOWED_OWNERS 要是用逗號分開的 GitHub 帳號或組織名稱，目前有「${o}」`,
+      )
+    }
+  }
+  let remoteBase = env.PAO_GITHUB_REMOTE_BASE?.trim() || DEFAULTS.githubRemoteBase
+  // 設定值不能夾帶憑證（錯誤訊息不印出設定值）
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/]*@/i.test(remoteBase)) {
+    throw new ConfigError(
+      '環境變數 PAO_GITHUB_REMOTE_BASE 不能帶帳號、密碼或 token（平台用主機已經登入的 git／gh）',
+    )
+  }
+  if (!remoteBase.endsWith('/')) remoteBase += '/'
+  return {
+    allowedOwners: [...new Set(owners)],
+    remoteBase,
+    ghBin: env.PAO_GH_BIN?.trim() || DEFAULTS.ghBin,
+    maxFiles: parseIntIn(
+      env.PAO_IMPORT_MAX_FILES,
+      DEFAULTS.importMaxFiles,
+      'PAO_IMPORT_MAX_FILES',
+      1,
+      1_000_000,
+    ),
+    maxSizeMb: parseIntIn(env.PAO_IMPORT_MAX_MB, DEFAULTS.importMaxMb, 'PAO_IMPORT_MAX_MB', 1, 100_000),
   }
 }
 
@@ -580,7 +643,15 @@ export function loadServerConfig(
         'auto',
         'PAO_WORKSPACE_GIT',
       ),
+      optimizeCaseMaxItems: parseIntIn(
+        env.PAO_OPTIMIZE_CASE_MAX_ITEMS,
+        DEFAULTS.optimizeCaseMaxItems,
+        'PAO_OPTIMIZE_CASE_MAX_ITEMS',
+        1,
+        50,
+      ),
     },
+    github: loadGithubSettings(env),
     library: {
       logRetentionDays:
         retention === undefined || retention === '' || retention === '0'

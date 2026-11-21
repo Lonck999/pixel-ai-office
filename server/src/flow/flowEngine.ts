@@ -10,6 +10,12 @@ import {
   checkArchitectureForGate,
   checkDeliverableDetails,
   describeAcceptance,
+  describeBaseline,
+  summarizeBaseline,
+  testsAcceptable,
+  newFailures,
+  CASE_KIND_NAMES,
+  OPTIMIZE_GOAL_SCOPE_NAMES,
   checkOptimizationMetrics,
   checkPlanForGate,
   compareOptimizationMetrics,
@@ -38,6 +44,8 @@ import type {
   AgentKey,
   AgentMode,
   AgentRun,
+  BaselineContext,
+  CasePullRequest,
   CaseGate,
   CaseMismatch,
   CaseQuestion,
@@ -144,6 +152,8 @@ export interface FlowEngineSettings {
    * 用完了驗證／審查再提出的優化需求與整體優化就不開，只記在時間軸
    */
   maxOptimizationItems?: number
+  /** #101：優化案件（kind=optimize）最多幾個優化工作項目（預設 8）；整個案件都是優化，不另外排整體優化 */
+  optimizeCaseMaxItems?: number
   /**
    * #95：假 agent 真的在工作目錄寫檔、commit、合併（假劇本的 actions）。只有 git 在主機上跑
    * （PAO_WORKSPACE_GIT=host，沒有 Docker 的假模式端到端）才開；舊的容器映像檔裡的 runner 不認得 actions
@@ -157,6 +167,16 @@ export const OPTIMIZATION_ROLE = 'optimization'
 export const HOLISTIC_MIN_DEV_ITEMS = 3
 /** #92 一個案件預設最多幾個優化工作項目 */
 export const DEFAULT_MAX_OPTIMIZATION_ITEMS = 3
+/** #101 優化案件預設最多幾個優化工作項目 */
+export const DEFAULT_OPTIMIZE_CASE_MAX_ITEMS = 8
+/** #101 基準的交付格式；基準報告不合格時平台最多退回重交幾次（之後案件照常繼續、沒有基準） */
+export const BASELINE_FORMAT = 'baseline-report'
+const BASELINE_MAX_RETRIES = 2
+const BASELINE_FORMAT_FALLBACK: DeliverableFormat = {
+  id: BASELINE_FORMAT,
+  name: '基準報告',
+  sections: ['每個指令的結果', '基準就失敗的測試', '這個環境沒辦法驗證的', '做了什麼', '還缺什麼', '要注意什麼'],
+}
 /** #94 整體驗收的交付格式、退件次數的 key、驗證的人在主線工作樹能寫的範圍 */
 export const ACCEPTANCE_FORMAT = 'acceptance-report'
 const ACCEPTANCE_KEY = 'acceptance'
@@ -469,14 +489,33 @@ export class FlowEngine {
       if (!entry || targets.length === 0) {
         throw new ServiceError(409, 'FLOW_INVALID', '開案流程的起點沒有交給任何部門')
       }
+      const kind = req.kind ?? 'standard'
+      const goalText = (req.goals?.text ?? '').trim()
+      const idea = (req.idea ?? '').trim() || goalText
+      // #101 優化案件一定要有東西可以優化：工作區還沒有專案就不開（沒有 git 的模式平台看不到，不擋）
+      let existing = false
+      if (this.o.git?.hasProject) {
+        try {
+          existing = await this.o.git.hasProject(companyId)
+        } catch {
+          existing = false
+        }
+        if (kind === 'optimize' && !existing) {
+          throw new ServiceError(
+            409,
+            'OPTIMIZE_NEEDS_PROJECT',
+            '優化案件要有現成的專案：這家公司的工作區還沒有專案（先開一般案件把東西做出來，或開公司時從 GitHub 匯入）',
+          )
+        }
+      }
       const time = this.iso()
       const mode = this.o.settings.mode
       const c: FlowCase = {
         schemaVersion: 1,
         id: this.newCaseId(),
         companyId,
-        title: req.title ?? req.idea.slice(0, 40),
-        idea: req.idea,
+        title: req.title ?? idea.slice(0, 40),
+        idea,
         status: 'active',
         flowId: entry.id,
         needsUi: false,
@@ -501,6 +540,14 @@ export class FlowEngine {
         mismatches: [],
         holisticPasses: [],
         acceptanceRounds: [],
+        kind,
+        goals:
+          kind === 'optimize'
+            ? { text: goalText || idea, scopes: [...new Set(req.goals?.scopes ?? [])] }
+            : null,
+        existingProject: existing,
+        baseline: null,
+        pullRequest: null,
         nextSeq: 1,
         createdAt: time,
         updatedAt: time,
@@ -508,16 +555,27 @@ export class FlowEngine {
       }
       this.cases.set(c.id, c)
       const ownerName = this.deptName(cfg, targets[0]!.department)
-      this.note(c, 'case.created', `使用者提出想法：「${c.title}」，交給「${ownerName}」開案`)
+      this.note(
+        c,
+        'case.created',
+        kind === 'optimize'
+          ? `使用者開了優化案件：「${c.title}」，交給「${ownerName}」開案`
+          : `使用者提出想法：「${c.title}」，交給「${ownerName}」開案`,
+      )
       for (const t of targets) {
         const h = this.addHandoff(c, {
           kind: 'handoff',
           from: USER,
           to: this.nodeParty(t),
-          done: `使用者提出的想法或工作：${req.idea}`,
+          done:
+            kind === 'optimize'
+              ? `使用者開的優化案件（不是做新功能）。優化目標：${c.goals?.text ?? idea}${c.goals && c.goals.scopes.length > 0 ? `；範圍：${c.goals.scopes.map((x) => OPTIMIZE_GOAL_SCOPE_NAMES[x]).join('、')}` : ''}`
+              : `使用者提出的想法或工作：${idea}`,
         })
         this.createStep(c, { kind: 'main', flowId: entry.id, node: t, inputHandoffIds: [h.id] })
       }
+      // #101 接手現有專案：開發開始前先在 main 上跑一次基準
+      if (existing) await this.startBaseline(c, cfg)
       return c
     })
   }
@@ -883,6 +941,11 @@ export class FlowEngine {
           r.status = 'cancelled'
           r.finishedAt = this.iso()
         }
+      }
+      if (c.baseline?.status === 'running') {
+        c.baseline.status = 'skipped'
+        c.baseline.note = '案件取消'
+        c.baseline.finishedAt = this.iso()
       }
       c.status = 'cancelled'
       c.closedAt = this.iso()
@@ -1392,6 +1455,16 @@ export class FlowEngine {
     run: AgentRun | null,
     reason: string,
   ): void {
+    // #101 基準跑不出結果：不找使用者，案件照常繼續（沒有基準可以比）
+    if (step.kind === 'baseline' && isOpen(c)) {
+      step.status = 'cancelled'
+      step.updatedAt = this.iso()
+      this.finishBaselineWithout(c, 'failed', `基準沒有跑出結果：${reason}`, {
+        stepId: step.id,
+        runId: run?.id ?? null,
+      })
+      return
+    }
     step.status = 'held'
     step.updatedAt = this.iso()
     // 已結案／取消的案件不再開問題（#70：結案後還在跑的文件副本被取消，曾經在已結案的案件開出「要不要重做」）
@@ -1471,6 +1544,8 @@ export class FlowEngine {
         )
       }
     }
+    // #101 平台照這個案件真的基準（或沒有基準）再檢查一次測試結果；優化案件的需求文件要有可以量的目標
+    if (this.rejectForCaseRules(c, cfg, step, run, d)) return
     // 排程：檢查前先看公司工作區現在有沒有專案（要不要專案骨架）
     if (d.formatId === 'schedule') await this.refreshScaffoldNeeded(c)
     // 解合併衝突的工程師交出來了：合併要真的結束（沒有沒解的檔案、沒有衝突標記、commit 了）
@@ -2250,8 +2325,8 @@ export class FlowEngine {
     workdir: string | null,
   ): string[] {
     if (workdir) return []
-    // #94：整體驗收在主線工作樹做，驗證的人只能寫 verification/
-    if (s.kind === 'acceptance') return [...ACCEPTANCE_WRITE_GLOBS]
+    // #94：整體驗收在主線工作樹做，驗證的人只能寫 verification/（#101 基準也一樣）
+    if (s.kind === 'acceptance' || s.kind === 'baseline') return [...ACCEPTANCE_WRITE_GLOBS]
     return [...(this.toolProfileOf(cfg, dept, agent)?.writePaths ?? [])]
   }
 
@@ -2694,6 +2769,7 @@ export class FlowEngine {
       }
     }
     if (step.kind === 'acceptance') return this.onAcceptanceReport(c, cfg, step, run, d)
+    if (step.kind === 'baseline') return this.onBaselineReport(c, cfg, step, run, d)
     if (step.kind === 'request') return this.onReply(c, cfg, step, run, d)
     if (step.kind === 'change-draft') return this.onChangeDraft(c, cfg, step, run, d)
     if (step.kind === 'change-impact') return this.onChangeImpact(c, cfg, step, run, d)
@@ -4338,6 +4414,7 @@ export class FlowEngine {
         ...checkDeliverableDetails(d).map((i) => i.message),
         ...checkScheduleRoles(d.workItems, knownWorkRoles(cfg.departments)),
         ...this.scheduleGapProblems(c, cfg, d),
+        ...this.optimizeScheduleProblems(c, cfg, d),
       ]
       if (problems.length > 0) {
         const reason = `平台檢查排程不合格：${problems.join('；')}`
@@ -4422,12 +4499,22 @@ export class FlowEngine {
       } else if (t.type === 'end') {
         // #94：完成報告附上整體驗收的結果（無法驗證的項目列給使用者）
         const acc = t.next ? null : this.acceptanceSummary(c)
+        // #101：完成報告附基準的結果、優化案件附優化前後對照表
+        const extra = t.next ? [] : this.reportExtraSections(c)
         const h = this.addHandoff(c, {
           kind: 'handoff',
           from,
           to: { ...USER, nodeId: t.id },
           ...this.fromDeliverable(d),
-          ...(acc ? { sections: [...d.sections, { title: '整體驗收', body: acc }] } : {}),
+          ...(acc || extra.length > 0
+            ? {
+                sections: [
+                  ...d.sections,
+                  ...(acc ? [{ title: '整體驗收', body: acc }] : []),
+                  ...extra,
+                ],
+              }
+            : {}),
           runId: run.id,
           attachments: [this.runAttachment(run)],
         })
@@ -4765,6 +4852,7 @@ export class FlowEngine {
               ? `風險：${arch.risks.map((r) => `${r.risk} → ${r.mitigation}`).join('；')}`
               : null,
             `需要畫面：${arch.needsUi ? '要' : '不用'}`,
+            ...this.gateBaselineLines(c),
           ]
             .filter((x): x is string => x !== null)
             .join('\n')
@@ -4776,6 +4864,9 @@ export class FlowEngine {
       reminderCount: 0,
     }
     c.gates.push(gate)
+    if (c.baseline?.status === 'done' && c.baseline.notVerifiable.length > 0) {
+      c.baseline.notifiedUser = true
+    }
     if (cfg.company.settings[gateNode.settingKey] === false) {
       // 公司設定不用確認：自動採用建議方案（架構文件沒附方案就直接核准）
       const rec = d.options.find((o) => o.recommended) ?? d.options[0]
@@ -5176,8 +5267,14 @@ export class FlowEngine {
 
   /** 優化工作項目的預算還剩幾個 */
   private optimizationBudgetLeft(c: FlowCase): number {
-    const max = this.o.settings.maxOptimizationItems ?? DEFAULT_MAX_OPTIMIZATION_ITEMS
-    return Math.max(0, max - this.optimizationItems(c).length)
+    return Math.max(0, this.optimizationCap(c) - this.optimizationItems(c).length)
+  }
+
+  /** 這個案件最多幾個優化工作項目：一般案件 3 個；優化案件（整個案件都是優化）預設 8 個 */
+  private optimizationCap(c: FlowCase): number {
+    return c.kind === 'optimize'
+      ? (this.o.settings.optimizeCaseMaxItems ?? DEFAULT_OPTIMIZE_CASE_MAX_ITEMS)
+      : (this.o.settings.maxOptimizationItems ?? DEFAULT_MAX_OPTIMIZATION_ITEMS)
   }
 
   /**
@@ -5212,7 +5309,7 @@ export class FlowEngine {
       return null
     }
     if (this.optimizationBudgetLeft(c) <= 0) {
-      const max = this.o.settings.maxOptimizationItems ?? DEFAULT_MAX_OPTIMIZATION_ITEMS
+      const max = this.optimizationCap(c)
       this.note(
         c,
         'optimization.budget-exhausted',
@@ -5521,6 +5618,15 @@ export class FlowEngine {
     if (!groupItems.some((w) => w.status === 'done')) return
     c.holisticPasses.push(group)
     if (!this.optimizerAvailable(cfg)) return
+    // #101 優化案件：整個案件都是優化，不另外排整體優化
+    if (c.kind === 'optimize') {
+      this.note(
+        c,
+        'optimization.holistic-skipped',
+        '這是優化案件（整個案件都是優化），不另外排整體優化',
+      )
+      return
+    }
     const devRoles = new Set(
       (findDepartment(cfg.departments, this.devDepartmentId(cfg, c)) ?? { agents: [] }).agents
         .flatMap((a) => a.workRoles ?? [])
@@ -5534,6 +5640,16 @@ export class FlowEngine {
         c,
         'optimization.holistic-skipped',
         `「必要」的工作項目都合併了；開發工作項目只有 ${devItems.length} 個（少於 ${HOLISTIC_MIN_DEV_ITEMS} 個的小案件），不排整體優化`,
+      )
+      return
+    }
+    // #101：需求文件與架構文件都沒有寫可以量的目標 → 不排（沒有目標的整體優化換不到什麼）
+    const targets = this.measurableTargets(c)
+    if (targets.length === 0) {
+      this.note(
+        c,
+        'optimization.holistic-skipped',
+        '「必要」的工作項目都合併了；需求文件與架構文件都沒有寫可以量的目標（效能、大小、品質的數字），不排整體優化',
       )
       return
     }
@@ -5782,7 +5898,7 @@ export class FlowEngine {
     const roles = new Set(this.fixRoles(cfg, c))
     const problems = details
       ? [
-          ...checkDeliverableDetails(d).map((i) => i.message),
+          ...checkDeliverableDetails(d, { baseline: this.baselineCtx(c) }).map((i) => i.message),
           ...checkAcceptanceCoverage(details, round.criteria, roles),
         ]
       : [
@@ -5812,11 +5928,28 @@ export class FlowEngine {
     })
     const me = round.verifiers.find((v) => v.agentId === step.agentId && v.handoffId === null)
     if (me) me.handoffId = h.id
+    // #101：沒過的測試都是基準就失敗的（或基準時測試就跑不起來）→ 不算這個案件造成的
+    const testsOk = testsAcceptable(details.fullTest, this.baselineCtx(c))
+    const knownOnly = testsOk && !details.fullTest.passed
+    if (knownOnly) {
+      this.note(
+        c,
+        'baseline.known-failures',
+        c.baseline?.testsRunnable === false
+          ? '整體驗收：完整測試沒過，但基準時測試就跑不起來，不算這個案件造成的（列在無法驗證）'
+          : `整體驗收：完整測試有 ${details.fullTest.failingTests.length} 個沒過，都是基準就已經失敗的，不算這個案件造成的：${details.fullTest.failingTests.slice(0, 20).join('、')}`,
+        { stepId: step.id, runId: run.id },
+      )
+    }
     round.fullTests.push({
       agentId: step.agentId ?? '',
       command: details.fullTest.command,
-      passed: details.fullTest.passed && (details.build?.passed ?? true),
-      summary: [details.fullTest.summary, details.build ? `建置：${details.build.summary}` : '']
+      passed: testsOk && (details.build?.passed ?? true),
+      summary: [
+        details.fullTest.summary,
+        knownOnly ? '沒過的都是基準就已經失敗的（不算這個案件造成的）' : '',
+        details.build ? `建置：${details.build.summary}` : '',
+      ]
         .filter((x) => x !== '')
         .join('；'),
     })
@@ -5841,12 +5974,20 @@ export class FlowEngine {
       } else cur.by.push(...mine.by)
     }
     // 完整測試沒過、又沒有哪一項不過：記成一個「完整測試」的不過項目，交給報告寫的角色
-    if (!details.fullTest.passed && !details.criteria.some((x) => x.result === 'fail')) {
+    if (!testsOk && !details.criteria.some((x) => x.result === 'fail')) {
       round.results.push({
         id: `full-test-${round.results.length + 1}`,
         text: `完整測試要全過（${details.fullTest.command}）`,
         result: 'fail',
-        evidence: details.fullTest.summary || '完整測試沒過',
+        evidence:
+          [
+            details.fullTest.summary,
+            this.baselineCtx(c)
+              ? `基準沒有、現在沒過的測試：${newFailures(details.fullTest.failingTests, this.baselineCtx(c)!).slice(0, 20).join('、')}`
+              : '',
+          ]
+            .filter((x) => x !== '')
+            .join('；') || '完整測試沒過',
         howVerified: `在 main 執行 ${details.fullTest.command}`,
         fixRole: details.fullTest.fixRole,
         fixHint: '修到完整測試全過',
@@ -5857,7 +5998,7 @@ export class FlowEngine {
     this.note(
       c,
       'acceptance.report',
-      `「${who}」交出整體驗收報告：${details.criteria.filter((x) => x.result === 'pass').length} 項通過、${details.criteria.filter((x) => x.result === 'fail').length} 項不過、${details.criteria.filter((x) => x.result === 'not-verifiable').length} 項無法驗證；完整測試${details.fullTest.passed ? '通過' : '沒過'}`,
+      `「${who}」交出整體驗收報告：${details.criteria.filter((x) => x.result === 'pass').length} 項通過、${details.criteria.filter((x) => x.result === 'fail').length} 項不過、${details.criteria.filter((x) => x.result === 'not-verifiable').length} 項無法驗證；完整測試${details.fullTest.passed ? '通過' : knownOnly ? '沒過（都是基準就失敗的）' : '沒過'}`,
       { stepId: step.id, runId: run.id, handoffId: h.id },
     )
     if (this.nextAcceptanceStep(c, cfg, flow, node, round, [])) return
@@ -6168,6 +6309,559 @@ export class FlowEngine {
     return r ? describeAcceptance(r).slice(0, 8000) : null
   }
 
+  /* ───────── #101 接手現有專案：基準、現有專案的規則、優化案件 ───────── */
+
+  /** 平台檢查交付用的基準：跑完了才有；沒有基準回 null（測試沒過就是沒過） */
+  private baselineCtx(c: FlowCase): BaselineContext | null {
+    const b = c.baseline
+    return b && b.status === 'done'
+      ? { testsRunnable: b.testsRunnable, failingTests: b.failingTests }
+      : null
+  }
+
+  /** 誰跑基準：整體驗收節點指定的人（測試工程師）；沒有那個節點就找會驗證、不用畫面的 agent */
+  private baselineVerifier(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+  ): { departmentId: string; agentId: string } | null {
+    for (const flow of cfg.flows.flows) {
+      for (const n of flow.nodes) {
+        if (n.type !== 'department' || !n.acceptance) continue
+        const v = this.acceptanceVerifiers({ ...c, needsUi: false }, cfg, n)[0]
+        if (v) return v
+      }
+    }
+    for (const d of cfg.departments.departments) {
+      const a = d.agents.find((x) => !x.requiresUi && (x.verifiesRoles ?? []).length > 0)
+      if (a) return { departmentId: d.id, agentId: a.id }
+    }
+    return null
+  }
+
+  /** 開案時工作區已經有專案：排一次基準（測試工程師在主線工作樹跑專案既有的安裝、測試、建置、檢查） */
+  private async startBaseline(c: FlowCase, cfg: FlowCompanyConfig): Promise<void> {
+    const who = this.baselineVerifier(c, cfg)
+    let commit: string | null = null
+    try {
+      commit = (await this.o.git?.captureState?.(c.companyId, null))?.head ?? null
+    } catch {
+      commit = null
+    }
+    c.baseline = {
+      status: 'running',
+      commit,
+      stepId: null,
+      handoffId: null,
+      commands: [],
+      testsRunnable: false,
+      failingTests: [],
+      notVerifiable: [],
+      stack: '',
+      note: '',
+      notifiedUser: false,
+      startedAt: this.iso(),
+      finishedAt: null,
+    }
+    if (!who) {
+      this.finishBaselineWithout(c, 'skipped', '公司裡沒有可以跑基準的驗證 agent')
+      return
+    }
+    const h = this.addHandoff(c, {
+      kind: 'notify',
+      from: PLATFORM,
+      to: this.deptParty(who.departmentId, who.agentId, null),
+      done: '基準：公司工作區已經有專案。開發開始前請在 main 上跑專案既有的安裝、測試、建置、檢查，交出基準報告',
+      notes:
+        '之後的驗證與整體驗收都拿這份基準來比：基準就失敗的測試不算在這個案件上，新的失敗才算。所以失敗的測試名稱要寫完整',
+    })
+    const step = this.createStep(c, {
+      kind: 'baseline',
+      flowId: null,
+      nodeId: null,
+      departmentId: who.departmentId,
+      agentId: who.agentId,
+      workItemId: null,
+      inputHandoffIds: [h.id],
+    })
+    c.baseline.stepId = step.id
+    this.note(
+      c,
+      'baseline.started',
+      `公司工作區已經有專案（接手現有專案）：先由「${this.agentName(cfg, who.departmentId, who.agentId)}」在 main${commit ? `（${commit.slice(0, 7)}）` : ''} 跑一次基準；架構師與所有工作項目等基準跑完才開始`,
+      { stepId: step.id, handoffId: h.id },
+    )
+  }
+
+  /** 基準沒有跑、或跑不出結果：記下來，案件照常繼續（沒有基準可以比） */
+  private finishBaselineWithout(
+    c: FlowCase,
+    status: 'skipped' | 'failed',
+    reason: string,
+    refs: { stepId?: string | null; runId?: string | null } = {},
+  ): void {
+    if (!c.baseline) return
+    c.baseline.status = status
+    c.baseline.note = reason.slice(0, 4000)
+    c.baseline.finishedAt = this.iso()
+    this.note(
+      c,
+      status === 'skipped' ? 'baseline.skipped' : 'baseline.failed',
+      `${reason}。案件照常繼續，但沒有基準可以比：之後測試沒過都算在這個案件上`,
+      refs,
+    )
+  }
+
+  /** 測試工程師交出基準報告：平台檢查格式、記在案件上；有無法驗證的東西就告訴使用者 */
+  private onBaselineReport(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): void {
+    step.status = 'done'
+    if (!c.baseline || c.baseline.status !== 'running') return
+    const who = this.agentName(cfg, step.departmentId, step.agentId ?? '')
+    const details =
+      d.formatId === BASELINE_FORMAT && d.decision === 'pass'
+        ? parseDetails('baseline-report', d.details)
+        : null
+    const problems = details
+      ? checkDeliverableDetails(d).map((i) => i.message)
+      : [
+          d.decision !== 'pass'
+            ? `基準只是記錄現況，不能退件或跳過：專案跑不起來也要交 pass，把跑不起來的原因寫在 commands 與 notVerifiable（你交的是 ${d.decision}：${d.rejectReason ?? d.done}）`
+            : d.formatId === BASELINE_FORMAT
+              ? '基準報告的 details 格式不對（要有 reportPath、commands）'
+              : `基準要交「${BASELINE_FORMAT}」格式，收到的是「${d.formatId}」`,
+        ]
+    if (problems.length > 0 || !details) {
+      const reason = `平台檢查基準報告不合格：${problems.join('；')}`
+      const h = this.addHandoff(c, {
+        kind: 'reject',
+        from: PLATFORM,
+        to: this.stepParty(step),
+        decision: 'reject',
+        done: '平台檢查基準報告：不合格，請重交（已經跑過的不用重跑，補上缺的、改掉不對的）',
+        rejectReason: reason,
+        runId: run.id,
+        attachments: [this.runAttachment(run)],
+      })
+      const tries = c.steps.filter((s) => s.kind === 'baseline').length
+      if (tries > BASELINE_MAX_RETRIES) {
+        this.finishBaselineWithout(c, 'failed', `基準報告 ${tries} 次都不合格（${reason}）`, {
+          stepId: step.id,
+          runId: run.id,
+        })
+        return
+      }
+      const again = this.createStep(c, {
+        kind: 'baseline',
+        flowId: null,
+        nodeId: null,
+        departmentId: step.departmentId,
+        agentId: step.agentId,
+        workItemId: null,
+        inputHandoffIds: [...step.inputHandoffIds.filter((id) => id !== h.id), h.id],
+      })
+      c.baseline.stepId = again.id
+      this.note(c, 'baseline.report-rejected', `「${who}」的基準報告不合格，平台請它重交：${reason}`, {
+        stepId: step.id,
+        runId: run.id,
+        handoffId: h.id,
+      })
+      return
+    }
+    const sum = summarizeBaseline(details)
+    const h = this.addHandoff(c, {
+      kind: 'handoff',
+      from: this.stepParty(step),
+      to: PLATFORM,
+      ...this.fromDeliverable(d),
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    Object.assign(c.baseline, {
+      status: 'done',
+      handoffId: h.id,
+      stepId: step.id,
+      commands: details.commands,
+      testsRunnable: sum.testsRunnable,
+      failingTests: sum.failingTests,
+      notVerifiable: sum.notVerifiable,
+      stack: details.stack,
+      finishedAt: this.iso(),
+    })
+    this.copyToDocs(c, cfg, h)
+    this.note(
+      c,
+      'baseline.done',
+      `「${who}」跑完基準：${details.commands.map((x) => `${x.kind} ${x.result}`).join('、')}；基準就失敗的測試 ${sum.failingTests.length} 個（不算在這個案件上）${sum.testsRunnable ? '' : '；測試在這個環境跑不起來'}${sum.notVerifiable.length > 0 ? `；無法驗證 ${sum.notVerifiable.length} 項` : ''}`,
+      { stepId: step.id, runId: run.id, handoffId: h.id },
+    )
+    // 沒辦法驗證的東西要讓使用者知道：架構核准關卡還沒開就寫在那裡；已經開著就補上；都過了就另外通知一次
+    if (sum.notVerifiable.length > 0) {
+      const openGate = c.gates.find(
+        (g) => g.status === 'open' && (g.kind === 'architecture' || g.kind === 'plan'),
+      )
+      const decided = c.gates.some(
+        (g) => (g.kind === 'architecture' || g.kind === 'plan') && g.status === 'approved',
+      )
+      if (openGate) {
+        openGate.detail = [openGate.detail ?? '', ...this.gateBaselineLines(c)]
+          .filter((x) => x !== '')
+          .join('\n')
+          .slice(0, 8000)
+        c.baseline.notifiedUser = true
+      } else if (decided) {
+        const n = this.addHandoff(c, {
+          kind: 'notify',
+          from: this.ownerParty(cfg),
+          to: USER,
+          done: `基準跑完了，有 ${sum.notVerifiable.length} 項在這個環境沒辦法驗證，這個案件只能驗證跑得起來的部分`,
+          notes: sum.notVerifiable.map((x) => `- ${x}`).join('\n'),
+        })
+        c.baseline.notifiedUser = true
+        this.note(
+          c,
+          'baseline.not-verifiable',
+          `通知使用者：有 ${sum.notVerifiable.length} 項在這個環境沒辦法驗證（${sum.notVerifiable.slice(0, 5).join('；')}）`,
+          { handoffId: n.id },
+        )
+      }
+    }
+  }
+
+  /** 架構核准關卡給使用者看的基準（跑完了才有） */
+  private gateBaselineLines(c: FlowCase): string[] {
+    const b = c.baseline
+    const out: string[] = []
+    if (c.kind === 'optimize' && c.goals) {
+      out.push(
+        `案件種類：優化案件（目標：${c.goals.text.slice(0, 500)}${c.goals.scopes.length > 0 ? `；範圍：${c.goals.scopes.map((x) => OPTIMIZE_GOAL_SCOPE_NAMES[x]).join('、')}` : ''}）`,
+      )
+    }
+    if (!b) return out
+    if (b.status === 'done') {
+      out.push('基準（開工前在原本的程式上跑的結果）：', describeBaseline(b))
+      if (b.notVerifiable.length > 0) {
+        out.push(
+          '注意：上面「沒辦法驗證」的部分這個案件驗不到，要你自己確認；其他的照常驗證。',
+        )
+      }
+    } else if (b.status === 'failed' || b.status === 'skipped') {
+      out.push(`基準沒有結果（${b.note}）：之後測試沒過都會算在這個案件上。`)
+    }
+    return out
+  }
+
+  /** 完成報告附的段落：基準、優化前後對照表 */
+  private reportExtraSections(c: FlowCase): Array<{ title: string; body: string }> {
+    const out: Array<{ title: string; body: string }> = []
+    if (c.baseline?.status === 'done') {
+      out.push({ title: '基準（開工前）', body: describeBaseline(c.baseline).slice(0, 8000) })
+    }
+    const table = this.optimizationTable(c)
+    if (table) out.push({ title: '優化前後', body: table })
+    return out
+  }
+
+  /** 已經合併的優化工作項目的優化前後對照表（markdown 表格）；沒有數據回 null */
+  private optimizationTable(c: FlowCase): string | null {
+    const rows: string[] = []
+    for (const w of c.workItems) {
+      if (w.role !== OPTIMIZATION_ROLE || w.status !== 'done' || !w.optimization) continue
+      for (const m of w.optimization.metrics) {
+        const diff = m.after - m.before
+        const pct = m.before !== 0 ? `${diff > 0 ? '+' : ''}${((diff / m.before) * 100).toFixed(1)}%` : '—'
+        rows.push(
+          `| ${w.id} | ${m.name.replace(/\|/g, '／')} | ${m.before} ${m.unit} | ${m.after} ${m.unit} | ${pct} | ${m.betterWhen === 'lower' ? '越小越好' : '越大越好'} |`,
+        )
+      }
+    }
+    if (rows.length === 0) return null
+    return [
+      '| 工作項目 | 量什麼 | 優化前 | 優化後 | 變化 | 方向 |',
+      '| --- | --- | --- | --- | --- | --- |',
+      ...rows,
+    ]
+      .join('\n')
+      .slice(0, 8000)
+  }
+
+  /** 需求文件與架構文件寫的「可以量的目標」（整體優化要不要排看這個） */
+  private measurableTargets(c: FlowCase): string[] {
+    const cur = this.currentVersion(c)
+    const rh = cur ? c.handoffs.find((x) => x.id === cur.handoffId) : undefined
+    const req = rh ? parseDetails('requirements-doc', rh.details) : null
+    const ah = c.handoffs.find((h) => h.id === c.approvedPlanHandoffId)
+    const arch = ah ? parseDetails('architecture-doc', ah.details) : null
+    return [
+      ...(req?.measurableTargets ?? []),
+      ...(arch?.nonFunctional ?? []).map((x) => `${x.target}（${x.measure}）`),
+    ]
+  }
+
+  /** 優化案件的排程：以優化（與補測試）為主、優化工作項目不超過上限、會改變行為的要寫明 */
+  private optimizeScheduleProblems(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    d: Pick<Deliverable, 'workItems'>,
+  ): string[] {
+    if (c.kind !== 'optimize') return []
+    const out: string[] = []
+    const opt = d.workItems.filter((w) => w.role === OPTIMIZATION_ROLE)
+    const tests = d.workItems.filter((w) => w.role === 'test')
+    if (opt.length + tests.length === 0) {
+      out.push(
+        '這是優化案件：排程至少要有一個 role 是 optimization 的工作項目（目標是補測試時可以是 test）',
+      )
+    }
+    const cap = this.optimizationCap(c)
+    if (opt.length > cap) {
+      out.push(`優化工作項目有 ${opt.length} 個，超過這個案件的上限 ${cap} 個：合併相近的、或只留最重要的`)
+    }
+    const devRoles = new Set(this.fixRoles(cfg, c))
+    for (const w of d.workItems) {
+      if (!w.role || !devRoles.has(w.role)) continue
+      if ((w.behaviourChange ?? '').trim() === '') {
+        out.push(
+          `工作項目「${w.title}」的角色是 ${w.role}：優化案件裡不改變行為的工作要交給 optimization（或 test）；真的會改變行為才用 ${w.role}，而且要在 behaviourChange 寫清楚改了什麼`,
+        )
+      }
+    }
+    return out
+  }
+
+  /**
+   * 平台照這個案件的規則再檢查一次交付（runner 不知道案件的基準與種類）：
+   * 驗證報告、優化報告的測試結果跟基準比；優化案件的需求文件要有可以量的目標、最多問一題。
+   * 不合格就帶著原因請同一個人重交（跟交付格式不對一樣：自動一次，再不對才找使用者）。回 true = 已經處理
+   */
+  private rejectForCaseRules(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): boolean {
+    if (step.kind !== 'main' || !isOpen(c)) return false
+    const problems: string[] = []
+    if (
+      step.workItemId &&
+      d.decision !== 'question' &&
+      (d.formatId === 'verification-report' || d.formatId === 'optimization-report')
+    ) {
+      problems.push(
+        ...checkDeliverableDetails(d, { baseline: this.baselineCtx(c) }).map((i) => i.message),
+      )
+    }
+    if (c.kind === 'optimize' && d.formatId === 'requirements-doc') {
+      const dept = findDepartment(cfg.departments, step.departmentId)
+      const r = d.decision === 'pass' ? parseDetails('requirements-doc', d.details) : null
+      if (r && r.measurableTargets.length === 0) {
+        problems.push(
+          '這是優化案件：需求文件要把使用者的目標變成可以量的目標，寫在 details.measurableTargets（量什麼、目標數字或「比基準好多少」、怎麼量），而且每一項都要在 acceptance 裡有對應的驗收條件',
+        )
+      }
+      const asked = c.questions.filter(
+        (q) => q.kind === 'agent' && q.askedBy.departmentId === step.departmentId,
+      ).length
+      if (d.decision === 'question' && asked >= 1 && dept?.permissions.maintainsRequirements) {
+        problems.push(
+          '優化案件最多問使用者一題，你已經問過了：其他不確定的自己選保守的做法（不改變行為、範圍小的那一個），寫在 details.chosenForUser，然後交出需求文件',
+        )
+      }
+    }
+    if (problems.length === 0) {
+      // 沒過的測試都是基準就失敗的：記一筆，讓人看得出為什麼測試沒全過還放行
+      const ctx = this.baselineCtx(c)
+      const v =
+        d.formatId === 'verification-report' ? parseDetails('verification-report', d.details) : null
+      if (ctx && v && d.decision === 'pass' && !v.automatedTests.passed) {
+        this.note(
+          c,
+          'baseline.known-failures',
+          ctx.testsRunnable
+            ? `${this.itemLabel(c, step.workItemId)}驗證通過：${v.automatedTests.failingTests.length} 個沒過的測試都是基準就已經失敗的，不算這個工作項目造成的`
+            : `${this.itemLabel(c, step.workItemId)}驗證通過：基準時測試就跑不起來，測試結果不算在這個工作項目上`,
+          { stepId: step.id, runId: run.id },
+        )
+      }
+      return false
+    }
+    const reason = `平台照案件的規則檢查這份交付，不合格：${problems.join('；')}`
+    if (step.formatRetries >= 1) {
+      this.onFailure(c, cfg, step, run, reason)
+      return true
+    }
+    step.formatRetries += 1
+    const h = this.addHandoff(c, {
+      kind: 'reject',
+      from: PLATFORM,
+      to: this.stepParty(step),
+      decision: 'reject',
+      done: '平台檢查你上一次的交付，不合格；請照原因修正後重新交出（已經做好的工作不用重做）',
+      rejectReason: reason.slice(0, 4000),
+      workItemId: step.workItemId,
+      runId: run.id,
+      attachments: [this.runAttachment(run)],
+    })
+    step.inputHandoffIds.push(h.id)
+    step.status = 'pending'
+    step.updatedAt = this.iso()
+    this.note(
+      c,
+      'step.case-rule-retry',
+      `「${this.deptName(cfg, step.departmentId)}」的交付不合這個案件的規則，平台請它重交一次：${reason.slice(0, 300)}`,
+      { stepId: step.id, runId: run.id, handoffId: h.id },
+    )
+    return true
+  }
+
+  /** 工作內容裡跟「現有專案」「優化案件」「基準」有關的段落 */
+  private caseKindSections(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    dept: DepartmentConfig,
+    s: FlowStep,
+    formatId: string,
+  ): string[] {
+    const out: string[] = []
+    const ws = this.o.git?.pathOf(null) ?? '/workspace'
+    if (s.kind === 'baseline') {
+      return [
+        [
+          '## 基準（接手現有專案）',
+          `- 你的工作目錄是主線工作樹 \`${ws}\`（main）。**不要改程式、不要修測試、不要 commit、不要切分支**；只能寫 \`verification/\` 底下（報告寫在 \`verification/baseline.md\`，\`details.reportPath\` 寫這個路徑）。`,
+          '- 先看專案怎麼裝、怎麼跑：`package.json` 的 scripts、鎖定檔（有 `package-lock.json` 用 `npm ci`）、README、CI 設定檔。**照專案原本的指令**，不要自己發明、不要升級套件。',
+          '- 依序跑：安裝 → 測試 → 建置（有的話）→ 程式檢查 lint／typecheck（有的話）。每個指令在 `details.commands` 寫一筆：`kind`（install／test／build／lint／other）、實際的 `command`、`result`（pass／fail／not-runnable／not-present）、`durationSeconds`、`summary`。install 與 test 一定要有一筆（專案沒有就寫 not-present）。',
+          '- 測試有失敗：`result` 寫 fail，**把每個失敗的測試名稱完整寫在那一筆的 `failingTests`**（測試檔＋測試名稱，照測試工具印出來的寫）。之後平台用這份清單分辨「原本就失敗」與「這個案件弄壞的」，寫漏了、寫錯了，別人會被冤枉或壞掉的測試會被放過。',
+          '- 這個環境跑不起來（要 Python、要資料庫伺服器、要私有套件庫的帳號、要別的作業系統…）：`result` 寫 not-runnable、`summary` 寫缺什麼，並在 `details.notVerifiable` 寫清楚哪些東西因此沒辦法驗證。**不要為了讓它跑起來去改專案或裝大型的東西**；能跑的部分照常跑。',
+          '- `details.stack` 用一句話寫專案用什麼（語言、框架、測試工具）。',
+          '- 基準只是記錄現況：不管結果好壞 `decision` 都是 pass。失敗的測試、跑不起來的東西不用你修。',
+        ].join('\n'),
+      ]
+    }
+    if (s.kind !== 'main' && s.kind !== 'acceptance' && s.kind !== 'copy') return out
+    const onItem = s.kind === 'main' && !!s.workItemId
+    const canMerge = dept.permissions.canMerge
+    if (c.kind === 'optimize' && c.goals) {
+      const goal = `優化目標：${c.goals.text}${c.goals.scopes.length > 0 ? `\n範圍：${c.goals.scopes.map((x) => OPTIMIZE_GOAL_SCOPE_NAMES[x]).join('、')}` : ''}`
+      const lines = [`## 這是${CASE_KIND_NAMES[c.kind]}案件（不是做新功能）`, goal]
+      if (formatId === 'requirements-doc') {
+        lines.push(
+          '- 把目標變成**可以量的驗收條件**：量什麼、目標數字（或「比基準好多少」）、怎麼量；同時寫在 `details.measurableTargets`（平台會檢查，沒有會退回）。',
+          '- 一定要有一項驗收條件是「既有的測試結果不能比基準差」（基準就失敗的不算）。',
+          '- **最多問使用者一題**（真的會影響方向的那一題）；其他不確定的自己選保守的做法（不改變行為、範圍小的），寫在 `details.chosenForUser`。',
+          '- `outOfScope` 寫明：不加新功能、不改變對外行為（除非目標本身就是要改）。',
+        )
+      } else if (formatId === 'architecture-doc') {
+        lines.push(
+          '- 架構文件寫的是**現況分析＋優化計畫**：現在的結構與慢／亂／重的地方在哪（熱點，附你怎麼看出來的）、每個熱點打算怎麼改、**怎麼量**（寫在 `details.nonFunctional`：目標與量法）、不動哪些地方。',
+          '- 不要重新設計整個系統；模組與介面照現有的寫（`modules`、`interfaces` 寫現況），只標出要動的。',
+        )
+      } else if (formatId === 'schedule') {
+        lines.push(
+          `- 工作項目**以 \`role: optimization\` 為主**（每一項寫 \`optimization.target\`、\`scope\`）；最多 ${this.optimizationCap(c)} 個優化工作項目。目標是補測試時排 \`role: test\`。`,
+          '- `db`／`backend`／`frontend` 的工作項目**只有在會改變行為時**才排，而且要在那一項的 `behaviourChange` 寫清楚改了什麼（沒寫平台會退回）；不改變行為的一律交給 optimization。',
+          '- 每個優化工作項目的 `doneWhen` 寫量什麼、目標數字、怎麼量。',
+        )
+      } else if (onItem && canMerge) {
+        lines.push('- 優化工作項目：數據沒有改善就不合併；跟優化目標無關的改動請退回。')
+      } else if (!onItem && s.kind !== 'acceptance') {
+        const table = this.optimizationTable(c)
+        if (table) {
+          lines.push(
+            '- 完成報告與最終文件要有**優化前後對照表**（平台照優化工程師交的數據整理的，照抄，不要改數字）：',
+            table,
+          )
+        }
+      }
+      out.push(lines.join('\n'))
+    }
+    if (c.existingProject) {
+      const lines: string[] = []
+      if (formatId === 'architecture-doc' || formatId === 'plan') {
+        lines.push(
+          '## 現有專案（公司工作區已經有程式，不是從零開始）',
+          `- **先讀現有的程式**（\`${ws}\`）：目錄結構、\`package.json\` 的 scripts 與相依套件、用的框架與版本、測試怎麼寫怎麼跑、命名與排版的慣例、README 與既有文件。`,
+          '- 架構文件不要從頭設計：`overview` 先寫「**現況**」（現在怎麼分、資料怎麼流），再寫「**這次要改哪裡、不改哪裡**」（要動的模組與檔案、明確不動的部分與原因）。`modules` 寫現有的模組（標出這次會動的），新增的另外列。',
+          '- `details.commands`（install／test／build／start／port）與 `details.layout` **照專案現在的樣子抄**（下面的基準有實際跑過的指令），不要自己發明、不要換工具。',
+          '- 尊重現有的慣例：沿用現有的框架、測試工具、資料夾配置與寫法；真的要換，寫在 `techChoices` 並說明為什麼值得。',
+          '- 不要安排「順便」升級套件、重排版、搬檔案——除非那就是這次的需求。',
+        )
+      } else if (formatId === 'schedule') {
+        lines.push(
+          '## 現有專案',
+          '- 每個工作項目的 `doneWhen` 要寫出**會動到哪些現有的模組或檔案**（照架構文件「這次要改哪裡」）。',
+          '- **不要讓兩個可以同時開工的工作項目改同一個檔案**：會撞到的用 `dependsOn` 排成先後。',
+          '- 不用排專案骨架；不要排「整理程式碼」「升級套件」這種需求沒有要的工作項目。',
+        )
+      } else if (onItem && canMerge) {
+        lines.push(
+          '## 現有專案',
+          '- **跟這個工作項目無關的改動要退回**（must-fix）：重排版別的檔案、順手改名、沒有交代的套件升級、動到工作項目沒提的模組。',
+          '- 新的程式有沒有照現有的寫法與慣例（命名、錯誤處理、測試的寫法）。',
+        )
+      } else if (onItem && (formatId === 'change-note' || formatId === 'optimization-report')) {
+        lines.push(
+          '## 現有專案',
+          '- 先看你要改的檔案附近怎麼寫，**照現有的風格**（命名、縮排、匯入方式、錯誤處理、測試的寫法）。',
+          '- **只改工作項目要你改的地方**：不要重排版、不要順手整理無關的檔案（diff 會變得沒辦法審查，審查會退回）。',
+          '- **不要升級或更換套件**，除非工作單寫明要；要加新套件照部門規則。',
+          '- 專案既有的測試原本過的要繼續過；原本就失敗的（下面基準列的）不用你修，也不要為了讓它過去改測試。',
+        )
+      }
+      const b = c.baseline
+      if (b?.status === 'done') {
+        const head = lines.length > 0 ? '### 基準' : '## 基準（開工前在 main 上跑專案既有測試的結果）'
+        lines.push(head, describeBaseline(b))
+        if (formatId === 'verification-report' || s.kind === 'acceptance') {
+          lines.push(
+            b.testsRunnable
+              ? `- 跑**完整**的既有測試，跟上面的基準比。測試沒有全過時：\`passed\` 寫 false，並在 ${s.kind === 'acceptance' ? '`details.fullTest.failingTests`' : '`details.automatedTests.failingTests`'} **列出每一個沒過的測試名稱**（寫法跟基準一樣）。`
+              : '- 基準時測試在這個環境就跑不起來：照樣試一次；還是跑不起來就 `passed` 寫 false、`failingTests` 寫一筆說明原因，平台不會把它算在這個案件上（會列成無法驗證）。',
+            '- **基準就已經失敗的測試不算這個案件造成的**：沒過的都在基準的清單裡、其他都過，就交 pass（notes 寫明哪些是原本就失敗的）。',
+            '- **基準是過的、現在沒過 = 這個案件弄壞的**：一定要退件（reject），寫出是哪幾個測試。平台會照清單比對，判斷錯了會退回請你重交。',
+          )
+        } else if (formatId === 'optimization-report') {
+          lines.push(
+            '- 你交的 `details.tests`：既有測試原本過的都要過。有沒過的要列在 `details.tests.failingTests`；只有「都在基準的失敗清單裡」平台才收。',
+          )
+        }
+      } else if (b && (b.status === 'failed' || b.status === 'skipped') && lines.length > 0) {
+        lines.push(`### 基準\n沒有基準（${b.note}）：測試沒過都算在這個案件上。`)
+      }
+      if (lines.length > 0) out.push(lines.join('\n'))
+    }
+    return out
+  }
+
+  /* ───────── #100 推回 GitHub：把 PR 記在案件上 ───────── */
+
+  /** 平台把分支推上去、開了 PR：記在案件上、寫時間軸（網頁與 SSE 會更新） */
+  recordPullRequest(caseId: string, pr: CasePullRequest, message: string): Promise<FlowCase> {
+    return this.serial(async () => {
+      const c = this.getCase(caseId)
+      c.pullRequest = pr
+      this.note(c, 'pr.pushed', message)
+      this.touch(c)
+      return c
+    })
+  }
+
+  /** 平台做的事記一筆在案件時間軸（推回被擋下、失敗） */
+  noteExternal(caseId: string, type: string, message: string): Promise<FlowCase> {
+    return this.serial(async () => {
+      const c = this.getCase(caseId)
+      this.note(c, type, message)
+      this.touch(c)
+      return c
+    })
+  }
+
+
   /* ───────── 派工作 ───────── */
 
   private async dispatchPending(): Promise<void> {
@@ -6245,6 +6939,11 @@ export class FlowEngine {
     const key = keyOf(agentId)
     // 同一個 agent 一次只做一件；它還在忙就等下一次
     if (this.o.manager.hasActiveRun(key)) return
+    // #101 基準還在跑：架構師（要照基準寫現況）與所有工作項目先等它
+    if (c.baseline?.status === 'running' && s.kind === 'main') {
+      const fmt = agentFormatId(dept, dept.agents.find((a) => a.id === agentId))
+      if (s.workItemId || fmt === 'architecture-doc' || fmt === 'plan') return
+    }
     // 審查前：平台先把 main 併進工作分支（有衝突交給工程師解、main 有新的程式就重新驗證）
     if (flow && node?.type === 'department') {
       const target = this.mergeTarget(c, dept, s)
@@ -6257,10 +6956,19 @@ export class FlowEngine {
     if (workdir === false) return
     const agent = dept.agents.find((a) => a.id === agentId)!
     // #94：整體驗收不管誰做都交 acceptance-report
-    const formatId = s.kind === 'acceptance' ? ACCEPTANCE_FORMAT : agentFormatId(dept, agent)
+    const formatId =
+      s.kind === 'acceptance'
+        ? ACCEPTANCE_FORMAT
+        : s.kind === 'baseline'
+          ? BASELINE_FORMAT
+          : agentFormatId(dept, agent)
     const format =
       cfg.departments.deliverableFormats.find((f) => f.id === formatId) ??
-      (s.kind === 'acceptance' ? ACCEPTANCE_FORMAT_FALLBACK : undefined)
+      (s.kind === 'acceptance'
+        ? ACCEPTANCE_FORMAT_FALLBACK
+        : s.kind === 'baseline'
+          ? BASELINE_FORMAT_FALLBACK
+          : undefined)
     const task = this.taskText(c, cfg, s, node)
     if (formatId === 'schedule') await this.refreshScaffoldNeeded(c)
     const prompt = buildPrompt({
@@ -6280,6 +6988,7 @@ export class FlowEngine {
         ...this.commandsSection(c, s, formatId),
         ...this.acceptanceSection(c, cfg, s),
         ...this.optimizationSection(c, dept, agent, s),
+        ...this.caseKindSections(c, cfg, dept, s, formatId),
         ...this.librarySections(c, dept),
       ],
       allowedRequests: allowedRequests(cfg.departments, flow, s.nodeId),
@@ -6288,6 +6997,10 @@ export class FlowEngine {
     if (workdir) body.workdir = workdir
     if (s.kind === 'acceptance') {
       body.formatId = ACCEPTANCE_FORMAT
+      body.restrictWritePaths = [...ACCEPTANCE_WRITE_GLOBS]
+    }
+    if (s.kind === 'baseline') {
+      body.formatId = BASELINE_FORMAT
       body.restrictWritePaths = [...ACCEPTANCE_WRITE_GLOBS]
     }
     let countKey: string | null = null
@@ -6512,6 +7225,9 @@ export class FlowEngine {
       const r = c.acceptanceRounds.at(-1)
       return `整體驗收（第 ${r?.round ?? 1} 輪）：所有工作項目都合併進 main 了。在主線工作樹跑完整測試與建置，逐項檢查${r?.requirementVersion ? `需求文件 v${r.requirementVersion}` : '案件'}的 ${r?.criteria.length ?? 0} 項驗收條件（每一項都要有結果），交出整體驗收報告`
     }
+    if (s.kind === 'baseline') {
+      return '基準：這家公司接手的是現有專案。開發開始前，在主線工作樹（main）照專案自己的做法安裝，跑它既有的測試、建置、程式檢查，記下每個指令的結果、花多久、哪些測試原本就失敗、哪些東西在這個環境沒辦法驗證，交出基準報告（不要改任何程式、不要修任何測試）'
+    }
     if (s.kind === 'request') {
       const parent = c.steps.find((x) => x.id === s.parentStepId)
       const req = c.handoffs.find((h) => h.id === s.inputHandoffIds[0])?.requests[0]
@@ -6604,10 +7320,12 @@ export class FlowEngine {
     const formatId =
       s.kind === 'acceptance'
         ? ACCEPTANCE_FORMAT
-        : agentFormatId(
-            dept,
-            dept.agents.find((a) => a.id === agentId),
-          )
+        : s.kind === 'baseline'
+          ? BASELINE_FORMAT
+          : agentFormatId(
+              dept,
+              dept.agents.find((a) => a.id === agentId),
+            )
     const result: FakeResultSpec = {
       decision: rule?.decision ?? 'pass',
       departmentName: dept.name,
@@ -6661,6 +7379,29 @@ export class FlowEngine {
     }
     if (rule?.optimizationRequests) result.optimizationRequests = rule.optimizationRequests
     if (rule?.metrics) result.optimizationMetrics = rule.metrics
+    if (rule?.noTargets) result.noTargets = true
+    if (s.kind === 'baseline') {
+      result.baseline = {
+        failingTests: [...(rule?.baseline?.failingTests ?? [])],
+        notRunnable: rule?.baseline?.notRunnable ?? false,
+      }
+    }
+    // #101 這次跑測試沒過的：劇本有寫就照劇本；沒寫而基準有失敗的測試，就跟基準一樣（原本就壞的還是壞的）
+    const testFormats = ['verification-report', ACCEPTANCE_FORMAT, 'optimization-report']
+    if (testFormats.includes(formatId) && result.decision !== 'question') {
+      const ctx = this.baselineCtx(c)
+      const failing = rule?.failingTests ?? (ctx?.testsRunnable ? [...ctx.failingTests] : [])
+      if (failing.length > 0) {
+        result.failingTests = failing
+        const fresh = ctx ? newFailures(failing, ctx) : failing
+        if (fresh.length > 0 && formatId !== 'optimization-report') {
+          // 有基準沒有的失敗：像認真的驗證一樣退件（優化工程師照劇本交，由平台擋）
+          result.testsBlamed = true
+          result.decision = 'reject'
+          result.rejectReason ??= `這些測試在基準是過的、現在沒過：${fresh.join('、')}`
+        }
+      }
+    }
     if (item?.optimization) result.optimizationTarget = item.optimization.target
     if (rule?.mismatches) result.mismatches = rule.mismatches
     if (rule?.skill) result.skill = rule.skill
@@ -7325,6 +8066,7 @@ export function fakeScheduleItems(
       scaffold?: boolean | undefined
       covers?: string[] | undefined
       optimization?: WorkItemSpec['optimization']
+      behaviourChange?: string | undefined
     }>
   },
   opts: {
@@ -7398,6 +8140,7 @@ export function fakeScheduleItems(
       ? (w.covers ?? []).filter((id) => !opts.criteria || opts.criteria.includes(id))
       : [...(opts.criteria ?? [])],
     ...(w.optimization ? { optimization: w.optimization } : {}),
+    ...(w.behaviourChange ? { behaviourChange: w.behaviourChange } : {}),
   }))
 }
 

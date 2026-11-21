@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { copyFile, cp, mkdir } from 'node:fs/promises'
+import { copyFile, cp, mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   CONFIG_FILES,
@@ -26,6 +26,7 @@ import type {
 import { z } from 'zod'
 import { DockerError, MountSecurityError } from '../docker/dockerManager.ts'
 import type { DockerManager } from '../docker/dockerManager.ts'
+import type { PreparedImport, ProjectSourceService } from '../github/projectSource.ts'
 import type { CompanyStore } from './companyStore.ts'
 import { ConfigLoadError, loadCompanyConfigDir } from '../configLoader.ts'
 import { CompanyConfigUpgrader } from './companyUpgrade.ts'
@@ -52,6 +53,8 @@ export interface CompanyServiceOptions {
   bus?: { publish: (event: PlatformEvent) => unknown }
   /** 一鍵升級部門分工（#89） */
   upgrade?: CompanyUpgradeOptions
+  /** 接手現有專案（#100）：有給才能在開公司時從 GitHub 匯入 */
+  projectSource?: ProjectSourceService
 }
 
 export interface CompanyUpgradeOptions {
@@ -91,6 +94,7 @@ export class CompanyService {
   private readonly bus: CompanyServiceOptions['bus']
   private readonly upgrader: CompanyConfigUpgrader
   private readonly afterConfigChange: CompanyUpgradeOptions['afterConfigChange']
+  private readonly projectSource: ProjectSourceService | undefined
   private queue: Promise<unknown> = Promise.resolve()
 
   constructor(options: CompanyServiceOptions) {
@@ -110,6 +114,7 @@ export class CompanyService {
       now: this.now,
     })
     this.afterConfigChange = options.upgrade?.afterConfigChange
+    this.projectSource = options.projectSource
   }
 
   /** 判斷能不能升級用的資料來源（index.ts 在流程引擎建好後接上） */
@@ -167,6 +172,29 @@ export class CompanyService {
       if (await this.store.get(id)) {
         throw new ServiceError(409, 'COMPANY_EXISTS', `公司 id「${id}」已經存在`)
       }
+      // #100 從 GitHub 匯入：先在主機上把來源 clone 好（格式、允許清單、倉庫與分支在不在、大小都在這裡檢查），
+      // 這一步失敗就什麼都不建立
+      let prepared: PreparedImport | null = null
+      if (req.source) {
+        if (!this.projectSource) {
+          throw new ServiceError(409, 'GITHUB_DISABLED', '這個平台沒有開「接手現有專案」')
+        }
+        prepared = await this.projectSource.prepareImport(req.source)
+      }
+      try {
+        return await this.createRecord(req, id, prepared)
+      } finally {
+        if (prepared) await this.projectSource?.discard(prepared)
+      }
+    })
+  }
+
+  private async createRecord(
+    req: CreateCompanyRequest,
+    id: string,
+    prepared: PreparedImport | null,
+  ): Promise<CompanyRecord> {
+    {
       const all = await this.store.list()
       const tpl = this.template.company
       const usedFloors = new Set(all.map((c) => c.floor))
@@ -194,6 +222,8 @@ export class CompanyService {
           state: this.docker.enabled ? 'not-created' : 'disabled',
           lastError: null,
         },
+        source: null,
+        timeline: [],
       }
       // 這家公司自己的一份設定（之後可以各自調整部門、流程、格局）
       await mkdir(this.store.configDir(id), { recursive: true })
@@ -222,9 +252,38 @@ export class CompanyService {
         await this.docker.start(id)
         return this.initWorkspaceRepo(record)
       })
+      if (prepared && this.projectSource) {
+        try {
+          if (this.docker.enabled && record.container.state !== 'running') {
+            throw new ServiceError(
+              409,
+              'IMPORT_CONTAINER_FAILED',
+              `公司容器沒有啟動，沒辦法把匯入的專案放進去：${record.container.lastError ?? `容器狀態 ${record.container.state}`}`,
+            )
+          }
+          await this.projectSource.seedWorkspace(id, prepared)
+        } catch (err) {
+          // 匯入沒做成：這家公司不留（容器、設定、工作區都清掉），讓使用者處理好再開一次
+          if (this.docker.enabled) await this.docker.remove(id).catch(() => undefined)
+          await rm(this.store.companyDir(id), { recursive: true, force: true }).catch(
+            () => undefined,
+          )
+          throw err
+        }
+        const src = prepared.source
+        record.source = src
+        record.timeline.push({
+          at: this.now().toISOString(),
+          type: 'source.imported',
+          text: `從 GitHub 匯入 ${src.repo} 的分支 ${src.baseBranch}（${src.baseCommit.slice(0, 7)}，${src.fileCount} 個檔案、${src.commitCount} 個 commit）當成工作區的 main；工作區沒有 remote、沒有憑證`,
+          caseId: null,
+        })
+        record.updatedAt = this.now().toISOString()
+        await this.store.save(record)
+      }
       await this.emit(record, 'created')
       return record
-    })
+    }
   }
 
   act(id: string, action: CompanyAction): Promise<CompanyRecord> {

@@ -16,6 +16,7 @@ import { loadCompanyConfigDir } from './configLoader.ts'
 import { execFileRunner } from './docker/commandRunner.ts'
 import { DockerManager } from './docker/dockerManager.ts'
 import { CaseExportService } from './exports/caseExport.ts'
+import { ProjectSourceService } from './github/projectSource.ts'
 import { CaseStore } from './flow/caseStore.ts'
 import { StoreFlowDirectory } from './flow/flowDirectory.ts'
 import { FlowEngine } from './flow/flowEngine.ts'
@@ -125,11 +126,34 @@ async function main(): Promise<void> {
       persistFailed: (what, err) => alerts?.persistFailed(what, err),
     },
   })
+  // 接手現有專案（#100，docs/18）：匯入與推回都在主機上做（主機已經登入的 git／gh）；
+  // 工作區那一邊的 git 跟流程引擎一樣：公司容器裡，或沒有 Docker 而且 PAO_WORKSPACE_GIT=host 時在主機上
+  const hostGitMode = !useDocker && config.flow.workspaceGit === 'host'
+  const projectSource = new ProjectSourceService({
+    settings: config.github,
+    dataDir: config.dataDir,
+    workspaceGit: useDocker
+      ? dockerGitRunner({
+          dockerBin: config.docker.bin,
+          run: execFileRunner,
+          containerName: (id) => docker.containerName(id),
+          containerWorkspace: config.docker.containerWorkspace,
+        })
+      : hostGitMode
+        ? hostGitRunner((id) => store.workspaceDir(id))
+        : null,
+    hostWorkspaceDir: (id) => store.workspaceDir(id),
+    hostGitMode,
+    companies: store,
+    now,
+    log: (level, message, data) => logAgent(level, message, data),
+  })
   const service = new CompanyService({
     store,
     docker,
     template,
     templateDir,
+    projectSource,
     // 公司改了就推 company.updated／company.archived（大樓總覽與辦公室畫面即時更新）
     bus,
     hooks: {
@@ -160,6 +184,7 @@ async function main(): Promise<void> {
       stuckMinutes: config.flow.stuckMinutes,
       reminderHours: config.flow.reminderHours,
       tickMs: config.flow.tickMs,
+      optimizeCaseMaxItems: config.flow.optimizeCaseMaxItems,
       mode: agentCfg.defaultMode,
       // #95：git 在主機上跑的假模式，假 agent 真的寫檔、commit、合併
       fakeGitActions: hostGit && agentCfg.defaultMode === 'fake',
@@ -219,6 +244,12 @@ async function main(): Promise<void> {
     log: (level, message, data) => logAgent(level, message, data),
   })
   const detachExports = caseExports.attach(bus)
+  // 推回 GitHub 要讀案件、把 PR 記在案件上（流程引擎比公司服務晚建，這裡才接上）
+  projectSource.attachCases({
+    getCase: (id) => engine.getCase(id),
+    recordPullRequest: (id, pr, message) => engine.recordPullRequest(id, pr, message),
+    noteCase: (id, type, message) => engine.noteExternal(id, type, message),
+  })
   // 判斷能不能升級部門分工（#89）：這家公司排隊／執行中／暫停中的工作與案件
   service.setUpgradeActivity({
     runs: (id) => manager.listRuns({ companyId: id }),
@@ -314,6 +345,7 @@ async function main(): Promise<void> {
     },
     telegram: { status: () => (telegram ? telegram.status() : { enabled: false }) },
     exports: { exports: caseExports },
+    github: { source: projectSource },
     nightMode: {
       night: nightCtl,
       devClock,
@@ -346,6 +378,13 @@ async function main(): Promise<void> {
       quotaPausePercent: agentCfg.quotaPausePercent,
       quotaProvider: `${agentCfg.quotaProvider}（設定 ${agentCfg.quotaProviderSetting}）`,
       flow: config.flow,
+      // 只記錄允許哪些 owner 與上限；主機的 git／gh 憑證平台不讀、不記錄
+      github: {
+        enabled: config.github.allowedOwners.length > 0,
+        allowedOwners: config.github.allowedOwners,
+        maxFiles: config.github.maxFiles,
+        maxSizeMb: config.github.maxSizeMb,
+      },
       skillsMount: config.docker.skills
         ? { source: config.docker.skills.dir, target: config.docker.skills.target, readonly: true }
         : null,
