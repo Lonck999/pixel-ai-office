@@ -31,8 +31,12 @@ describe('loadServerConfig', () => {
   })
 
   it('PAO_QUOTA_WEEKLY_PAUSE_PERCENT：每週額度另外的暫停線；不設 = null（跟 PAO_QUOTA_PAUSE_PERCENT 一樣）', () => {
-    expect(loadServerConfig({ PAO_QUOTA_WEEKLY_PAUSE_PERCENT: '0' }).agents.quotaWeeklyPausePercent).toBe(0)
-    expect(loadServerConfig({ PAO_QUOTA_WEEKLY_PAUSE_PERCENT: ' ' }).agents.quotaWeeklyPausePercent).toBeNull()
+    expect(
+      loadServerConfig({ PAO_QUOTA_WEEKLY_PAUSE_PERCENT: '0' }).agents.quotaWeeklyPausePercent,
+    ).toBe(0)
+    expect(
+      loadServerConfig({ PAO_QUOTA_WEEKLY_PAUSE_PERCENT: ' ' }).agents.quotaWeeklyPausePercent,
+    ).toBeNull()
     expect(() => loadServerConfig({ PAO_QUOTA_WEEKLY_PAUSE_PERCENT: '101' })).toThrow(
       /PAO_QUOTA_WEEKLY_PAUSE_PERCENT/,
     )

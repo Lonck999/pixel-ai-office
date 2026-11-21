@@ -216,7 +216,18 @@ export interface ClaudeRunDeps {
   /** 測試可以換掉 SDK 的 query()（預設動態載入真的 SDK，假 agent 模式完全不會載入） */
   query?: (params: { prompt: string; options?: Options }) => AsyncIterable<SDKMessage>
   now?: () => number
+  /** 收到 result 之後最多再等多久就收工（測試用；預設 RESULT_GRACE_MS） */
+  resultGraceMs?: number
 }
+
+/**
+ * 收到 SDK 的 result（這一輪已經結束、交付在裡面）之後，最多再等這麼久，對話還沒結束就由 runner 收工。
+ * 實跑（看板 #102）：agent 留了一個永遠不會結束的背景指令（`until … do sleep 3; done`），
+ * Claude Code 在 result 之後一直等背景工作、不結束，那件工作卡了 21 分鐘，平台沒有任何逾時。
+ * 交付已經在 result 裡（後面多回的話平台本來就只沿用前面那一份），所以不用等背景工作；
+ * 留下的程序由平台的「工作結束後清理」（PAO_RUN_ID）結束。
+ */
+export const RESULT_GRACE_MS = 15_000
 
 export async function runClaude(
   job: RunnerJob,
@@ -306,8 +317,43 @@ export async function runClaude(
 
   try {
     const queryFn = deps.query ?? (await import('@anthropic-ai/claude-agent-sdk')).query
-    for await (const msg of queryFn({ prompt: job.prompt, options })) {
-      emitAll(mapSdkMessage(msg, state))
+    let endedAfterResult = false
+    let graceTimer: ReturnType<typeof setTimeout> | null = null
+    const GRACE = Symbol('grace')
+    let graceFired: Promise<typeof GRACE> | null = null
+    const iter = queryFn({ prompt: job.prompt, options })[Symbol.asyncIterator]()
+    try {
+      for (;;) {
+        const next = iter.next()
+        // 不能只靠 abort：SDK 的 iterator 不保證被中斷就結束，所以跟計時器比快
+        const r = graceFired ? await Promise.race([next, graceFired]) : await next
+        if (r === GRACE) {
+          endedAfterResult = true
+          next.catch(() => undefined)
+          abort.abort()
+          void Promise.resolve(iter.return?.()).catch(() => undefined)
+          break
+        }
+        if (r.done) break
+        const msg = r.value
+        emitAll(mapSdkMessage(msg, state))
+        if (msg.type === 'result' && graceFired === null) {
+          graceFired = new Promise((resolve) => {
+            graceTimer = setTimeout(() => resolve(GRACE), deps.resultGraceMs ?? RESULT_GRACE_MS)
+          })
+        }
+      }
+    } catch (err) {
+      // runner 自己在 result 之後收工（中斷 SDK）造成的錯誤不算失敗；其他照舊往外丟
+      if (!endedAfterResult || signal.aborted || question !== null) throw err
+    } finally {
+      if (graceTimer !== null) clearTimeout(graceTimer)
+    }
+    if (endedAfterResult) {
+      out.emit({
+        type: 'notice',
+        message: `交出結果後 ${Math.round((deps.resultGraceMs ?? RESULT_GRACE_MS) / 1000)} 秒對話還沒結束（多半是還在跑的背景指令），平台直接收工；留下的程序由平台結束`,
+      })
     }
     if (question === null && state.lastResultText !== null) {
       question = extractNeedsUserQuestion(state.lastResultText)
