@@ -240,13 +240,16 @@ export class AgentRunManager {
   async init(options: { startPolling?: boolean } = {}): Promise<void> {
     this.state = await this.o.store.load()
     // 上次平台關掉時還在跑的工作：runner 已因 stdin 關閉而自行取消，重新排隊（下次是全新對話）
+    const interrupted: AgentRun[] = []
     for (const r of this.state.runs) {
       if (r.status === 'running') {
         r.status = 'queued'
+        interrupted.push(r)
         this.log('warn', `工作 ${r.id} 在平台重新啟動時中斷，重新排隊`)
       }
     }
     await this.refreshCompanies()
+    await this.cleanupInterrupted(interrupted)
     await this.readQuota()
     await this.o.store.save(this.state)
     if (options.startPolling !== false) {
@@ -258,6 +261,38 @@ export class AgentRunManager {
       this.pollTimer.unref()
     }
     void this.pump()
+  }
+
+  /**
+   * 平台被直接砍掉（沒有走 close）時，容器裡上一次的程序不一定跟著結束（#102 實跑：中斷的整體驗收重跑時，
+   * 上一次寫的腳本還在、連接埠上還有程序）。重跑前先把那件工作留下的程序與資料庫清掉；清不了只記下來，照樣重跑
+   */
+  private async cleanupInterrupted(runs: AgentRun[]): Promise<void> {
+    const launcher = this.o.launcher
+    if (!launcher.cleanupLeftovers) return
+    for (const run of runs) {
+      const company = this.companies.get(run.companyId)
+      if (!company) continue
+      const database = this.runDatabase(company, run.id)
+      try {
+        const r = await launcher.cleanupLeftovers({
+          runId: run.id,
+          containerName: company.containerName,
+          ...(database ? { database } : {}),
+        })
+        this.log('info', `工作 ${run.id} 重跑前清掉上一次留下的：${r.note}`)
+      } catch (err) {
+        this.log('warn', `工作 ${run.id} 重跑前清不掉上一次留下的：${String(err)}`)
+      }
+    }
+  }
+
+  /** #103：有 PostgreSQL 而且在容器裡跑時，這件工作自己的資料庫 */
+  private runDatabase(company: CompanyInfo, runId: string): { name: string; url: string } | null {
+    const inContainer = this.o.launcher.kind === 'docker'
+    return inContainer && normalizeEnvs(company.environment?.envs).includes('postgres')
+      ? { name: pgRunDatabase(runId), url: pgDatabaseUrl(pgRunDatabase(runId)) }
+      : null
   }
 
   /** 平台關閉：停止查額度；正在跑的請 runner 結束，下次啟動重新排隊 */
@@ -880,10 +915,7 @@ export class AgentRunManager {
     // #103：這家公司的環境（裝了什麼、PostgreSQL 怎麼連）每次派工都附；有 PostgreSQL 而且在容器裡跑，這次工作有自己的資料庫名稱
     const inContainer = this.o.launcher.kind === 'docker'
     const envs = normalizeEnvs(company.environment?.envs)
-    const database =
-      inContainer && envs.includes('postgres')
-        ? { name: pgRunDatabase(run.id), url: pgDatabaseUrl(pgRunDatabase(run.id)) }
-        : null
+    const database = this.runDatabase(company, run.id)
     const envSection = company.environment
       ? describeCompanyEnvironment({
           envs,

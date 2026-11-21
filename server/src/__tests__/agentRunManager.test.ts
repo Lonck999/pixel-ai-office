@@ -7,6 +7,7 @@ import type { AgentKey, AgentStatus, PlatformEvent } from '@pixel-ai-office/shar
 import { AgentRunManager } from '../agents/agentRunManager.ts'
 import type { CompanyDirectory } from '../agents/agentRunManager.ts'
 import type { AgentRunManagerSettings } from '../agents/agentRunManager.ts'
+import type { LeftoverSpec } from '../agents/runnerLauncher.ts'
 import { EventBus } from '../agents/eventBus.ts'
 import { FakeQuotaProvider } from '../agents/quota.ts'
 import { RuntimeStore } from '../agents/runtimeStore.ts'
@@ -427,6 +428,15 @@ describe('取消與異常', () => {
 })
 
 describe('存檔', () => {
+  /** 等存檔寫到磁碟（「執行中」已經存下來，才像真的被砍掉的平台） */
+  const runningSaved = (runId: string) =>
+    waitFor(async () => {
+      const saved = JSON.parse(
+        await readFile(join(tmp, 'data', 'agent-runtime', 'state.json'), 'utf8'),
+      ) as { runs: Array<{ id: string; status: string }> }
+      if (saved.runs.find((r) => r.id === runId)?.status !== 'running') throw new Error('還沒存')
+    })
+
   it('狀態存到資料目錄；重新啟動後執行中的工作重新排隊、等使用者的狀態保留', async () => {
     await start('alpha', 0)
     await start('alpha', 1)
@@ -449,5 +459,74 @@ describe('存檔', () => {
     expect(launcher.launched.map((l) => l.job.runId)).toEqual(['r-1'])
     const s = statusOf((await manager.listAgents()).agents, 'alpha', 1)
     expect(s).toMatchObject({ state: 'waiting_user', question: '哪一種？' })
+  })
+
+  it('平台被直接砍掉（沒有走 close）：重新啟動後，中斷的工作先清掉上一次在容器裡留下的，再重新開始', async () => {
+    await start('alpha', 0)
+    await flush()
+    expect(launcher.handle('r-1').exited).toBe(false)
+    await runningSaved('r-1')
+    // 不呼叫 close：直接用同一個資料目錄開新的 manager（像主機上的程序被砍掉）
+    const order: string[] = []
+    class CleaningLauncher extends FakeLauncher {
+      readonly leftovers: LeftoverSpec[] = []
+      async cleanupLeftovers(spec: LeftoverSpec) {
+        this.leftovers.push(spec)
+        order.push(`cleanup ${spec.runId}`)
+        return { killed: 2, note: `容器裡帶 PAO_RUN_ID=${spec.runId} 的程序結束了 2 個` }
+      }
+      override launch(spec: Parameters<FakeLauncher['launch']>[0]) {
+        order.push(`launch ${spec.job.runId}`)
+        return super.launch(spec)
+      }
+    }
+    const cleaning = new CleaningLauncher()
+    launcher = cleaning
+    const logs: string[] = []
+    manager = new AgentRunManager({
+      directory: dir,
+      launcher,
+      quota,
+      store: new RuntimeStore(join(tmp, 'data')),
+      bus,
+      settings: SETTINGS,
+      newRunId: () => `r-${++n}`,
+      log: (_level, msg) => logs.push(msg),
+    })
+    await manager.init({ startPolling: false })
+    await flush()
+    expect(order).toEqual(['cleanup r-1', 'launch r-1'])
+    expect(cleaning.leftovers[0]).toMatchObject({ runId: 'r-1' })
+    expect(cleaning.leftovers[0]!.containerName).toBeTruthy()
+    expect(logs.some((m) => m.includes('r-1 重跑前清掉上一次留下的'))).toBe(true)
+  })
+
+  it('重跑前清不掉（容器沒在跑等）：記下來，工作照樣重新開始', async () => {
+    await start('alpha', 0)
+    await flush()
+    await runningSaved('r-1')
+    class BrokenLauncher extends FakeLauncher {
+      async cleanupLeftovers(): Promise<never> {
+        throw new Error('No such container')
+      }
+    }
+    launcher = new BrokenLauncher()
+    const logs: string[] = []
+    manager = new AgentRunManager({
+      directory: dir,
+      launcher,
+      quota,
+      store: new RuntimeStore(join(tmp, 'data')),
+      bus,
+      settings: SETTINGS,
+      newRunId: () => `r-${++n}`,
+      log: (_level, msg) => logs.push(msg),
+    })
+    await manager.init({ startPolling: false })
+    await flush()
+    expect(launcher.launched.map((l) => l.job.runId)).toEqual(['r-1'])
+    expect(
+      logs.some((m) => m.includes('重跑前清不掉上一次留下的') && m.includes('No such container')),
+    ).toBe(true)
   })
 })

@@ -187,9 +187,22 @@ export interface RunnerHandle {
   readonly description: string
 }
 
+/** 清理某件工作留下的東西時需要的資料（平台重新啟動後，原本的 RunnerHandle 已經不在了） */
+export interface LeftoverSpec {
+  runId: string
+  containerName: string
+  database?: { name: string; url: string }
+}
+
 export interface RunnerLauncher {
   readonly kind: 'docker' | 'local' | 'fake'
   launch(spec: LaunchSpec): RunnerHandle
+  /**
+   * 平台被直接砍掉（沒有走 close）後重新啟動：上次跑到一半的工作重新排隊之前，
+   * 把那件工作在容器裡留下的程序（runner、agent 起的伺服器）與它的資料庫清掉，
+   * 免得重跑的那一次（同一個工作 id、同一個資料庫名稱）撞到上一次的。沒有實作 = 不清
+   */
+  cleanupLeftovers?(spec: LeftoverSpec): Promise<CleanupResult>
 }
 
 /** #103：工作結束後，在容器裡刪掉這次工作的資料庫（`pao-pg-drop-run <名稱>`）的 docker 參數 */
@@ -410,39 +423,47 @@ export class DockerExecLauncher implements RunnerLauncher {
       ])
     }
     // runner 結束後：容器裡環境變數帶著這次工作 id 的程序（agent 啟動後沒關的伺服器等）全部結束
-    const cleanup = async (): Promise<CleanupResult> => {
-      const r = await this.o.run(this.o.dockerBin, [
-        'exec',
-        spec.containerName,
-        'node',
-        '-e',
-        CONTAINER_CLEANUP_SCRIPT,
-        spec.job.runId,
-      ])
-      const n = Number.parseInt(r.stdout.trim(), 10)
-      // #103：這次工作留下的資料庫（agent 忘了 dropdb 的）也刪掉——要在程序結束之後，連線才不會擋住
-      let dbNote = ''
-      if (spec.database) {
-        const d = await this.o.run(this.o.dockerBin, buildDropRunDatabaseArgs(spec))
-        const dropped = Number.parseInt(d.stdout.trim(), 10)
-        dbNote =
-          d.code === 0 && Number.isFinite(dropped)
-            ? dropped > 0
-              ? `；刪掉這次工作留下的資料庫 ${dropped} 個（${spec.database.name}）`
-              : ''
-            : `；這次工作的資料庫刪不了（${(d.stderr || d.stdout).trim().slice(0, 200)}）`
-      }
-      return r.code === 0 && Number.isFinite(n)
-        ? {
-            killed: n,
-            note: `容器裡帶 PAO_RUN_ID=${spec.job.runId} 的程序結束了 ${n} 個${dbNote}`,
-          }
-        : {
-            killed: null,
-            note: `清不了（${(r.stderr || r.stdout).trim().slice(0, 200)}）${dbNote}`,
-          }
-    }
+    const cleanup = () =>
+      this.cleanupLeftovers({
+        runId: spec.job.runId,
+        containerName: spec.containerName,
+        ...(spec.database ? { database: spec.database } : {}),
+      })
     return wrapChild(child, spec.job, description, forceKill, cleanup)
+  }
+
+  /** 容器裡環境變數帶著這件工作 id 的程序全部結束，再刪這件工作的資料庫（工作結束後、或平台重新啟動後重跑之前） */
+  async cleanupLeftovers(spec: LeftoverSpec): Promise<CleanupResult> {
+    const r = await this.o.run(this.o.dockerBin, [
+      'exec',
+      spec.containerName,
+      'node',
+      '-e',
+      CONTAINER_CLEANUP_SCRIPT,
+      spec.runId,
+    ])
+    const n = Number.parseInt(r.stdout.trim(), 10)
+    // #103：這次工作留下的資料庫（agent 忘了 dropdb 的）也刪掉——要在程序結束之後，連線才不會擋住
+    let dbNote = ''
+    if (spec.database) {
+      const d = await this.o.run(this.o.dockerBin, buildDropRunDatabaseArgs(spec))
+      const dropped = Number.parseInt(d.stdout.trim(), 10)
+      dbNote =
+        d.code === 0 && Number.isFinite(dropped)
+          ? dropped > 0
+            ? `；刪掉這次工作留下的資料庫 ${dropped} 個（${spec.database.name}）`
+            : ''
+          : `；這次工作的資料庫刪不了（${(d.stderr || d.stdout).trim().slice(0, 200)}）`
+    }
+    return r.code === 0 && Number.isFinite(n)
+      ? {
+          killed: n,
+          note: `容器裡帶 PAO_RUN_ID=${spec.runId} 的程序結束了 ${n} 個${dbNote}`,
+        }
+      : {
+          killed: null,
+          note: `清不了（${(r.stderr || r.stdout).trim().slice(0, 200)}）${dbNote}`,
+        }
   }
 }
 
