@@ -40,7 +40,7 @@
 - `details.reportPath`：報告檔（`verification/baseline.md`）。這時只能寫 `verification/`，**不改程式、不修測試、不 commit**。
 - `details.commands`：每個指令一筆——`kind`（install／test／build／lint／other）、`command`、`result`（pass／fail／not-runnable／not-present）、`durationSeconds`、`summary`、`failingTests`。install 與 test 一定要有一筆。
 - **失敗的測試名稱要完整寫在 `failingTests`**（測試檔＋測試名稱，照測試工具印出來的寫）。之後每一次驗證與整體驗收都拿這份清單來比：清單裡的不算在案件上，清單外的新失敗才算。寫漏了，原本就壞的測試會被算到別人頭上。
-- 這個環境跑不起來的（要 Python、資料庫伺服器、私有套件庫…）：`result` 寫 not-runnable、`summary` 寫缺什麼，`details.notVerifiable` 寫清楚哪些東西因此驗不到。不要為了讓它跑起來去改專案。
+- 這個環境跑不起來的（工作內容最後平台寫的「這家公司的環境」寫**沒有**的東西、私有套件庫…；那一段有寫 Python 或 PostgreSQL 的話，Python 的測試與要資料庫的測試就要照平台的說明跑，不能寫成跑不起來）：`result` 寫 not-runnable、`summary` 寫缺什麼，`details.notVerifiable` 寫清楚哪些東西因此驗不到。不要為了讓它跑起來去改專案。
 - `details.stack`：專案用什麼（語言、框架、測試工具）。
 - 基準只是記錄現況，`decision` 一律 pass。
 
