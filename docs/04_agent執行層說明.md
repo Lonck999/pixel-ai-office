@@ -245,6 +245,14 @@ SDK 0.3.327 的型別（`node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts` �
 - Claude Code `@anthropic-ai/claude-code@2.1.327`（全域，`DISABLE_AUTOUPDATER=1`）；npm 11 沒有執行它的 postinstall（`allow-scripts` 警告），但 `claude --version` 在 `--network none` 的容器裡回 `2.1.327 (Claude Code)`
 - `/opt/agent-runner`：`@anthropic-ai/claude-agent-sdk@0.3.327`（含 `claude-agent-sdk-linux-x64` 原生檔）、zod、shared 的 dist、runner 的 dist
 - `procps`（取消時 pkill 用）
+- 看板 #103 之後基礎映像檔多了 make、g++、python3（給 node-gyp 用，沒有 pip）、`ss`／`netstat`、jq；Python 專案、PostgreSQL、CMake 是每家公司各自選的「選用環境」，做成以基礎映像檔為底的變體（`docker/company-env/`，`npm run docker:build-envs` 或第一次用到時平台自己建）。見 `20_容器環境說明.md`
+
+### 容器與啟動 runner 時多帶的東西（#103）
+
+- 建立容器：映像檔用這家公司環境的變體（沒有選用環境就是基礎映像檔）；`--env PAO_ENVS=<環境>`，有 postgres 時再加 `PGHOST`、`PGPORT`、`PGUSER`（都不是機密）。
+- 啟動容器後：有 postgres 就 `docker exec <容器> pao-pg-ensure`；在容器裡查一次工具的版本，記在公司狀態的 `environment.probe`。
+- 每次派工：工作內容最後附「這家公司的環境」（在「這次工作可以用的連接埠」前面；重新排隊再啟動時換成新的）。有 postgres 而且在容器裡跑時，`docker exec` 多帶 `PAO_PG_DATABASE`、`PAO_DATABASE_URL`（值只能是平台算出來的那一種寫法，別的會被拒絕）。
+- 工作結束後的清理：先結束帶著 `PAO_RUN_ID` 的程序，再 `docker exec <容器> pao-pg-drop-run <資料庫名稱>` 刪掉這次工作的資料庫。
 
 ## 驗證結果（2026-11-18，在使用者電腦上實際執行）
 
