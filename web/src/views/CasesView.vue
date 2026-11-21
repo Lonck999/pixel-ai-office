@@ -15,6 +15,7 @@ import * as api from '@/api/cases'
 import * as libApi from '@/api/library'
 import { RouterLink, useRoute } from 'vue-router'
 import CaseExportDialog from '@/components/CaseExportDialog.vue'
+import CasePrPanel from '@/components/CasePrPanel.vue'
 import { useCompaniesStore } from '@/stores/companies'
 
 // 案件除錯頁（#64）：開案、即時看時間軸、回答問題、確認規劃、點頭結案。沒有像素畫面
@@ -24,6 +25,28 @@ const route = useRoute() as ReturnType<typeof useRoute> | undefined
 const companyId = ref('')
 const title = ref('')
 const idea = ref('做一個記帳的小工具')
+// #101 案件種類：一般（做功能、改東西）／優化（整個案件都是優化，要有現成的專案）
+const kind = ref<'standard' | 'optimize'>('standard')
+const goals = ref('')
+const goalScopes = ref<string[]>([])
+const SCOPES = [
+  { id: 'performance', label: '效能' },
+  { id: 'refactor', label: '重構' },
+  { id: 'dependencies', label: '套件' },
+  { id: 'tests', label: '補測試' },
+]
+const BASELINE_RESULT: Record<string, string> = {
+  pass: '通過',
+  fail: '失敗',
+  'not-runnable': '這個環境跑不起來',
+  'not-present': '專案沒有這個指令',
+}
+const BASELINE_STATUS: Record<string, string> = {
+  running: '測試工程師正在跑（架構師與工作項目等它跑完）',
+  done: '跑完了',
+  skipped: '沒有跑',
+  failed: '沒有跑出結果',
+}
 const cases = ref<CaseSummary[]>([])
 const selected = ref<FlowCase | null>(null)
 const inbox = ref<InboxResponse>({ questions: [], gates: [], late: [] })
@@ -97,9 +120,20 @@ async function act(fn: () => Promise<unknown>): Promise<void> {
 async function create(): Promise<void> {
   if (!companyId.value) return
   await act(async () => {
-    selected.value = await api.createCase(companyId.value, title.value, idea.value)
+    selected.value =
+      kind.value === 'optimize'
+        ? await api.createCase(companyId.value, title.value, '', {
+            goals: goals.value,
+            scopes: goalScopes.value,
+          })
+        : await api.createCase(companyId.value, title.value, idea.value)
   })
 }
+
+/** 選到的案件那家公司匯入的來源（不是匯入的公司 = null，沒有「推回 GitHub」） */
+const selectedSource = computed(
+  () => companies.companies.find((c) => c.id === selected.value?.companyId)?.source ?? null,
+)
 
 async function select(id: string): Promise<void> {
   await act(async () => {
@@ -389,10 +423,44 @@ onUnmounted(() => {
             <option v-for="c in activeCompanies" :key="c.id" :value="c.id">{{ c.name }}</option>
           </select>
         </label>
+        <label>
+          種類
+          <select v-model="kind" name="kind" data-test="case-kind">
+            <option value="standard">一般（做功能、改東西）</option>
+            <option value="optimize">優化（現有的東西變快、變乾淨、補測試）</option>
+          </select>
+        </label>
         <label>標題 <input v-model="title" name="title" size="16" /></label>
-        <label>想法 <input v-model="idea" name="idea" size="40" /></label>
-        <button type="submit" :disabled="!companyId">提出</button>
+        <label v-if="kind === 'standard'"
+          >想法 <input v-model="idea" name="idea" size="40"
+        /></label>
+        <template v-else>
+          <label
+            >優化目標
+            <input
+              v-model="goals"
+              name="goals"
+              size="40"
+              data-test="case-goals"
+              placeholder="例如：報表產生時間減半、打包大小少 30%"
+          /></label>
+          <span class="scopes" data-test="case-scopes">
+            <label v-for="s in SCOPES" :key="s.id" class="check">
+              <input v-model="goalScopes" type="checkbox" :value="s.id" />{{ s.label }}
+            </label>
+          </span>
+        </template>
+        <button
+          type="submit"
+          :disabled="!companyId || (kind === 'optimize' ? !goals.trim() : !idea.trim())"
+        >
+          提出
+        </button>
       </form>
+      <p v-if="kind === 'optimize'" class="sub" data-test="optimize-hint">
+        優化案件要有現成的專案（工作區是空的會開不成）：需求分析把目標變成可以量的驗收條件 →
+        架構師寫現況分析與優化計畫給你核准 → 以優化工程師為主，每一項都要交優化前後的數據。
+      </p>
       <table v-if="cases.length > 0">
         <thead>
           <tr>
@@ -411,7 +479,11 @@ onUnmounted(() => {
             data-test="case-row"
             @click="select(c.id)"
           >
-            <td>{{ c.title }}</td>
+            <td>
+              {{ c.title }}
+              <span v-if="c.kind === 'optimize'" class="tag" data-test="kind-tag">優化</span>
+              <span v-if="c.pullRequestUrl" class="tag pr-tag" data-test="pr-tag">PR</span>
+            </td>
             <td>{{ statusText[c.status] }}</td>
             <td>{{ c.flowId }}</td>
             <td>{{ c.openQuestions + c.openGates }}</td>
@@ -443,6 +515,80 @@ onUnmounted(() => {
           匯出成品
         </button>
       </p>
+      <p v-if="selected.kind === 'optimize'" data-test="case-goals-view">
+        <span class="tag">優化案件</span> 目標：{{ selected.goals?.text }}
+        <span v-if="(selected.goals?.scopes ?? []).length > 0" class="sub"
+          >（範圍：{{
+            (selected.goals?.scopes ?? [])
+              .map((x) => SCOPES.find((s) => s.id === x)?.label ?? x)
+              .join('、')
+          }}）</span
+        >
+      </p>
+      <!-- #101 基準：接手現有專案時，開工前在 main 上跑專案既有的安裝、測試、建置、檢查 -->
+      <section v-if="selected.baseline" class="baseline" data-test="baseline">
+        <h3>
+          基準（開工前在原本的程式上跑的結果）：{{
+            BASELINE_STATUS[selected.baseline.status] ?? selected.baseline.status
+          }}
+          <span v-if="selected.baseline.commit" class="sub"
+            >main {{ selected.baseline.commit.slice(0, 7) }}</span
+          >
+        </h3>
+        <p v-if="selected.baseline.note" class="sub">{{ selected.baseline.note }}</p>
+        <table v-if="selected.baseline.commands.length > 0" data-test="baseline-commands">
+          <thead>
+            <tr>
+              <th>種類</th>
+              <th>指令</th>
+              <th>結果</th>
+              <th>花多久</th>
+              <th>摘要</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(b, i) in selected.baseline.commands" :key="i">
+              <td>{{ b.kind }}</td>
+              <td>
+                <code>{{ b.command || '—' }}</code>
+              </td>
+              <td :class="b.result === 'fail' || b.result === 'not-runnable' ? 'error' : ''">
+                {{ BASELINE_RESULT[b.result] ?? b.result }}
+              </td>
+              <td>{{ b.durationSeconds > 0 ? `${Math.round(b.durationSeconds)} 秒` : '—' }}</td>
+              <td>{{ b.summary }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-if="selected.baseline.status === 'done'" data-test="baseline-failing">
+          <template v-if="selected.baseline.failingTests.length > 0">
+            基準就已經失敗的測試（{{ selected.baseline.failingTests.length }}
+            個，<strong>不算在這個案件上</strong>；之後只有新的失敗才算）：
+            <ul>
+              <li v-for="t in selected.baseline.failingTests" :key="t">{{ t }}</li>
+            </ul>
+          </template>
+          <template v-else>基準沒有失敗的測試：之後任何測試沒過都算這個案件造成的。</template>
+        </p>
+        <div
+          v-if="selected.baseline.notVerifiable.length > 0"
+          class="late"
+          data-test="baseline-not-verifiable"
+        >
+          <strong>這個環境沒辦法驗證的（要你自己確認）</strong>
+          <ul>
+            <li v-for="t in selected.baseline.notVerifiable" :key="t">{{ t }}</li>
+          </ul>
+        </div>
+      </section>
+      <!-- #100 推回 GitHub：只有從 GitHub 匯入的公司才有；要你按才會推 -->
+      <CasePrPanel
+        v-if="selectedSource"
+        :case-id="selected.id"
+        :source="selectedSource"
+        :pull-request="selected.pullRequest ?? null"
+        @changed="refresh"
+      />
       <table v-if="selected.workItems.length > 0" data-test="work-items">
         <thead>
           <tr>
@@ -690,6 +836,41 @@ td {
 }
 tr.sel {
   background: #eef;
+}
+.tag {
+  font-size: 12px;
+  background: #dbeafe;
+  color: #1e3a8a;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.pr-tag {
+  background: #dcfce7;
+  color: #166534;
+}
+.scopes {
+  display: flex;
+  gap: 8px;
+}
+.check {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.baseline {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+.baseline h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+.baseline ul {
+  margin: 4px 0;
+  padding-left: 18px;
 }
 tbody tr[data-test='case-row'] {
   cursor: pointer;

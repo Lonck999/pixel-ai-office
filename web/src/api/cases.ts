@@ -24,8 +24,12 @@ export async function createCase(
   companyId: string,
   title: string,
   idea: string,
+  /** #101 優化案件：種類與目標（不給 = 一般案件） */
+  optimize?: { goals: string; scopes: string[] },
 ): Promise<FlowCase> {
-  const body: { idea: string; title?: string } = { idea }
+  const body: Record<string, unknown> = optimize
+    ? { kind: 'optimize', goals: { text: optimize.goals, scopes: optimize.scopes } }
+    : { idea }
   if (title.trim()) body.title = title.trim()
   return (await request<CaseResponse>('POST', `/api/companies/${enc(companyId)}/cases`, body)).case
 }

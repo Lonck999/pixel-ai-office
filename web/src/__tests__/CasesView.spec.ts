@@ -166,6 +166,11 @@ const flowCase = {
   mismatches: [],
   holisticPasses: [],
   acceptanceRounds: [],
+  kind: 'standard',
+  goals: null,
+  existingProject: false,
+  baseline: null,
+  pullRequest: null,
   scheduleHandoffId: null,
   scheduleStartedAt: null,
   nextSeq: 2,
@@ -225,6 +230,244 @@ function calls(method: string, url: string) {
     ([u, i]) => String(u) === url && (i?.method ?? 'GET') === method,
   )
 }
+
+describe('CasesView（#100、#101 接手現有專案）', () => {
+  const SOURCE = {
+    provider: 'github',
+    repo: 'my-org/shop',
+    baseBranch: 'main',
+    baseCommit: 'abcdef1234567890abcdef1234567890abcdef12',
+    defaultBranch: 'main',
+    importedAt: T,
+    fileCount: 12,
+    commitCount: 4,
+  }
+  const PREVIEW = {
+    repo: 'my-org/shop',
+    baseBranch: 'main',
+    baseCommit: SOURCE.baseCommit,
+    headCommit: '1234567890abcdef1234567890abcdef12345678',
+    branch: 'pao/case-1-case',
+    partial: true,
+    commits: [
+      {
+        commit: '1234567890abcdef1234567890abcdef12345678',
+        subject: '修正：加總',
+        author: '後端',
+        at: T,
+      },
+    ],
+    commitsTruncated: false,
+    files: [{ status: 'M', path: 'src/sum.js' }],
+    filesTruncated: false,
+    canPush: true,
+    reason: null,
+    secretFindings: [],
+    pullRequest: null,
+  }
+
+  /** 在原本的假後端前面多接幾條路徑 */
+  function route(extra: (url: string, method: string, init?: RequestInit) => Response | null) {
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input, init) => {
+      const hit = extra(String(input), init?.method ?? 'GET', init)
+      return hit ?? base(input, init)
+    })
+  }
+
+  it('開案可以選「優化」：送 kind=optimize 與目標、範圍（不送 idea）', async () => {
+    const wrapper = mount(CasesView)
+    await flushPromises()
+    expect(wrapper.find('input[name="goals"]').exists()).toBe(false)
+    await wrapper.find('[data-test="case-kind"]').setValue('optimize')
+    expect(wrapper.find('input[name="idea"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="optimize-hint"]').text()).toContain('要有現成的專案')
+    await wrapper.find('input[name="title"]').setValue('加快報表')
+    await wrapper.find('[data-test="case-goals"]').setValue('報表產生時間減半')
+    const boxes = wrapper.findAll('[data-test="case-scopes"] input')
+    await boxes[0]!.setValue(true)
+    await boxes[3]!.setValue(true)
+    await wrapper
+      .find('[data-test="case-kind"]')
+      .element.closest('form')!
+      .dispatchEvent(new Event('submit'))
+    await flushPromises()
+    const post = calls('POST', '/api/companies/acme/cases')
+    expect(JSON.parse(String(post[0]?.[1]?.body))).toEqual({
+      kind: 'optimize',
+      goals: { text: '報表產生時間減半', scopes: ['performance', 'tests'] },
+      title: '加快報表',
+    })
+  })
+
+  it('案件頁顯示基準：每個指令的結果、基準就失敗的測試、這個環境無法驗證的；優化案件顯示目標', async () => {
+    const fc = flowCase as FlowCase
+    const saved = { kind: fc.kind, goals: fc.goals, baseline: fc.baseline }
+    fc.kind = 'optimize'
+    fc.goals = { text: '報表產生時間減半', scopes: ['performance'] }
+    fc.baseline = {
+      status: 'done',
+      commit: SOURCE.baseCommit,
+      stepId: 's0',
+      handoffId: 'h0',
+      commands: [
+        {
+          kind: 'install',
+          command: 'npm ci',
+          result: 'pass',
+          durationSeconds: 12,
+          summary: '',
+          failingTests: [],
+        },
+        {
+          kind: 'test',
+          command: 'npm test',
+          result: 'fail',
+          durationSeconds: 3,
+          summary: '5 個測試 1 個失敗',
+          failingTests: ['test/old.test.js > 舊的壞測試'],
+        },
+        {
+          kind: 'other',
+          command: 'npm run e2e',
+          result: 'not-runnable',
+          durationSeconds: 0,
+          summary: '要 PostgreSQL',
+          failingTests: [],
+        },
+      ],
+      testsRunnable: true,
+      failingTests: ['test/old.test.js > 舊的壞測試'],
+      notVerifiable: ['端對端測試要 PostgreSQL，容器裡沒有'],
+      stack: 'Node.js',
+      note: '',
+      notifiedUser: true,
+      startedAt: T,
+      finishedAt: T,
+    }
+    try {
+      const wrapper = mount(CasesView)
+      await flushPromises()
+      await wrapper.find('[data-test="case-row"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-test="case-goals-view"]').text()).toContain('報表產生時間減半')
+      const b = wrapper.find('[data-test="baseline"]')
+      expect(b.text()).toContain('跑完了')
+      const rows = b.findAll('[data-test="baseline-commands"] tbody tr').map((r) => r.text())
+      expect(rows).toHaveLength(3)
+      expect(rows[1]).toContain('npm test')
+      expect(rows[1]).toContain('失敗')
+      expect(rows[2]).toContain('這個環境跑不起來')
+      expect(b.find('[data-test="baseline-failing"]').text()).toContain('舊的壞測試')
+      expect(b.find('[data-test="baseline-failing"]').text()).toContain('不算在這個案件上')
+      expect(b.find('[data-test="baseline-not-verifiable"]').text()).toContain('PostgreSQL')
+      // 不是從 GitHub 匯入的公司：沒有推回的區塊
+      expect(wrapper.find('[data-test="pr-panel"]').exists()).toBe(false)
+    } finally {
+      Object.assign(fc, saved)
+    }
+  })
+
+  it('匯入的公司：按「開 PR 推回 GitHub」先看預覽；還沒完成的要勾選才推；推完顯示 PR 網址', async () => {
+    const fc = flowCase as FlowCase
+    const saved = fc.pullRequest
+    const pr = {
+      url: 'https://github.example.invalid/my-org/shop/pull/7',
+      repo: 'my-org/shop',
+      branch: 'pao/case-1-case',
+      baseBranch: 'main',
+      commit: PREVIEW.headCommit,
+      partial: true,
+      createdAt: T,
+      pushedAt: T,
+      pushes: 1,
+    }
+    route((url, method) => {
+      if (url === '/api/companies')
+        return json({ companies: [{ ...company, source: SOURCE, timeline: [] }] })
+      if (url === '/api/cases/case-1/pr/preview') return json(PREVIEW)
+      if (url === '/api/cases/case-1/pr' && method === 'POST') {
+        fc.pullRequest = pr
+        return json({ pullRequest: pr, pushed: true, created: true }, 201)
+      }
+      return null
+    })
+    try {
+      const wrapper = mount(CasesView)
+      await flushPromises()
+      await wrapper.find('[data-test="case-row"]').trigger('click')
+      await flushPromises()
+      const panel = wrapper.find('[data-test="pr-panel"]')
+      expect(panel.text()).toContain('my-org/shop')
+      expect(panel.text()).toContain('不會強制推')
+      expect(panel.find('[data-test="pr-state"]').text()).toBe('還沒有推過。')
+      expect(calls('GET', '/api/cases/case-1/pr/preview')).toHaveLength(0)
+      await panel.find('[data-test="pr-open"]').trigger('click')
+      await flushPromises()
+      const pv = wrapper.find('[data-test="pr-preview"]')
+      expect(pv.text()).toContain('pao/case-1-case')
+      expect(pv.text()).toContain('修正：加總')
+      expect(pv.text()).toContain('src/sum.js')
+      expect(pv.find('[data-test="pr-partial"]').text()).toContain('還沒完成的版本')
+      const go = pv.find('[data-test="pr-push"]')
+      expect((go.element as HTMLButtonElement).disabled).toBe(true)
+      expect(calls('POST', '/api/cases/case-1/pr')).toHaveLength(0)
+      await pv.find('[data-test="pr-allow-partial"]').setValue(true)
+      await go.trigger('click')
+      await flushPromises()
+      const post = calls('POST', '/api/cases/case-1/pr')
+      expect(post).toHaveLength(1)
+      expect(JSON.parse(String(post[0]?.[1]?.body))).toEqual({ partial: true })
+      expect(wrapper.find('[data-test="pr-done"]').text()).toContain('PR 開好了')
+      expect(wrapper.find('[data-test="pr-url"]').attributes('href')).toBe(pr.url)
+      expect(wrapper.find('[data-test="pr-state"]').text()).toContain('推的時候案件還沒完成')
+    } finally {
+      fc.pullRequest = saved
+    }
+  })
+
+  it('推回被機密掃描擋下：顯示哪個檔案、哪條規則、哪個 commit，不顯示內容', async () => {
+    route((url, method) => {
+      if (url === '/api/companies')
+        return json({ companies: [{ ...company, source: SOURCE, timeline: [] }] })
+      if (url === '/api/cases/case-1/pr/preview') return json({ ...PREVIEW, partial: false })
+      if (url === '/api/cases/case-1/pr' && method === 'POST')
+        return json(
+          {
+            error: {
+              code: 'PR_BLOCKED_SECRETS',
+              message: '這次要推的新 commit 裡有 1 個地方看起來是機密，沒有推',
+              details: {
+                findings: [
+                  {
+                    path: 'src/config.js',
+                    rule: 'claude-token',
+                    where: 'history',
+                    commit: '1234567890ab',
+                  },
+                ],
+              },
+            },
+          },
+          409,
+        )
+      return null
+    })
+    const wrapper = mount(CasesView)
+    await flushPromises()
+    await wrapper.find('[data-test="case-row"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-test="pr-open"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-test="pr-push"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="pr-error"]').text()).toContain('沒有推')
+    const f = wrapper.find('[data-test="pr-findings"]').text()
+    expect(f).toContain('src/config.js')
+    expect(f).toContain('Claude 的 token')
+    expect(f).toContain('1234567890ab')
+  })
+})
 
 describe('CasesView', () => {
   it('待你處理清單：問題（標明由專案經理轉）與規劃書方案（預設選建議）', async () => {

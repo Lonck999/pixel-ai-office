@@ -34,6 +34,8 @@ function company(over: Partial<CompanyRecord> = {}): CompanyRecord {
     createdAt: T0,
     updatedAt: T0,
     container: { name: 'pao-company-acme', state: 'disabled', lastError: null },
+    source: null,
+    timeline: [],
     ...over,
   }
 }

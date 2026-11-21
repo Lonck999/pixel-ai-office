@@ -43,6 +43,8 @@ function company(id: string, over: Partial<CompanyRecord> = {}): CompanyRecord {
     createdAt: T0,
     updatedAt: T0,
     container: { name: `pao-company-${id}`, state: 'running', lastError: null },
+    source: null,
+    timeline: [],
     ...over,
   }
 }
