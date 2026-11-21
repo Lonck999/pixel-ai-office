@@ -215,7 +215,7 @@ export class CompanyService {
     id: string,
     prepared: PreparedImport | null,
     envs: CompanyEnvId[],
-    built: { image: string; built: boolean; seconds: number } | null,
+    built: { image: string; built: boolean; seconds: number; rebuilt?: boolean } | null,
   ): Promise<CompanyRecord> {
     {
       const all = await this.store.list()
@@ -478,7 +478,7 @@ export class CompanyService {
   private async ensureEnvImage(
     envs: readonly CompanyEnvId[],
     as: 'service' | 'docker' = 'service',
-  ): Promise<{ image: string; built: boolean; seconds: number } | null> {
+  ): Promise<{ image: string; built: boolean; seconds: number; rebuilt?: boolean } | null> {
     if (!this.docker.enabled) return null
     const list = normalizeEnvs(envs)
     // 只有基礎環境：照舊（映像檔不在時，建立容器那一步會說要先 npm run docker:build-image）
@@ -494,9 +494,11 @@ export class CompanyService {
 
   private builtText(
     envs: readonly CompanyEnvId[],
-    built: { image: string; seconds: number },
+    built: { image: string; seconds: number; rebuilt?: boolean },
   ): string {
-    return `第一次用到「${envSetName(envs)}」，平台建了映像檔 ${built.image}（${built.seconds} 秒）`
+    return built.rebuilt
+      ? `基礎映像檔重建過，平台重建了「${envSetName(envs)}」的映像檔 ${built.image}（${built.seconds} 秒）`
+      : `第一次用到「${envSetName(envs)}」，平台建了映像檔 ${built.image}（${built.seconds} 秒）`
   }
 
   private detectionText(record: CompanyRecord): string {

@@ -563,6 +563,18 @@ onMounted(() => {
   align-items: center;
   gap: 4px;
 }
+/* 狀態、容器這兩欄不要被公司那一欄擠到一個字一行 */
+.list th:nth-child(n + 3),
+.list td:nth-child(3),
+.list td:nth-child(4) {
+  white-space: nowrap;
+}
+/* 勾選框跟文字排同一列（.create label 預設是上下排） */
+.create label.check {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 6px;
+}
 .list {
   width: 100%;
   border-collapse: collapse;

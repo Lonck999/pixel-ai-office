@@ -56,7 +56,9 @@ for (const envs of sets) {
   })
   const seconds = Math.round((Date.now() - start) / 1000)
   if (r.status !== 0) {
-    console.error(`\n「${envSetName(envs)}」的映像檔（${tag}）建不起來（${seconds} 秒，結束代碼 ${r.status}）。上面是 docker 的訊息。`)
+    console.error(
+      `\n「${envSetName(envs)}」的映像檔（${tag}）建不起來（${seconds} 秒，結束代碼 ${r.status}）。上面是 docker 的訊息。`,
+    )
     process.exit(1)
   }
   const size = spawnSync(bin, ['image', 'inspect', '--format', '{{.Size}}', tag], {

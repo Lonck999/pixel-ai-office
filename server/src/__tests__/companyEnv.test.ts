@@ -250,7 +250,7 @@ describe('映像檔變體：第一次用到才建', () => {
   it('還沒建：建一次、告訴使用者在做什麼；建好之後再用就不建了', async () => {
     expect(await images.state(['python'])).toBe('missing')
     const first = await images.ensure(['python'], (m) => progress.push(m))
-    expect(first).toEqual({ image: `${BASE}-python`, built: true, seconds: 42 })
+    expect(first).toEqual({ image: `${BASE}-python`, built: true, seconds: 42, rebuilt: false })
     expect(fake.builds).toHaveLength(1)
     expect(fake.builds[0]).toContain('WITH_PYTHON=1')
     expect(fake.builds[0]).toContain('pixel-ai-office.env-base-id=sha256:base1')
@@ -283,7 +283,7 @@ describe('映像檔變體：第一次用到才建', () => {
     fake.imageIds.set(BASE, 'sha256:base2')
     expect(await images.state(['cpp'])).toBe('stale')
     const r = await images.ensure(['cpp'], (m) => progress.push(m))
-    expect(r.built).toBe(true)
+    expect(r).toMatchObject({ built: true, rebuilt: true })
     expect(progress[0]).toContain('基礎映像檔重建過')
     expect(fake.builds).toHaveLength(2)
     expect(fake.builds[1]).toContain('pixel-ai-office.env-base-id=sha256:base2')

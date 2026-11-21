@@ -43,6 +43,8 @@ export interface EnsureResult {
   /** true = 這次真的建了（第一次用到、或基礎映像檔換了） */
   built: boolean
   seconds: number
+  /** true = 之前建過，這次是因為基礎映像檔重建過才重建 */
+  rebuilt?: boolean
 }
 
 /** 所有非空的環境組合（照固定順序） */
@@ -191,6 +193,6 @@ export class EnvImages {
     const done = `「${envSetName(list)}」的映像檔 ${tag} 建好了（${seconds} 秒）`
     onProgress(done)
     log('info', done)
-    return { image: tag, built: true, seconds }
+    return { image: tag, built: true, seconds, rebuilt: variant !== null }
   }
 }
