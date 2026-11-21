@@ -24,8 +24,9 @@
 2. 跑**完整**的測試與建置（照「專案的指令」），指令與結果寫在 `details.fullTest`、`details.build`。測試沒有全過時在 `details.fullTest` 的 `failingTests` 列出每一個沒過的測試；有基準時，只有基準沒有的失敗才算這個案件的。
 3. 平台會列出**需求文件每一項驗收條件與編號**（`ac-1`、`ac-2`…）。**每一個編號都要在 `details.criteria` 出現剛好一次**：`result` 是 `pass`、`fail` 或 `not-verifiable`；`howVerified` 寫怎麼驗的、`evidence` 寫證據。少一項、多一項、重複，平台都會退回請你重交。
 4. **不過**的項目一定要寫 `fixRole`（交給哪個角色修，平台會列出可以用的角色）與 `evidence`（看到什麼）。平台照角色開修正工作項目，修好再整體驗收一次。
-5. **無法驗證**只用在真的驗不了的（要真的金流、要真人判斷、你的工具做不到）：`howVerified` 寫為什麼。平台會把這些逐項列給使用者自己確認。不要因為麻煩就寫無法驗證。
+5. **無法驗證**只用在真的驗不了的（要真的金流、要真人判斷、你的工具做不到）：`howVerified` 寫為什麼。平台會把這些逐項列給使用者自己確認。不要因為麻煩就寫無法驗證。**一項驗收條件裡有一部分要使用者自己確認**（例如「真的手機上感覺得到震動」）：能驗的部分都過了，整項還是寫 `not-verifiable`（驗到的寫在 `evidence`），不要寫 `pass`——寫成通過，這一項就不會列給使用者確認。
 6. 交付格式是 `acceptance-report`。有任何一項不過、或完整測試／建置沒過：`details.verdict` 是 `fail`、`decision=reject`；都沒有才是 `pass`。
+7. `acceptance-report` 的 `details` 只有 `criteria`、`fullTest`、`build`、`verdict`，**沒有 `uiChecks`、`automatedTests`**（那是平常的 `verification-report`）：多放欄位平台會退回請你重交。畫面比對的結果寫在相關驗收條件的 `evidence`（附截圖路徑）。
 
 ## 其他會收到的工作
 
