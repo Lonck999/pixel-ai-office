@@ -2,9 +2,17 @@ import { randomBytes } from 'node:crypto'
 import { copyFile, cp, mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
+  ACTIVE_RUN_STATUSES,
+  COMPANY_ENV_IDS,
+  COMPANY_ENV_INFO,
+  COMPANY_TIMELINE_MAX,
   CONFIG_FILES,
   OPTIONAL_CONFIG_FILES,
+  changeEnvironmentRequestSchema,
   companySettingsSchema,
+  containerEnvFor,
+  envSetName,
+  normalizeEnvs,
   createCompanyRequestSchema,
   formatPath,
   setPriorityRequestSchema,
@@ -13,9 +21,12 @@ import type {
   CompanyAction,
   CompanyChange,
   CompanyConfig,
+  CompanyEnvId,
+  CompanyEvent,
   CompanyRecord,
   ContainerState,
   CreateCompanyRequest,
+  EnvironmentsResponse,
   OfficeLayoutResponse,
   PlatformEvent,
   UpgradePreviewResponse,
@@ -26,10 +37,11 @@ import type {
 import { z } from 'zod'
 import { DockerError, MountSecurityError } from '../docker/dockerManager.ts'
 import type { DockerManager } from '../docker/dockerManager.ts'
+import { EnvImageError } from '../docker/envImages.ts'
 import type { PreparedImport, ProjectSourceService } from '../github/projectSource.ts'
 import type { CompanyStore } from './companyStore.ts'
 import { ConfigLoadError, loadCompanyConfigDir } from '../configLoader.ts'
-import { CompanyConfigUpgrader } from './companyUpgrade.ts'
+import { CompanyConfigUpgrader, NO_ACTIVITY } from './companyUpgrade.ts'
 import type { UpgradeActivity } from './companyUpgrade.ts'
 import { ServiceError } from './serviceError.ts'
 
@@ -95,6 +107,8 @@ export class CompanyService {
   private readonly upgrader: CompanyConfigUpgrader
   private readonly afterConfigChange: CompanyUpgradeOptions['afterConfigChange']
   private readonly projectSource: ProjectSourceService | undefined
+  /** 這家公司正在跑／排隊的工作（#103 換環境前要確認沒有）；跟升級用同一個來源 */
+  private activity: UpgradeActivity
   private queue: Promise<unknown> = Promise.resolve()
 
   constructor(options: CompanyServiceOptions) {
@@ -115,11 +129,13 @@ export class CompanyService {
     })
     this.afterConfigChange = options.upgrade?.afterConfigChange
     this.projectSource = options.projectSource
+    this.activity = options.upgrade?.activity ?? NO_ACTIVITY
   }
 
   /** 判斷能不能升級用的資料來源（index.ts 在流程引擎建好後接上） */
   setUpgradeActivity(activity: UpgradeActivity): void {
     this.upgrader.activity = activity
+    this.activity = activity
   }
 
   /** 發公司改變的事件；發不出去（訂閱者壞掉）不影響操作本身 */
@@ -182,7 +198,12 @@ export class CompanyService {
         prepared = await this.projectSource.prepareImport(req.source)
       }
       try {
-        return await this.createRecord(req, id, prepared)
+        // #103 選用環境：有填就照填的；沒填時，匯入的照倉庫內容偵測到的，從空的開始就是基礎環境
+        const envs =
+          req.envs !== undefined ? normalizeEnvs(req.envs) : (prepared?.detection?.envs ?? [])
+        // 這一組環境的映像檔還沒建就現在建（第一次要幾分鐘）；建不起來就什麼都不建立
+        const built = await this.ensureEnvImage(envs)
+        return await this.createRecord(req, id, prepared, envs, built)
       } finally {
         if (prepared) await this.projectSource?.discard(prepared)
       }
@@ -193,6 +214,8 @@ export class CompanyService {
     req: CreateCompanyRequest,
     id: string,
     prepared: PreparedImport | null,
+    envs: CompanyEnvId[],
+    built: { image: string; built: boolean; seconds: number; rebuilt?: boolean } | null,
   ): Promise<CompanyRecord> {
     {
       const all = await this.store.list()
@@ -224,7 +247,14 @@ export class CompanyService {
         },
         source: null,
         timeline: [],
+        environment: {
+          envs,
+          image: null,
+          probe: null,
+          detected: prepared?.detection ?? null,
+        },
       }
+      if (built?.built) this.note(record, 'env.image-built', this.builtText(envs, built))
       // 這家公司自己的一份設定（之後可以各自調整部門、流程、格局）
       await mkdir(this.store.configDir(id), { recursive: true })
       for (const file of Object.values(CONFIG_FILES)) {
@@ -248,9 +278,8 @@ export class CompanyService {
       await mkdir(this.store.workspaceDir(id), { recursive: true })
       await this.store.save(record)
       await this.dockerStep(record, async () => {
-        await this.docker.create({ companyId: id, workspaceDir: this.store.workspaceDir(id) })
-        await this.docker.start(id)
-        return this.initWorkspaceRepo(record)
+        await this.docker.create(this.containerTarget(record))
+        return this.startUp(record)
       })
       if (prepared && this.projectSource) {
         try {
@@ -275,7 +304,7 @@ export class CompanyService {
         record.timeline.push({
           at: this.now().toISOString(),
           type: 'source.imported',
-          text: `從 GitHub 匯入 ${src.repo} 的分支 ${src.baseBranch}（${src.baseCommit.slice(0, 7)}，${src.fileCount} 個檔案、${src.commitCount} 個 commit）當成工作區的 main；工作區沒有 remote、沒有憑證`,
+          text: `從 GitHub 匯入 ${src.repo} 的分支 ${src.baseBranch}（${src.baseCommit.slice(0, 7)}，${src.fileCount} 個檔案、${src.commitCount} 個 commit）當成工作區的 main；工作區沒有 remote、沒有憑證。${this.detectionText(record)}`,
           caseId: null,
         })
         record.updatedAt = this.now().toISOString()
@@ -356,14 +385,208 @@ export class CompanyService {
   private async ensureRunning(record: CompanyRecord): Promise<string | null> {
     let state = await this.docker.status(record.id)
     if (state === 'missing' || state === 'not-created') {
-      await this.docker.create({
-        companyId: record.id,
-        workspaceDir: this.store.workspaceDir(record.id),
-      })
+      // 容器不在了（被刪掉、或暫停時換了環境）：照這家公司的環境重建；映像檔不在就現在建
+      const built = await this.ensureEnvImage(record.environment.envs, 'docker')
+      if (built?.built) {
+        this.note(record, 'env.image-built', this.builtText(record.environment.envs, built))
+      }
+      await this.docker.create(this.containerTarget(record))
       state = 'created'
     }
-    if (state !== 'running') await this.docker.start(record.id)
+    if (state !== 'running') return this.startUp(record)
     return this.initWorkspaceRepo(record)
+  }
+
+  /* ───────── 容器的環境（#103，docs/20_容器環境說明.md） ───────── */
+
+  /** 這家公司的容器要用哪個映像檔、帶哪些環境變數 */
+  private containerTarget(record: CompanyRecord): {
+    companyId: string
+    workspaceDir: string
+    image: string
+    env: Record<string, string>
+  } {
+    const envs = normalizeEnvs(record.environment.envs)
+    return {
+      companyId: record.id,
+      workspaceDir: this.store.workspaceDir(record.id),
+      image: this.docker.images.tagFor(envs),
+      env: containerEnvFor(envs),
+    }
+  }
+
+  /**
+   * 啟動容器之後要做的事：有 PostgreSQL 就等它好（沒開就開）、工作區初始化成 git 倉庫、實際查一次版本。
+   * 回傳警告（容器正常但有東西沒做成），沒有就是 null
+   */
+  private async startUp(record: CompanyRecord): Promise<string | null> {
+    await this.docker.start(record.id)
+    const warnings: string[] = []
+    const envs = normalizeEnvs(record.environment.envs)
+    record.environment.image = this.docker.images.tagFor(envs)
+    if (envs.includes('postgres')) {
+      const pg = await this.docker.ensurePostgres(record.id)
+      if (!pg.ok) warnings.push(`容器裡測試用的 PostgreSQL 沒有啟動：${pg.result}`)
+    }
+    const repo = await this.initWorkspaceRepo(record)
+    if (repo) warnings.push(repo)
+    await this.probeInto(record)
+    return warnings.length > 0 ? warnings.join('；') : null
+  }
+
+  /** 在容器裡實際查版本，記在公司狀態（查不到就留原本的） */
+  private async probeInto(record: CompanyRecord): Promise<boolean> {
+    const probe = await this.docker.probeEnvironment(record.id).catch(() => null)
+    if (!probe) return false
+    record.environment.probe = {
+      at: this.now().toISOString(),
+      image: probe.image,
+      tools: probe.tools,
+    }
+    if (probe.image) record.environment.image = probe.image
+    return true
+  }
+
+  /**
+   * 啟動平台時呼叫：容器在跑、但還沒查過版本的公司（#103 之前開的公司）補查一次，
+   * 這樣「這家公司的環境」寫的是容器裡真的有的東西（舊容器沒有 python3、g++）
+   */
+  probeMissing(): Promise<number> {
+    return this.serial(async () => {
+      if (!this.docker.enabled) return 0
+      let n = 0
+      for (const rec of await this.store.list()) {
+        if (rec.status !== 'active' || rec.environment.probe) continue
+        try {
+          if ((await this.docker.status(rec.id)) !== 'running') continue
+          if (await this.probeInto(rec)) {
+            await this.store.save(rec)
+            n += 1
+          }
+        } catch {
+          // 查不到就算了：工作內容會寫「平台還沒查過」
+        }
+      }
+      return n
+    })
+  }
+
+  /**
+   * 這一組環境的映像檔還沒建（或基礎映像檔換了）就現在建。沒開 Docker 回 null。
+   * 建不起來：開公司／換環境時回 409（什麼都不動）；恢復公司時（as='docker'）當成容器錯誤記在 lastError
+   */
+  private async ensureEnvImage(
+    envs: readonly CompanyEnvId[],
+    as: 'service' | 'docker' = 'service',
+  ): Promise<{ image: string; built: boolean; seconds: number; rebuilt?: boolean } | null> {
+    if (!this.docker.enabled) return null
+    const list = normalizeEnvs(envs)
+    // 只有基礎環境：照舊（映像檔不在時，建立容器那一步會說要先 npm run docker:build-image）
+    if (list.length === 0) return null
+    try {
+      return await this.docker.images.ensure(list)
+    } catch (err) {
+      if (!(err instanceof EnvImageError)) throw err
+      if (as === 'docker') throw new DockerError(err.message)
+      throw new ServiceError(409, 'ENV_IMAGE_FAILED', err.message)
+    }
+  }
+
+  private builtText(
+    envs: readonly CompanyEnvId[],
+    built: { image: string; seconds: number; rebuilt?: boolean },
+  ): string {
+    return built.rebuilt
+      ? `基礎映像檔重建過，平台重建了「${envSetName(envs)}」的映像檔 ${built.image}（${built.seconds} 秒）`
+      : `第一次用到「${envSetName(envs)}」，平台建了映像檔 ${built.image}（${built.seconds} 秒）`
+  }
+
+  private detectionText(record: CompanyRecord): string {
+    const d = record.environment.detected
+    const chosen = envSetName(record.environment.envs)
+    if (!d) return `環境：${chosen}`
+    const found =
+      d.envs.length > 0 ? d.envs.map((e) => COMPANY_ENV_INFO[e].name).join('、') : '沒有'
+    return `從倉庫內容看出需要的選用環境：${found}；這家公司用的是「${chosen}」`
+  }
+
+  private note(record: CompanyRecord, type: CompanyEvent['type'], text: string): void {
+    record.timeline = [
+      ...record.timeline,
+      { at: this.now().toISOString(), type, text: text.slice(0, 4000), caseId: null },
+    ].slice(-COMPANY_TIMELINE_MAX)
+  }
+
+  /** 有哪些選用環境、每一組的映像檔建好了沒（開公司的表單用） */
+  async environments(): Promise<EnvironmentsResponse> {
+    const options = COMPANY_ENV_IDS.map((id) => ({ id, ...COMPANY_ENV_INFO[id] }))
+    const baseImage = this.docker.images.baseImage
+    if (!this.docker.enabled) {
+      return { dockerEnabled: false, baseImage, baseBuilt: false, options, images: [] }
+    }
+    try {
+      const { baseBuilt, images } = await this.docker.images.list()
+      return { dockerEnabled: true, baseImage, baseBuilt, options, images }
+    } catch {
+      // 連不到 Docker：照樣讓使用者選，開公司時會看到真正的錯誤
+      return { dockerEnabled: true, baseImage, baseBuilt: false, options, images: [] }
+    }
+  }
+
+  /**
+   * 換這家公司的環境：用新的映像檔重建容器，**工作區與家目錄 volume 都保留**。
+   * 有工作在排隊、執行中、暫停中就不能換（409）。選的環境跟現在一樣也會重建（基礎映像檔重建之後，用這個把公司搬到新的映像檔）。
+   * 映像檔建不起來：什麼都不動（原本的容器照常用）。
+   */
+  changeEnvironment(id: string, input: unknown): Promise<CompanyRecord> {
+    return this.serial(async () => {
+      const parsed = changeEnvironmentRequestSchema.safeParse(input ?? {}, {
+        error: zhTW.localeError,
+      })
+      if (!parsed.success) {
+        throw new ServiceError(
+          400,
+          'INVALID_REQUEST',
+          '環境的資料不對（要是 { "envs": ["python", "postgres", "cpp"] } 這種寫法）',
+          parsed.error.issues.map((i) => ({ path: formatPath(i.path), message: i.message })),
+        )
+      }
+      const record = await this.require(id)
+      this.rejectArchived(record, '換環境')
+      const active = this.activity
+        .runs(id)
+        .filter((r) => (ACTIVE_RUN_STATUSES as readonly string[]).includes(r.status))
+      if (active.length > 0) {
+        throw new ServiceError(
+          409,
+          'ENV_CHANGE_BLOCKED',
+          `公司「${record.name}」還有 ${active.length} 件工作在排隊、執行中或暫停中，現在不能換環境（換環境要重建容器）。等它們做完、或取消之後再換`,
+          { runs: active.map((r) => ({ id: r.id, agentId: r.agentId, status: r.status })) },
+        )
+      }
+      const envs = normalizeEnvs(parsed.data.envs)
+      const before = normalizeEnvs(record.environment.envs)
+      const built = await this.ensureEnvImage(envs)
+      if (built?.built) this.note(record, 'env.image-built', this.builtText(envs, built))
+      record.environment = { ...record.environment, envs, image: null, probe: null }
+      this.note(
+        record,
+        'env.changed',
+        before.join(',') === envs.join(',')
+          ? `用「${envSetName(envs)}」現在的映像檔重建容器（工作區與家目錄都保留）`
+          : `環境從「${envSetName(before)}」換成「${envSetName(envs)}」，重建容器（工作區與家目錄都保留）`,
+      )
+      await this.dockerStep(record, async () => {
+        // 只刪容器：工作區（主機資料夾）與家目錄 volume 都留著
+        await this.docker.remove(id)
+        // 暫停中的公司：容器先不建，恢復時照新的環境建
+        if (record.status !== 'active') return null
+        await this.docker.create(this.containerTarget(record))
+        return this.startUp(record)
+      })
+      await this.emit(record, 'environment')
+      return this.withLiveState(record)
+    })
   }
 
   /**

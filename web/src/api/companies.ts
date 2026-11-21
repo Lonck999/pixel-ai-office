@@ -1,10 +1,12 @@
 import type {
   ApiErrorResponse,
   CompanyAction,
+  CompanyEnvId,
   CompanyListResponse,
   CompanyRecord,
   CompanyResponse,
   CreateCompanyRequest,
+  EnvironmentsResponse,
   HealthResponse,
   UpgradePreviewResponse,
   UpgradeResultResponse,
@@ -68,6 +70,22 @@ export async function createCompany(body: CreateCompanyRequest): Promise<Company
 export async function companyAction(id: string, action: CompanyAction): Promise<CompanyRecord> {
   return (
     await request<CompanyResponse>('POST', `/api/companies/${encodeURIComponent(id)}/${action}`)
+  ).company
+}
+
+/* ───────── 容器的環境（#103，docs/20_容器環境說明.md） ───────── */
+
+/** 有哪些選用環境、每一組的映像檔建好了沒 */
+export function getEnvironments(): Promise<EnvironmentsResponse> {
+  return request<EnvironmentsResponse>('GET', '/api/environments')
+}
+
+/** 換這家公司的環境（重建容器；工作區與家目錄都保留）。有工作在跑時回 409 */
+export async function changeEnvironment(id: string, envs: CompanyEnvId[]): Promise<CompanyRecord> {
+  return (
+    await request<CompanyResponse>('PUT', `/api/companies/${encodeURIComponent(id)}/environment`, {
+      envs,
+    })
   ).company
 }
 

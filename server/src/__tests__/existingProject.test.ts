@@ -115,6 +115,39 @@ describe('現有專案：基準與各角色的工作內容（真的 git）', { t
     expect(report.sections.map((s) => s.title)).toContain('基準（開工前）')
   })
 
+  it('#103 這家公司有 python＋postgres：基準的工作內容多了「Python 的測試、要資料庫的測試怎麼跑」，每次派工都附「這家公司的環境」與這次工作自己的資料庫', async () => {
+    w = await createGitWorld()
+    w.h.companies.configs.get('acme')!.company.envs = ['python', 'postgres']
+    const c = await run(w, [], ONE)
+    expect(c.baseline).toMatchObject({ status: 'done' })
+    const spec = w.launcher.launched.find((s) => s.job.prompt.includes('## 基準（接手現有專案）'))!
+    expect(spec.job.prompt).toContain('**這家公司有 Python**')
+    expect(spec.job.prompt).toContain('**這家公司有 PostgreSQL**')
+    expect(spec.job.prompt).toContain('createdb "$PAO_PG_DATABASE"')
+    expect(spec.job.prompt).not.toContain('這家公司有 CMake')
+    expect(spec.job.prompt).not.toContain('要 Python、要資料庫伺服器')
+    // 環境那一段在基準的說明後面（平台最後才附），寫著這次工作自己的資料庫
+    expect(spec.job.prompt.indexOf('## 這家公司的環境')).toBeGreaterThan(
+      spec.job.prompt.indexOf('## 基準（接手現有專案）'),
+    )
+    expect(spec.database?.name).toMatch(/^pao_[a-z0-9_]+$/)
+    expect(spec.job.prompt).toContain(`\`${spec.database!.name}\``)
+    // 每一次派工都有，而且各用各的資料庫名稱
+    expect(w.launcher.launched.length).toBeGreaterThan(5)
+    expect(w.launcher.launched.every((s) => s.job.prompt.includes('## 這家公司的環境'))).toBe(true)
+    const names = w.launcher.launched.map((s) => s.database?.name)
+    expect(new Set(names).size).toBe(names.length)
+  })
+
+  it('沒有設選用環境的公司：基準的工作內容不多寫，跑不起來的照「這家公司的環境」寫沒有的東西處理', async () => {
+    w = await createGitWorld()
+    await run(w, [], ONE)
+    const spec = w.launcher.launched.find((s) => s.job.prompt.includes('## 基準（接手現有專案）'))!
+    expect(spec.job.prompt).not.toContain('這家公司有 Python')
+    expect(spec.job.prompt).not.toContain('這家公司有 PostgreSQL')
+    expect(spec.job.prompt).toContain('「這家公司的環境」寫**沒有**的東西')
+  })
+
   it('空的工作區：不是現有專案，不跑基準，工作內容沒有「現有專案」', async () => {
     w = await createGitWorld({ seed: false })
     const c = await run(w, [], ONE)
@@ -477,6 +510,8 @@ describe('推回 GitHub 的結果記在案件上', { timeout: 120_000 }, () => {
         baseBranch: 'main',
         commit: 'a'.repeat(40),
         partial: true,
+        excludedFiles: 0,
+        includePlatformDocs: false,
         createdAt: at,
         pushedAt: at,
         pushes: 1,

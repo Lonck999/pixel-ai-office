@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { OPTIONAL_CONFIG_FILES, fakeScenarioFileSchema, formatPath } from '@pixel-ai-office/shared'
 import type {
+  CompanyEnvId,
   CompanyStatus,
   DepartmentsFile,
   FakeCaseScript,
@@ -18,6 +19,8 @@ export interface FlowCompanyConfig {
     status: CompanyStatus
     /** 公司設定（userGate 的 settingKey 對應這裡的布林值） */
     settings: Record<string, unknown>
+    /** #103：這家公司選的選用環境（基準那一步照它決定能跑什麼）；沒給 = 只有基礎環境 */
+    envs?: CompanyEnvId[]
   }
   departments: DepartmentsFile
   flows: FlowsFile
@@ -77,7 +80,13 @@ export class StoreFlowDirectory implements FlowDirectory {
       this.cache.set(companyId, cfg)
     }
     return {
-      company: { id: rec.id, name: rec.name, status: rec.status, settings: rec.settings },
+      company: {
+        id: rec.id,
+        name: rec.name,
+        status: rec.status,
+        settings: rec.settings,
+        envs: rec.environment.envs,
+      },
       ...cfg,
     }
   }

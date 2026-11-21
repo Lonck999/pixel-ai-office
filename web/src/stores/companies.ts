@@ -1,6 +1,11 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
-import type { CompanyAction, CompanyRecord, CreateCompanyRequest } from '@pixel-ai-office/shared'
+import type {
+  CompanyAction,
+  CompanyEnvId,
+  CompanyRecord,
+  CreateCompanyRequest,
+} from '@pixel-ai-office/shared'
 import * as api from '@/api/companies'
 import { setPriority } from '@/api/building'
 import { applyCompanyEvent, mergeFetchedCompanies } from '@/building/companyEvents'
@@ -62,6 +67,22 @@ export const useCompaniesStore = defineStore('companies', () => {
     }
   }
 
+  /** #103 換環境（重建容器，可能要先建映像檔，會比較久）；成功回 true */
+  async function changeEnvironment(id: string, envs: CompanyEnvId[]): Promise<boolean> {
+    busyId.value = id
+    error.value = null
+    try {
+      await api.changeEnvironment(id, envs)
+      await load()
+      return true
+    } catch (err) {
+      fail(err)
+      return false
+    } finally {
+      busyId.value = null
+    }
+  }
+
   /** 設定／取消優先公司（大樓總覽 #67） */
   async function prioritize(id: string, priority: boolean): Promise<void> {
     busyId.value = id
@@ -94,6 +115,7 @@ export const useCompaniesStore = defineStore('companies', () => {
     load,
     create,
     act,
+    changeEnvironment,
     prioritize,
     applyEvent,
   }

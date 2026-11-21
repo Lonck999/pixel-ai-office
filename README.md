@@ -42,7 +42,8 @@
 | 指令 | 做什麼 |
 | --- | --- |
 | `npm install` | 安裝所有 workspace 的套件 |
-| `npm run docker:build-image` | 建 shared 與 agent-runner，再建立公司容器的基礎映像檔 `pixel-ai-office/company-base:dev`（含 Claude Code 與 agent-runner） |
+| `npm run docker:build-image` | 建 shared 與 agent-runner，再建立公司容器的基礎映像檔 `pixel-ai-office/company-base:dev`（含 Claude Code、agent-runner、Playwright、make／g++／python3／jq）。重建之後，已經開的公司要在公司清單按「換環境」→ 套用，才會換到新的映像檔 |
+| `npm run docker:build-envs` | 事先建選用環境（python、postgres、cpp）的映像檔變體；不建也可以，第一次有公司用到時平台會自己建（要等幾分鐘）。`-- python+postgres` 只建那一組。見 `docs/20_容器環境說明.md` |
 | `npm run dev:server` | 啟動後端（預設 http://127.0.0.1:3170，改檔自動重啟） |
 | `npm run dev:web` | 啟動前端開發伺服器（預設 http://127.0.0.1:5180，`/api` 轉到後端） |
 | `npm run start:overnight` | 真的跑一整晚：`node --env-file=.env server/dist/index.js`（先 `PAO_WEB_NO_DOTENV=1 npm run build`；`.env` 要有 claude 模式、`oauth-token-env`、`claude-events`、Telegram；沒有 `.env` 會直接失敗）。步驟與隔天早上檢查清單見 `docs/12_夜間自動模式說明.md` |
@@ -60,7 +61,9 @@
 ```
 config/defaults/        預設公司範本：company.json、departments.json、flows.json、layout.json、fake-scenario.json（假 agent 劇本，選用）
 config/history/         以前的預設範本（v1-11-agents = #88 之前、v2-16-agents = #92 之前），一鍵升級用來分辨哪些設定是使用者自己改的
-docker/company-base/    公司容器的 Dockerfile
+docker/company-base/    公司容器基礎映像檔的 Dockerfile
+docker/company-env/     選用環境（python、postgres、cpp）映像檔變體的 Dockerfile 與啟動腳本（docs/20_容器環境說明.md）
+scripts/                npm run docker:build-envs 用的腳本
 docs/                   需求、流程圖、時程、研究報告、骨架說明、進度紀錄
 shared/                 前後端共用：設定檔格式（zod schema）、跨檔驗證、API 型別、agent 事件格式
 agent-runner/           在公司容器裡跑一件工作的程式（fake 模式／Claude Agent SDK 模式）

@@ -263,6 +263,8 @@ describe('CasesView（#100、#101 接手現有專案）', () => {
     canPush: true,
     reason: null,
     secretFindings: [],
+    platformDocs: [],
+    platformDocsTruncated: false,
     pullRequest: null,
   }
 
@@ -381,6 +383,8 @@ describe('CasesView（#100、#101 接手現有專案）', () => {
       createdAt: T,
       pushedAt: T,
       pushes: 1,
+      excludedFiles: 0,
+      includePlatformDocs: false,
     }
     route((url, method) => {
       if (url === '/api/companies')
@@ -421,6 +425,77 @@ describe('CasesView（#100、#101 接手現有專案）', () => {
       expect(wrapper.find('[data-test="pr-done"]').text()).toContain('PR 開好了')
       expect(wrapper.find('[data-test="pr-url"]').attributes('href')).toBe(pr.url)
       expect(wrapper.find('[data-test="pr-state"]').text()).toContain('推的時候案件還沒完成')
+    } finally {
+      fc.pullRequest = saved
+    }
+  })
+
+  it('#103 預覽列出不會推的平台文件；預設不帶 includePlatformDocs，勾了才帶；推過的 PR 提醒不要改分支名稱', async () => {
+    const fc = flowCase as FlowCase
+    const saved = fc.pullRequest
+    const pr = {
+      url: 'https://github.example.invalid/my-org/shop/pull/7',
+      repo: 'my-org/shop',
+      branch: 'pao/case-1-case',
+      baseBranch: 'main',
+      commit: 'c'.repeat(40),
+      branchTip: 'd'.repeat(40),
+      partial: false,
+      createdAt: T,
+      pushedAt: T,
+      pushes: 1,
+      excludedFiles: 2,
+      includePlatformDocs: false,
+    }
+    const docs = ['docs/requirements/speed-up.md', 'verification/baseline.md']
+    route((url, method) => {
+      if (url === '/api/companies')
+        return json({ companies: [{ ...company, source: SOURCE, timeline: [] }] })
+      if (url === '/api/cases/case-1/pr/preview')
+        return json({ ...PREVIEW, partial: false, platformDocs: docs })
+      if (url === '/api/cases/case-1/pr' && method === 'POST') {
+        fc.pullRequest = pr
+        return json({ pullRequest: pr, pushed: true, created: true }, 201)
+      }
+      return null
+    })
+    try {
+      const wrapper = mount(CasesView)
+      await flushPromises()
+      await wrapper.find('[data-test="case-row"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-test="pr-rename-hint"]').exists()).toBe(false)
+      await wrapper.find('[data-test="pr-open"]').trigger('click')
+      await flushPromises()
+      const box = wrapper.find('[data-test="pr-platform-docs"]')
+      expect(box.text()).toContain('平台自己的文件（2 個）預設不會推進你的倉庫')
+      expect(box.text()).toContain('下面這些不會出現在 PR 裡')
+      const list = wrapper.find('[data-test="pr-platform-docs-list"]').text()
+      for (const d of docs) expect(list).toContain(d)
+      const include = wrapper.find('[data-test="pr-include-docs"]')
+      expect((include.element as HTMLInputElement).checked).toBe(false)
+      await wrapper.find('[data-test="pr-push"]').trigger('click')
+      await flushPromises()
+      expect(JSON.parse(String(calls('POST', '/api/cases/case-1/pr')[0]?.[1]?.body))).toEqual({})
+      expect(wrapper.find('[data-test="pr-excluded"]').text()).toContain(
+        '平台自己的文件 2 個沒有推',
+      )
+      const hint = wrapper.find('[data-test="pr-rename-hint"]').text()
+      expect(hint).toContain('改 PR 的標題')
+      expect(hint).toContain('不要改分支 pao/case-1-case 的名稱')
+      expect(hint).toContain('GitHub 會把這個 PR 關掉')
+      // 再推一次、這次勾「連平台文件一起推」
+      await wrapper.find('[data-test="pr-open"]').trigger('click')
+      await flushPromises()
+      await wrapper.find('[data-test="pr-include-docs"]').setValue(true)
+      expect(wrapper.find('[data-test="pr-platform-docs"]').text()).toContain(
+        '下面這些會出現在 PR 裡',
+      )
+      await wrapper.find('[data-test="pr-push"]').trigger('click')
+      await flushPromises()
+      expect(JSON.parse(String(calls('POST', '/api/cases/case-1/pr')[1]?.[1]?.body))).toEqual({
+        includePlatformDocs: true,
+      })
     } finally {
       fc.pullRequest = saved
     }

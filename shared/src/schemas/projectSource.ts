@@ -108,6 +108,9 @@ export const COMPANY_EVENT_TYPES = [
   'pr.pushed',
   'pr.blocked',
   'pr.failed',
+  // #103：換環境、第一次用到某一組環境時建映像檔
+  'env.changed',
+  'env.image-built',
 ] as const
 export const companyEventSchema = z
   .object({
@@ -139,6 +142,15 @@ export const casePullRequestSchema = z
     pushedAt: z.iso.datetime(),
     /** 推了幾次（同一個案件再推只會往前推進同一個分支） */
     pushes: z.number().int().min(1),
+    /**
+     * #103：推上去的分支現在的最後一個 commit。沒有拿掉平台文件時就是 commit 本身；
+     * 拿掉了就是平台在主機上多做的那一個「不含平台文件」的 commit（舊資料沒有這個欄位）
+     */
+    branchTip: sha.optional(),
+    /** #103：這次推的分支裡拿掉了幾個平台自己的文件（0 = 沒有拿掉，或使用者選了一起推） */
+    excludedFiles: z.number().int().min(0).default(0),
+    /** #103：使用者選了「連平台文件一起推」 */
+    includePlatformDocs: z.boolean().default(false),
   })
   .strict()
 export type CasePullRequest = z.infer<typeof casePullRequestSchema>
@@ -197,6 +209,12 @@ export interface PrPreviewResponse {
   filesTruncated: boolean
   /** 新的 commit 裡機密掃描找到的（只有路徑與規則）；有東西就不能推 */
   secretFindings: SecretFinding[]
+  /**
+   * #103：平台自己的文件（需求、架構、排程、交接、基準、驗證報告…）——預設**不會**推進來源倉庫。
+   * 這裡列的就是會被留下來不推的檔案；使用者勾「連平台文件一起推」才會推
+   */
+  platformDocs: string[]
+  platformDocsTruncated: boolean
   /** 之前推過的 PR（沒有就是 null） */
   pullRequest: CasePullRequest | null
   /** 現在能不能推；不能的原因 */
@@ -208,6 +226,8 @@ export const pushPrRequestSchema = z
   .object({
     /** 案件還沒結案也要推（PR 會標成還沒完成的版本） */
     partial: z.boolean().optional(),
+    /** #103：連平台自己的文件一起推（預設不推） */
+    includePlatformDocs: z.boolean().optional(),
   })
   .strict()
 export type PushPrRequest = z.infer<typeof pushPrRequestSchema>

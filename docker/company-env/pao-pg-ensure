@@ -1,0 +1,86 @@
+#!/bin/bash
+# 確認這家公司容器裡「只給測試用」的 PostgreSQL 有在跑；沒有就啟動（第一次會先建立資料庫叢集）。
+#
+# - 以一般使用者（node）執行，不需要 root；伺服器的擁有者與超級使用者都是 node
+# - 只聽 127.0.0.1:5432，本機連線不用密碼（trust）——只有這個容器裡的程式連得到，這些連線資料不是機密
+# - 資料放在家目錄 volume（~/.pao/postgres/data）：容器重新啟動、換環境重建容器之後資料還在；
+#   PostgreSQL 的主版本換了、或資料壞到啟動不了，就整個重建（這是測試用的資料，可以丟）
+# - 誰都可以重複執行（平台啟動容器後會跑一次；agent 連不上時也可以跑）：用檔案鎖排隊，已經在跑就直接結束
+# 輸出最後一行：running（本來就在跑）／started（剛啟動）／initialised（新建叢集後啟動）／reinitialised（重建後啟動）
+set -u
+PGBIN=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1)
+if [ -z "$PGBIN" ] || [ ! -x "$PGBIN/initdb" ]; then
+  echo "這個容器沒有裝 PostgreSQL（這家公司的環境沒有選 postgres）" >&2
+  exit 3
+fi
+ROOT="$HOME/.pao/postgres"
+DATA="$ROOT/data"
+LOG="$ROOT/server.log"
+HOST=127.0.0.1
+PORT=5432
+mkdir -p "$ROOT" || { echo "建立不了 $ROOT" >&2; exit 4; }
+exec 9>"$ROOT/.lock"
+flock -w 180 9 || { echo "等不到鎖（另一個 pao-pg-ensure 跑太久）" >&2; exit 4; }
+
+result=running
+if "$PGBIN/pg_isready" -q -h "$HOST" -p "$PORT"; then
+  echo "$result"
+  exit 0
+fi
+
+init_cluster() {
+  rm -rf "$DATA"
+  "$PGBIN/initdb" -D "$DATA" -U node --auth=trust -E UTF8 --locale=C.UTF-8 >"$ROOT/initdb.log" 2>&1 || {
+    echo "建立資料庫叢集失敗：" >&2
+    tail -n 20 "$ROOT/initdb.log" >&2
+    return 1
+  }
+  # 測試用：只聽本機；不等磁碟寫入（比較快，資料本來就可以丟）
+  cat >>"$DATA/postgresql.conf" <<EOF
+listen_addresses = '$HOST'
+port = $PORT
+unix_socket_directories = '/tmp'
+max_connections = 100
+fsync = off
+synchronous_commit = off
+full_page_writes = off
+EOF
+}
+
+start_server() {
+  # 上次容器被停掉時留下的 postmaster.pid：容器裡的程序編號很小、很容易剛好對到別的程序，PostgreSQL 會以為自己還在跑
+  if [ -f "$DATA/postmaster.pid" ] && ! pgrep -u "$(id -u)" -x postgres >/dev/null 2>&1; then
+    rm -f "$DATA/postmaster.pid"
+  fi
+  # 9>&-：不把鎖檔的檔案代號傳給伺服器（不然伺服器活著的時候鎖一直放不掉，下一次 pao-pg-ensure 會等到逾時）
+  # 不把這次工作的環境變數帶進伺服器：平台在工作結束後會結束所有帶 PAO_RUN_ID 的程序，資料庫伺服器不能被算進去
+  env -u PAO_RUN_ID -u PAO_PORT_BASE -u PAO_PORT_COUNT -u PORT -u PAO_PG_DATABASE -u PAO_DATABASE_URL \
+    setsid "$PGBIN/pg_ctl" -D "$DATA" -l "$LOG" -w -t 60 start >/dev/null 2>&1 9>&-
+}
+
+major=$("$PGBIN/postgres" -V | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+if [ -f "$DATA/PG_VERSION" ] && [ "$(cat "$DATA/PG_VERSION")" != "$major" ]; then
+  echo "資料是 PostgreSQL $(cat "$DATA/PG_VERSION") 建的，現在是 $major：重建（測試資料不保留）" >&2
+  init_cluster || exit 5
+  result=reinitialised
+elif [ ! -f "$DATA/PG_VERSION" ]; then
+  init_cluster || exit 5
+  result=initialised
+else
+  result=started
+fi
+
+if ! start_server; then
+  echo "PostgreSQL 啟動失敗，重建資料庫叢集再試一次（測試資料不保留）。原本的訊息：" >&2
+  tail -n 15 "$LOG" >&2 2>/dev/null
+  "$PGBIN/pg_ctl" -D "$DATA" -m immediate stop >/dev/null 2>&1
+  init_cluster || exit 5
+  result=reinitialised
+  if ! start_server; then
+    echo "PostgreSQL 重建之後還是啟動不了：" >&2
+    tail -n 20 "$LOG" >&2 2>/dev/null
+    exit 6
+  fi
+fi
+"$PGBIN/pg_isready" -q -h "$HOST" -p "$PORT" || { echo "PostgreSQL 啟動了但連不上 $HOST:$PORT" >&2; exit 6; }
+echo "$result"

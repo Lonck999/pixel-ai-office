@@ -1,9 +1,15 @@
 import { mkdir, stat } from 'node:fs/promises'
 import { basename, posix, relative, resolve, isAbsolute } from 'node:path'
 import type { ContainerState } from '@pixel-ai-office/shared'
-import { CONTAINER_STATES } from '@pixel-ai-office/shared'
+import {
+  CONTAINER_STATES,
+  ENV_PROBE_SCRIPT,
+  PG_ENSURE_COMMAND,
+  parseEnvProbe,
+} from '@pixel-ai-office/shared'
 import type { DockerSettings } from '../config.ts'
 import type { CommandResult, CommandRunner } from './commandRunner.ts'
+import { EnvImages } from './envImages.ts'
 
 /** 所有平台建立的 Docker 物件都掛這兩個標籤，方便查詢與清理 */
 export const LABEL_MANAGED = 'pixel-ai-office.managed'
@@ -41,6 +47,10 @@ export interface ContainerTarget {
   companyId: string
   /** 主機上這家公司的工作區資料夾（綁定到容器的 /workspace） */
   workspaceDir: string
+  /** #103：這家公司用的映像檔（選用環境的變體）；不給 = 基礎映像檔 */
+  image?: string
+  /** #103：容器建立時就設好的環境變數（不是機密：PAO_ENVS、PGHOST…）；名稱只能是大寫英文與底線 */
+  env?: Record<string, string>
 }
 
 interface MountSpec {
@@ -212,10 +222,23 @@ function assertSafeHostPath(p: string, what: string): void {
 export class DockerManager {
   private readonly settings: DockerSettings
   private readonly run: CommandRunner
+  /** #103：選用環境的映像檔變體（第一次用到才建） */
+  readonly images: EnvImages
 
-  constructor(settings: DockerSettings, run: CommandRunner) {
+  constructor(
+    settings: DockerSettings,
+    run: CommandRunner,
+    log?: (level: 'info' | 'warn' | 'error', message: string, data?: object) => void,
+  ) {
     this.settings = settings
     this.run = run
+    this.images = new EnvImages({
+      bin: settings.bin,
+      baseImage: settings.image,
+      contextDir: settings.envContextDir ?? resolve('docker', 'company-env'),
+      run,
+      ...(log ? { log } : {}),
+    })
   }
 
   get enabled(): boolean {
@@ -267,7 +290,13 @@ export class DockerManager {
         `type=bind,source=${resolve(s.skills.dir)},target=${s.skills.target},readonly`,
       )
     }
-    args.push('--workdir', s.containerWorkspace, '--init', s.image)
+    for (const [k, v] of Object.entries(target.env ?? {})) {
+      if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(k) || !/^[A-Za-z0-9.,_-]{0,100}$/.test(v)) {
+        throw new DockerError(`容器的環境變數格式不對：${k}`)
+      }
+      args.push('--env', `${k}=${v}`)
+    }
+    args.push('--workdir', s.containerWorkspace, '--init', target.image ?? s.image)
     assertSafeMounts(args, s.credentialsFile)
     assertSafeSkillsMounts(args, s.skills ?? null)
     return args
@@ -312,7 +341,13 @@ export class DockerManager {
     await this.checkCredentialsFile()
     await mkdir(target.workspaceDir, { recursive: true })
     if (this.settings.skills) await mkdir(this.settings.skills.dir, { recursive: true })
-    await this.exec('檢查映像檔', ['image', 'inspect', '--format', '{{.Id}}', this.settings.image])
+    await this.exec('檢查映像檔', [
+      'image',
+      'inspect',
+      '--format',
+      '{{.Id}}',
+      target.image ?? this.settings.image,
+    ])
     await this.exec('建立 volume', [
       'volume',
       'create',
@@ -356,6 +391,47 @@ export class DockerManager {
     const r = await this.run(this.settings.bin, this.buildInitWorkspaceRepoArgs(companyId))
     if (r.code !== 0) return { ok: false, result: explain('初始化工作區 git 倉庫', r) }
     return { ok: true, result: r.stdout.trim() }
+  }
+
+  /**
+   * #103：確認容器裡測試用的 PostgreSQL 有在跑（映像檔的啟動指令已經開過一次；這裡等它好、沒開就開）。
+   * 以容器裡的一般使用者執行，不需要 root。失敗不丟錯，回原因
+   */
+  async ensurePostgres(companyId: string): Promise<{ ok: boolean; result: string }> {
+    if (!this.enabled) return { ok: false, result: 'docker 沒開' }
+    const r = await this.run(
+      this.settings.bin,
+      ['exec', this.containerName(companyId), PG_ENSURE_COMMAND],
+      { timeoutMs: 240_000 },
+    )
+    const out = (r.stdout.trim().split(/\r?\n/).at(-1) ?? '').trim()
+    if (r.code !== 0) {
+      return {
+        ok: false,
+        result: (r.stderr || r.stdout).trim().slice(-400) || `結束代碼 ${r.code}`,
+      }
+    }
+    return { ok: true, result: out }
+  }
+
+  /** #103：在容器裡實際查有哪些工具、什麼版本（給「這家公司的環境」用）；查不到回 null */
+  async probeEnvironment(
+    companyId: string,
+  ): Promise<{ image: string; tools: Record<string, string> } | null> {
+    if (!this.enabled) return null
+    const name = this.containerName(companyId)
+    const r = await this.run(this.settings.bin, ['exec', name, 'sh', '-c', ENV_PROBE_SCRIPT])
+    if (r.code !== 0) return null
+    const tools = parseEnvProbe(r.stdout)
+    if (Object.keys(tools).length === 0) return null
+    const img = await this.run(this.settings.bin, [
+      'container',
+      'inspect',
+      '--format',
+      '{{.Config.Image}}',
+      name,
+    ])
+    return { image: img.code === 0 ? img.stdout.trim().slice(0, 300) : '', tools }
   }
 
   /**

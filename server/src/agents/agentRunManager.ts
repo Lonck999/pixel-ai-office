@@ -1,8 +1,13 @@
 import { randomBytes } from 'node:crypto'
 import { join, posix } from 'node:path'
 import {
+  ENV_SECTION_TITLE,
   LineSplitter,
+  describeCompanyEnvironment,
   fakeScriptSchema,
+  normalizeEnvs,
+  pgDatabaseUrl,
+  pgRunDatabase,
   formatPath,
   parseAgentEventLine,
   quotaResetsText,
@@ -75,12 +80,32 @@ export interface AgentRunManagerSettings {
 /** 工作內容最後附的連接埠說明（每次啟動重新附，換成這次分到的區段） */
 export const PORT_SECTION_TITLE = '## 這次工作可以用的連接埠'
 export function withPortSection(prompt: string, ports: { base: number; count: number }): string {
-  const at = prompt.indexOf(`\n\n${PORT_SECTION_TITLE}`)
-  const head = at >= 0 ? prompt.slice(0, at) : prompt
+  return withRunSections(prompt, null, ports)
+}
+
+/**
+ * 工作內容最後由平台附的段落（每次啟動重新附）：「這家公司的環境」（#103，有給才附）＋「這次工作可以用的連接埠」。
+ * 重新排隊再啟動時，先把上次附的拿掉再附這次的（連接埠區段、資料庫名稱可能不一樣）
+ */
+export function withRunSections(
+  prompt: string,
+  environment: string | null,
+  ports: { base: number; count: number } | null,
+): string {
+  let head = prompt
+  for (const title of [ENV_SECTION_TITLE, PORT_SECTION_TITLE]) {
+    const at = head.indexOf(`\n\n${title}`)
+    if (at >= 0) head = head.slice(0, at)
+  }
+  const parts = [head]
+  if (environment) parts.push('', environment)
+  if (ports) parts.push('', portSection(ports))
+  return parts.join('\n')
+}
+
+function portSection(ports: { base: number; count: number }): string {
   const last = ports.base + ports.count - 1
   return [
-    head,
-    '',
     PORT_SECTION_TITLE,
     `- 只能用 ${ports.base}～${last}（環境變數 \`PAO_PORT_BASE=${ports.base}\`、\`PAO_PORT_COUNT=${ports.count}\`；\`PORT\` 已經設成 ${ports.base}）。同一個容器裡同時有別的工作在跑、各用各的一段，用別的連接埠會撞到別人。`,
     '- 你啟動的伺服器、資料庫、瀏覽器，做完要自己停掉；這次工作結束後，平台會強制結束還留著的程序。',
@@ -847,7 +872,24 @@ export class AgentRunManager {
       portCfg && portBlock !== null
         ? { base: portCfg.base + portBlock * portCfg.count, count: portCfg.count }
         : null
-    if (ports) run.prompt = withPortSection(run.prompt, ports).slice(0, 100_000)
+    // #103：這家公司的環境（裝了什麼、PostgreSQL 怎麼連）每次派工都附；有 PostgreSQL 而且在容器裡跑，這次工作有自己的資料庫名稱
+    const inContainer = this.o.launcher.kind === 'docker'
+    const envs = normalizeEnvs(company.environment?.envs)
+    const database =
+      inContainer && envs.includes('postgres')
+        ? { name: pgRunDatabase(run.id), url: pgDatabaseUrl(pgRunDatabase(run.id)) }
+        : null
+    const envSection = company.environment
+      ? describeCompanyEnvironment({
+          envs,
+          probe: company.environment.probe,
+          inContainer,
+          runDatabase: database?.name ?? null,
+        })
+      : null
+    if (ports || envSection) {
+      run.prompt = withRunSections(run.prompt, envSection, ports).slice(0, 100_000)
+    }
     const job: RunnerJob = {
       v: 1,
       runId: run.id,
@@ -870,6 +912,7 @@ export class AgentRunManager {
         job,
         companyId: run.companyId,
         containerName: company.containerName,
+        ...(database ? { database } : {}),
       })
     } catch (err) {
       run.status = 'failed'
@@ -1064,7 +1107,8 @@ export class AgentRunManager {
     // 這次工作留下的程序（忘了關的伺服器等）：清掉之後才把連接埠區段讓給下一件
     const cleaning = (proc.handle.cleanup ? proc.handle.cleanup() : Promise.resolve(null))
       .then((r) => {
-        if (r && r.killed !== 0) this.log('info', `工作 ${run.id} 結束後清理：${r.note}`)
+        if (r && (r.killed !== 0 || r.note.includes('資料庫')))
+          this.log('info', `工作 ${run.id} 結束後清理：${r.note}`)
       })
       .catch((err: unknown) => this.log('warn', `工作 ${run.id} 結束後清理失敗：${String(err)}`))
       .then(() => {

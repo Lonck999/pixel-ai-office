@@ -11,6 +11,7 @@ import type {
   CasePullRequest,
   CaseStatus,
   CompanyResponse,
+  DetectEnvironmentResponse,
   FlowCase,
   GithubStatusResponse,
   PrPreviewResponse,
@@ -39,6 +40,8 @@ import {
   ProjectSourceService,
   buildPrBody,
   hostExecRunner,
+  platformDocDirOf,
+  platformDocsToExclude,
   redactSecrets,
   workspaceCredentialProblems,
 } from '../github/projectSource.ts'
@@ -843,6 +846,335 @@ describe('推回：開新分支、開 PR', () => {
       statusCode: 403,
     })
     await expect(svc.preview('case-1')).rejects.toMatchObject({ code: 'GITHUB_DISABLED' })
+  })
+})
+
+describe('推回：平台自己的文件預設不推（#103）', () => {
+  const PLATFORM = [
+    '-c',
+    'user.name=Pixel AI Office',
+    '-c',
+    'user.email=platform@pixel-ai-office.invalid',
+  ]
+  const BRANCH = 'pao/case-1-speed-up-report'
+
+  /** 平台替 agent commit 文件（跟 workspaceGit 用同一個身分） */
+  async function platformCommit(dir: string, files: Record<string, string>, message: string) {
+    for (const [path, content] of Object.entries(files)) {
+      await mkdir(join(dir, path, '..'), { recursive: true })
+      await writeFile(join(dir, path), content)
+      sh(dir, '-c', 'core.autocrlf=false', 'add', '-f', '--', path)
+    }
+    sh(dir, ...PLATFORM, 'commit', '-q', '-m', message)
+  }
+
+  /** 匯入之前，來源倉庫本來就有的檔案 */
+  async function addToRemote(files: Record<string, string>): Promise<void> {
+    const seed = join(root, 'seed')
+    for (const [path, content] of Object.entries(files)) {
+      await commitFile(seed, path, content, `原本就有：${path}`)
+    }
+    sh(seed, 'push', '-q', bare, 'main')
+  }
+
+  const DOCS = [
+    'docs/cases/case-1/交接文件.md',
+    'docs/requirements/speed-up.md',
+    'verification/baseline.md',
+  ]
+
+  /** 一個做完的案件：工程師改了程式、加了專案自己的說明；平台 commit 了三份自己的文件 */
+  async function finishedCase(): Promise<string> {
+    const ws = await importCompany()
+    addCase('case-1', 'closed')
+    await platformCommit(ws, { 'verification/baseline.md': '# 基準\n' }, '文件：基準')
+    await platformCommit(ws, { 'docs/requirements/speed-up.md': '# 需求\n' }, '文件：需求')
+    await commitFile(
+      ws,
+      'src/sum.js',
+      'export const sum = (a, b) => Number(a) + Number(b)\n',
+      '修正：加總',
+    )
+    await commitFile(ws, 'docs/notes.md', '# 專案自己的說明\n', '文件：說明')
+    await platformCommit(ws, { 'docs/cases/case-1/交接文件.md': '# 交接\n' }, '文件：交接')
+    return ws
+  }
+
+  const tree = (ref: string): string[] =>
+    sh(bare, '-c', 'core.quotePath=false', 'ls-tree', '-r', '--name-only', ref).split('\n').sort()
+  const push = (payload: Record<string, unknown> = {}) =>
+    app.inject({ method: 'POST', url: '/api/cases/case-1/pr', payload })
+  const noForce = (): void => {
+    const pushes = hostCalls.filter((c) => c.command === 'git' && c.args.includes('push'))
+    expect(pushes.length).toBeGreaterThan(0)
+    for (const p of pushes) {
+      expect(
+        p.args.some((a) => /^(--force|-f|--force-with-lease.*|--mirror|--delete|-d)$/.test(a)),
+      ).toBe(false)
+      expect(p.args.some((a) => a.startsWith('+'))).toBe(false)
+      expect(p.args.at(-1)).toBe(`refs/heads/${BRANCH}:refs/heads/${BRANCH}`)
+    }
+  }
+
+  it('預覽列出會留下來不推的檔案（只有平台文件位置底下、匯入之後才新增的）；專案自己的新文件不在裡面', async () => {
+    await finishedCase()
+    const p = (
+      await app.inject({ method: 'GET', url: '/api/cases/case-1/pr/preview' })
+    ).json() as PrPreviewResponse
+    expect(p.platformDocs).toEqual(DOCS)
+    expect(p.platformDocsTruncated).toBe(false)
+    expect(p.files.map((f) => f.path)).toEqual(
+      expect.arrayContaining([...DOCS, 'docs/notes.md', 'src/sum.js']),
+    )
+    expect(p.canPush).toBe(true)
+  })
+
+  it('預設：推上去的分支沒有平台文件（多一個只刪那些檔案的 commit）；工作區的歷史原封不動、目標分支沒動、沒有強制推', async () => {
+    const ws = await finishedCase()
+    const head = sh(ws, 'rev-parse', 'main')
+    const baseTip = remoteHead('refs/heads/main')
+    hostCalls = []
+    const res = await push()
+    expect(res.statusCode, res.body).toBe(201)
+    const out = res.json() as PushPrResponse
+    const tip = remoteHead(`refs/heads/${BRANCH}`)
+    expect(out.pullRequest).toMatchObject({
+      commit: head,
+      branchTip: tip,
+      excludedFiles: 3,
+      includePlatformDocs: false,
+    })
+    // 分支的最後一個 commit 接在工作區 main 的 commit 後面，只刪了那三個檔案
+    expect(tip).not.toBe(head)
+    expect(sh(bare, 'rev-parse', `${tip}^`)).toBe(head)
+    expect(sh(bare, 'rev-list', '--parents', '-n', '1', tip).split(' ')).toHaveLength(2)
+    expect(
+      sh(bare, '-c', 'core.quotePath=false', 'diff', '--name-status', '--no-renames', head, tip)
+        .split('\n')
+        .sort(),
+    ).toEqual(DOCS.map((d) => `D\t${d}`))
+    const files = tree(tip)
+    for (const d of DOCS) expect(files).not.toContain(d)
+    expect(files).toEqual(expect.arrayContaining(['docs/notes.md', 'src/sum.js', 'package.json']))
+    expect(sh(bare, 'log', '-1', '--format=%s', tip)).toContain(
+      '平台自己的文件不放進這個分支（3 個檔案',
+    )
+    // PR 會看到的改動（目標分支…新分支）裡沒有平台文件
+    expect(
+      sh(bare, '-c', 'core.quotePath=false', 'diff', '--name-only', `${baseTip}...${tip}`)
+        .split('\n')
+        .sort(),
+    ).toEqual(['docs/notes.md', 'src/sum.js'])
+    // 其他都沒動
+    expect(remoteHead('refs/heads/main')).toBe(baseTip)
+    expect(sh(ws, 'rev-parse', 'main')).toBe(head)
+    expect(sh(ws, 'status', '--porcelain')).toBe('')
+    for (const d of DOCS) expect(existsSync(join(ws, d)), d).toBe(true)
+    noForce()
+    expect(ghState().created?.[0]?.body).toContain('3 個檔案）沒有放進這個分支')
+    // 再按一次：遠端已經是這個內容，不推、不多做 commit
+    hostCalls = []
+    const again = (await push()).json() as PushPrResponse
+    expect(again).toMatchObject({ pushed: false, created: false })
+    expect(remoteHead(`refs/heads/${BRANCH}`)).toBe(tip)
+    expect(hostCalls.some((c) => c.command === 'git' && c.args.includes('push'))).toBe(false)
+  })
+
+  it('勾「連平台文件一起推」：推的就是工作區 main 的 commit，文件都在', async () => {
+    const ws = await finishedCase()
+    const head = sh(ws, 'rev-parse', 'main')
+    const out = (await push({ includePlatformDocs: true })).json() as PushPrResponse
+    expect(out.pullRequest).toMatchObject({
+      commit: head,
+      branchTip: head,
+      excludedFiles: 0,
+      includePlatformDocs: true,
+    })
+    expect(remoteHead(`refs/heads/${BRANCH}`)).toBe(head)
+    expect(tree(head)).toEqual(expect.arrayContaining(DOCS))
+    expect(ghState().created?.[0]?.body).not.toContain('沒有放進這個分支')
+    // includePlatformDocs 要是布林值
+    expect((await push({ includePlatformDocs: 'yes' })).statusCode).toBe(400)
+  })
+
+  it('匯入時就有的檔案與專案自己的文件資料夾永遠不碰：改過照推；那個資料夾裡工程師新增的也照推，只有平台 commit 新增的留下', async () => {
+    await addToRemote({
+      'docs/architecture/overview.md': '# 專案原本的架構說明\n',
+      'verification/README.md': '# 專案原本的驗證說明\n',
+    })
+    const ws = await importCompany()
+    addCase('case-1', 'closed')
+    // 平台的文件 commit 改了原本就有的檔案（文件部門更新）、也新增了一份
+    await platformCommit(
+      ws,
+      {
+        'docs/architecture/overview.md': '# 專案原本的架構說明\n\n更新過\n',
+        'docs/architecture/speed-up.md': '# 這個案件的架構\n',
+        'verification/wi-1.md': '# 驗證報告\n',
+      },
+      '文件：架構與驗證',
+    )
+    // 工程師自己在專案的文件資料夾加了一份
+    await commitFile(ws, 'docs/architecture/caching.md', '# 快取怎麼做\n', '文件：快取說明')
+    await commitFile(ws, 'src/sum.js', 'export const sum = (a, b) => a + b + 0\n', '修正')
+    const p = (
+      await app.inject({ method: 'GET', url: '/api/cases/case-1/pr/preview' })
+    ).json() as PrPreviewResponse
+    expect(p.platformDocs).toEqual(['docs/architecture/speed-up.md', 'verification/wi-1.md'])
+    hostCalls = []
+    expect((await push()).statusCode).toBe(201)
+    const tip = remoteHead(`refs/heads/${BRANCH}`)
+    const files = tree(tip)
+    expect(files).toEqual(
+      expect.arrayContaining([
+        'docs/architecture/overview.md',
+        'docs/architecture/caching.md',
+        'verification/README.md',
+      ]),
+    )
+    expect(files).not.toContain('docs/architecture/speed-up.md')
+    expect(files).not.toContain('verification/wi-1.md')
+    // 原本就有的檔案：推上去的是改過的內容，不是被拿掉、也不是被還原
+    expect(sh(bare, 'show', `${tip}:docs/architecture/overview.md`)).toContain('更新過')
+    expect(sh(bare, 'show', `${tip}:verification/README.md`)).toBe('# 專案原本的驗證說明')
+    noForce()
+  })
+
+  it('推過之後案件又有新的 commit 與新的平台文件：分支只往前（接在上次推的後面），新舊平台文件都不在', async () => {
+    const ws = await finishedCase()
+    await push()
+    const tip1 = remoteHead(`refs/heads/${BRANCH}`)
+    await commitFile(
+      ws,
+      'src/sum.js',
+      'export const sum = (a, b) => Number(a) + Number(b) // v2\n',
+      '修正：v2',
+    )
+    await platformCommit(ws, { 'docs/handover/speed-up.md': '# 交接\n' }, '文件：交接 v2')
+    const head2 = sh(ws, 'rev-parse', 'main')
+    hostCalls = []
+    const out = (await push()).json() as PushPrResponse
+    expect(out).toMatchObject({ pushed: true, created: false })
+    expect(out.pullRequest).toMatchObject({ commit: head2, excludedFiles: 4, pushes: 2 })
+    const tip2 = remoteHead(`refs/heads/${BRANCH}`)
+    expect(out.pullRequest.branchTip).toBe(tip2)
+    // 遠端上次的 commit 還在歷史上（沒有改寫），工作區新的 commit 也在
+    sh(bare, 'merge-base', '--is-ancestor', tip1, tip2)
+    sh(bare, 'merge-base', '--is-ancestor', head2, tip2)
+    const files = tree(tip2)
+    for (const d of [...DOCS, 'docs/handover/speed-up.md']) expect(files).not.toContain(d)
+    expect(sh(bare, 'show', `${tip2}:src/sum.js`)).toContain('v2')
+    noForce()
+  })
+
+  it('先連文件一起推、之後改成不推：接著多一個刪掉那些檔案的 commit（不改寫已經推上去的）；反過來也只往前', async () => {
+    const ws = await finishedCase()
+    const head = sh(ws, 'rev-parse', 'main')
+    await push({ includePlatformDocs: true })
+    expect(remoteHead(`refs/heads/${BRANCH}`)).toBe(head)
+    hostCalls = []
+    const off = (await push()).json() as PushPrResponse
+    const tip = remoteHead(`refs/heads/${BRANCH}`)
+    expect(off).toMatchObject({ pushed: true })
+    expect(sh(bare, 'rev-parse', `${tip}^`)).toBe(head)
+    for (const d of DOCS) expect(tree(tip)).not.toContain(d)
+    noForce()
+    hostCalls = []
+    const on = (await push({ includePlatformDocs: true })).json() as PushPrResponse
+    const tip3 = remoteHead(`refs/heads/${BRANCH}`)
+    expect(on.pullRequest).toMatchObject({ branchTip: tip3, excludedFiles: 0 })
+    expect(sh(bare, 'rev-parse', `${tip3}^`)).toBe(tip)
+    expect(tree(tip3)).toEqual(expect.arrayContaining(DOCS))
+    noForce()
+  })
+
+  it('平台推過（拿掉文件）之後有人直接改了那個分支：照樣不強制推，409，遠端不變', async () => {
+    await finishedCase()
+    await push()
+    const other = join(root, 'other-b')
+    sh(root, 'clone', '-q', '--branch', BRANCH, bare, other)
+    await commitFile(other, 'hotfix.txt', '別人改的\n', '別人直接改')
+    sh(other, 'push', '-q', 'origin', BRANCH)
+    const theirs = remoteHead(`refs/heads/${BRANCH}`)
+    const res = await push()
+    expect(res.statusCode).toBe(409)
+    expect((res.json() as { error: { code: string } }).error.code).toBe('PR_NOT_FAST_FORWARD')
+    expect(remoteHead(`refs/heads/${BRANCH}`)).toBe(theirs)
+  })
+
+  it('匯入時偵測環境：倉庫有 pyproject.toml 與 compose 裡的 postgres → 提議 python＋postgres；沒指定就照偵測到的，指定了就照指定的，偵測結果都記著', async () => {
+    await addToRemote({
+      'pyproject.toml': '[project]\nname = "sample"\n',
+      'docker-compose.yml': 'services:\n  db:\n    image: postgres:16\n',
+    })
+    // 先看（不建立任何東西）
+    const detect = await app.inject({
+      method: 'POST',
+      url: '/api/github/detect-environment',
+      payload: { repo: REPO },
+    })
+    expect(detect.statusCode, detect.body).toBe(200)
+    const d = detect.json() as DetectEnvironmentResponse
+    expect(d).toMatchObject({ repo: REPO, branch: 'main', commit: remoteHead('refs/heads/main') })
+    expect(d.detection.envs).toEqual(['python', 'postgres'])
+    expect(d.detection.reasons).toEqual([
+      { env: 'python', file: 'pyproject.toml', reason: '有 pyproject.toml（Python 專案的設定檔）' },
+      { env: 'postgres', file: 'docker-compose.yml', reason: 'compose 檔用了 postgres:16 映像檔' },
+    ])
+    expect(await store.list()).toEqual([])
+    expect(existsSync(join(dataDir, 'tmp')) ? await readdir(join(dataDir, 'tmp')) : []).toEqual([])
+    // 沒指定環境：照偵測到的
+    await importCompany()
+    const auto = (await store.get('acme'))!
+    expect(auto.environment.envs).toEqual(['python', 'postgres'])
+    expect(auto.environment.detected?.envs).toEqual(['python', 'postgres'])
+    expect(auto.timeline[0]!.text).toContain('從倉庫內容看出需要的選用環境：Python、PostgreSQL')
+    // 使用者改掉（只要 python）：照他選的，偵測到的照樣記著
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/companies',
+      payload: { name: '第二家', id: 'acme2', source: { repo: REPO }, envs: ['python'] },
+    })
+    expect(res.statusCode, res.body).toBe(201)
+    const chosen = (await store.get('acme2'))!
+    expect(chosen.environment.envs).toEqual(['python'])
+    expect(chosen.environment.detected?.envs).toEqual(['python', 'postgres'])
+    expect(chosen.timeline[0]!.text).toContain('這家公司用的是「基礎環境＋Python」')
+    // 不在允許清單的倉庫：偵測也不行（跟匯入同一套檢查）
+    const no = await app.inject({
+      method: 'POST',
+      url: '/api/github/detect-environment',
+      payload: { repo: 'someone-else/x' },
+    })
+    expect(no.statusCode).toBe(403)
+  })
+
+  it('規則本身（純函式）：三個條件——匯入後才新增、在平台文件位置、那個位置原本不存在或是平台 commit 新增的', () => {
+    const added = [
+      'docs/requirements/a.md',
+      'docs/architecture/platform.md',
+      'docs/architecture/engineer.md',
+      'docs/notes.md',
+      'docs/requirementsX/b.md',
+      'src/docs/plans/c.md',
+      'verification/r.md',
+      'prototype/index.html',
+    ]
+    expect(
+      platformDocsToExclude({
+        added,
+        dirsInBase: new Set(['docs/architecture']),
+        addedByPlatform: new Set(['docs/architecture/platform.md']),
+      }),
+    ).toEqual([
+      'docs/architecture/platform.md',
+      'docs/requirements/a.md',
+      'prototype/index.html',
+      'verification/r.md',
+    ])
+    expect(platformDocDirOf('docs/cases/case-1/x.md')).toBe('docs/cases')
+    expect(platformDocDirOf('docs/casesX/x.md')).toBeNull()
+    expect(platformDocDirOf('verification')).toBeNull()
   })
 })
 

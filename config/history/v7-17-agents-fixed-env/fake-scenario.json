@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "steps": 2,
+  "stepMs": 300,
+  "options": 0,
+  "workItems": [
+    {
+      "title": "介面版面與視覺風格",
+      "doneWhen": "手機與電腦兩種尺寸的可點原型，使用流程寫好",
+      "role": "ui-ux",
+      "priority": "must",
+      "estimateMinutes": 10,
+      "dueAfterMinutes": 10
+    },
+    {
+      "title": "互動與載入中／錯誤／空資料狀態",
+      "doneWhen": "每個畫面的互動回饋與各種狀態都有設計",
+      "role": "interaction",
+      "dependsOn": [1],
+      "priority": "important",
+      "estimateMinutes": 8,
+      "dueAfterMinutes": 20
+    },
+    {
+      "title": "資料表與 migration",
+      "doneWhen": "schema、migration、種子資料可以跑，查詢有測試",
+      "role": "db",
+      "priority": "must",
+      "estimateMinutes": 10,
+      "dueAfterMinutes": 10
+    },
+    {
+      "title": "API 與商業邏輯",
+      "doneWhen": "API 照架構文件的介面回應，權限檢查與單元測試通過",
+      "role": "backend",
+      "dependsOn": [3],
+      "priority": "must",
+      "estimateMinutes": 15,
+      "dueAfterMinutes": 30
+    },
+    {
+      "title": "畫面與串接 API",
+      "doneWhen": "畫面跟設計稿一致、串好 API，手機與電腦都能操作",
+      "role": "frontend",
+      "dependsOn": [1, 2, 4],
+      "priority": "must",
+      "estimateMinutes": 15,
+      "dueAfterMinutes": 50
+    }
+  ],
+  "rules": [
+    {
+      "department": "requirements",
+      "nth": 1,
+      "decision": "question",
+      "question": "這個功能主要是給誰用的？（一次只問一題）"
+    },
+    {
+      "department": "requirements",
+      "nth": 2,
+      "requests": [
+        {
+          "kind": "query",
+          "to": "research",
+          "agent": "requirement-research",
+          "ask": "找 2～3 個類似的產品，比較別人怎麼做、誰做得比較好"
+        }
+      ]
+    },
+    {
+      "department": "requirements",
+      "nth": 3,
+      "needsUi": true
+    },
+    {
+      "department": "planning",
+      "agent": "architect",
+      "nth": 1,
+      "requests": [
+        {
+          "kind": "query",
+          "to": "research",
+          "agent": "tech-research",
+          "ask": "查現成的套件、技術做法、費用與授權"
+        }
+      ]
+    }
+  ]
+}

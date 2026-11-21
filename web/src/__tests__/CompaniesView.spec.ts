@@ -3,6 +3,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import type {
   CompanyRecord,
+  DetectEnvironmentResponse,
+  EnvironmentsResponse,
   GithubStatusResponse,
   UpgradeStatusResponse,
 } from '@pixel-ai-office/shared'
@@ -24,6 +26,7 @@ function company(over: Partial<CompanyRecord> = {}): CompanyRecord {
     container: { name: 'pao-company-acme', state: 'running', lastError: null },
     source: null,
     timeline: [],
+    environment: { envs: [], image: null, probe: null, detected: null },
     ...over,
   }
 }
@@ -64,11 +67,45 @@ const GITHUB_OFF: GithubStatusResponse = {
   reason: '「接手現有專案」沒有開',
 }
 let githubStatus: GithubStatusResponse = GITHUB_OFF
+// 容器的環境（#103）：有哪些選用環境、映像檔建好了沒；匯入前的偵測
+const BASE_IMAGE = 'pixel-ai-office/company-base:dev'
+const ENVIRONMENTS: EnvironmentsResponse = {
+  dockerEnabled: true,
+  baseImage: BASE_IMAGE,
+  baseBuilt: true,
+  options: [
+    { id: 'python', name: 'Python', summary: 'python3＋pip＋venv＋uv' },
+    { id: 'postgres', name: 'PostgreSQL', summary: '只給測試用的 PostgreSQL' },
+    { id: 'cpp', name: 'C/C++（CMake）', summary: 'cmake＋ninja' },
+  ],
+  images: [
+    { envs: ['python'], image: `${BASE_IMAGE}-python`, state: 'built' },
+    { envs: ['postgres'], image: `${BASE_IMAGE}-postgres`, state: 'missing' },
+    { envs: ['python', 'postgres'], image: `${BASE_IMAGE}-python-postgres`, state: 'stale' },
+  ],
+}
+let environments: EnvironmentsResponse = ENVIRONMENTS
+const DETECTED: DetectEnvironmentResponse = {
+  repo: 'my-org/shop',
+  branch: 'develop',
+  commit: 'abcdef1234567890abcdef1234567890abcdef12',
+  fileCount: 120,
+  detection: {
+    envs: ['python', 'postgres'],
+    reasons: [
+      { env: 'python', file: 'pyproject.toml', reason: '有 pyproject.toml（Python 專案的設定檔）' },
+      { env: 'postgres', file: 'docker-compose.yml', reason: 'compose 檔用了 postgres:16 映像檔' },
+    ],
+  },
+}
+let detectCalls: unknown[] = []
 
 beforeEach(() => {
   setActivePinia(createPinia())
   upgradeStatus = { templateVersion: 'cfg-new', companies: [] }
   githubStatus = GITHUB_OFF
+  environments = ENVIRONMENTS
+  detectCalls = []
   fetchMock = vi.fn<typeof fetch>()
   // 部門分工升級狀態（#89）與接手現有專案的開關（#100）另外回答，不佔用各測試排好的回應順序
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
@@ -76,7 +113,11 @@ beforeEach(() => {
       ? Promise.resolve(json(upgradeStatus))
       : String(input) === '/api/github/status'
         ? Promise.resolve(json(githubStatus))
-        : fetchMock(input as string, init),
+        : String(input) === '/api/environments'
+          ? Promise.resolve(json(environments))
+          : String(input) === '/api/github/detect-environment'
+            ? (detectCalls.push(JSON.parse(String(init?.body))), Promise.resolve(json(DETECTED)))
+            : fetchMock(input as string, init),
   )
 })
 
@@ -309,7 +350,28 @@ describe('CompaniesView（#100 接手現有專案）', () => {
     await wrapper.find('input[name="name"]').setValue('接手的店')
     await wrapper.find('input[name="repo"]').setValue(' my-org/shop ')
     await wrapper.find('input[name="branch"]').setValue('develop')
-    expect(wrapper.find('button[type="submit"]').text()).toBe('匯入並開公司')
+    // #103：第一次按只是看這個倉庫需要什麼環境（還沒開公司），把提議顯示出來
+    expect(wrapper.find('button[type="submit"]').text()).toBe('下一步：看這個倉庫需要什麼環境')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(detectCalls).toEqual([{ repo: 'my-org/shop', branch: 'develop' }])
+    expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'POST')).toBe(false)
+    const det = wrapper.find('[data-test="env-detected"]').text()
+    expect(det).toContain('建議用「基礎環境＋Python＋PostgreSQL」')
+    expect(det).toContain('pyproject.toml')
+    expect(det).toContain('compose 檔用了 postgres:16 映像檔')
+    expect((wrapper.find('[data-test="env-python"]').element as HTMLInputElement).checked).toBe(
+      true,
+    )
+    expect((wrapper.find('[data-test="env-postgres"]').element as HTMLInputElement).checked).toBe(
+      true,
+    )
+    expect((wrapper.find('[data-test="env-cpp"]').element as HTMLInputElement).checked).toBe(false)
+    // 這一組的映像檔要重建：先告訴使用者要等
+    expect(wrapper.find('[data-test="env-image-hint"]').text()).toContain('要重建')
+    // 使用者改掉提議（不要 PostgreSQL）再確認
+    await wrapper.find('[data-test="env-postgres"]').setValue(false)
+    expect(wrapper.find('button[type="submit"]').text()).toBe('匯入並開公司（基礎環境＋Python）')
     await wrapper.find('form').trigger('submit')
     await flushPromises()
     const post = fetchMock.mock.calls.find(([, i]) => i?.method === 'POST')!
@@ -317,6 +379,7 @@ describe('CompaniesView（#100 接手現有專案）', () => {
       name: '接手的店',
       priority: false,
       source: { repo: 'my-org/shop', branch: 'develop' },
+      envs: ['python'],
     })
     const src = wrapper.find('[data-test="company-source"]').text()
     expect(src).toContain('my-org/shop')
@@ -386,5 +449,92 @@ describe('CompaniesView（#89 部門分工升級）', () => {
     )
     expect(wrapper.find('[data-testid="upgrade-dialog"]').text()).toContain('沒辦法保留')
     wrapper.unmount()
+  })
+
+  it('#103 開公司時選環境：三個選項都在；勾了才送 envs；還沒建映像檔的組合先提示要等', async () => {
+    fetchMock
+      .mockResolvedValueOnce(json({ companies: [] }))
+      .mockResolvedValueOnce(json({ company: company() }, 201))
+      .mockResolvedValueOnce(json({ companies: [company()] }))
+    const wrapper = mount(CompaniesView)
+    await flushPromises()
+    const choices = wrapper.find('[data-test="env-choices"]')
+    expect(choices.text()).toContain('不選 = 只有基礎環境')
+    for (const name of ['Python', 'PostgreSQL', 'C/C++（CMake）'])
+      expect(choices.text()).toContain(name)
+    expect(wrapper.find('[data-test="env-image-hint"]').exists()).toBe(false)
+    await wrapper.find('[data-test="env-postgres"]').setValue(true)
+    expect(wrapper.find('[data-test="env-image-hint"]').text()).toContain(
+      '第一次用到「基礎環境＋PostgreSQL」',
+    )
+    await wrapper.find('input[name="name"]').setValue('甲公司')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    const post = fetchMock.mock.calls.find(([, i]) => i?.method === 'POST')!
+    expect(JSON.parse(String(post[1]?.body))).toEqual({
+      name: '甲公司',
+      priority: false,
+      envs: ['postgres'],
+    })
+  })
+
+  it('#103 公司清單顯示環境；換環境送 PUT（會重建容器的說明在旁邊）；後端說有工作在跑就顯示原因', async () => {
+    const before = company({
+      environment: {
+        envs: ['python'],
+        image: `${BASE_IMAGE}-python`,
+        probe: null,
+        detected: { envs: ['python', 'postgres'], reasons: [] },
+      },
+    })
+    const after = company({
+      environment: { ...before.environment, envs: ['python', 'postgres'] },
+    })
+    fetchMock
+      .mockResolvedValueOnce(json({ companies: [before] }))
+      .mockResolvedValueOnce(
+        json(
+          {
+            error: {
+              code: 'ENV_CHANGE_BLOCKED',
+              message: '還有 1 件工作在排隊、執行中或暫停中，現在不能換環境',
+            },
+          },
+          409,
+        ),
+      )
+      .mockResolvedValueOnce(json({ company: after }))
+      .mockResolvedValueOnce(json({ companies: [after] }))
+    const wrapper = mount(CompaniesView)
+    await flushPromises()
+    const env = wrapper.find('[data-test="company-env"]')
+    expect(env.text()).toContain('環境：基礎環境＋Python')
+    expect(env.text()).toContain(`${BASE_IMAGE}-python`)
+    expect(wrapper.find('[data-test="company-env-detected"]').text()).toContain(
+      '基礎環境＋Python＋PostgreSQL',
+    )
+    await wrapper.find('[data-test="env-edit"]').trigger('click')
+    const editor = wrapper.find('[data-test="env-editor"]')
+    expect(editor.text()).toContain('工作區與容器的家目錄都保留')
+    expect((editor.find('[data-test="env-edit-python"]').element as HTMLInputElement).checked).toBe(
+      true,
+    )
+    await editor.find('[data-test="env-edit-postgres"]').setValue(true)
+    await editor.find('[data-test="env-apply"]').trigger('click')
+    await flushPromises()
+    const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit]
+    expect(url).toBe('/api/companies/acme/environment')
+    expect(init.method).toBe('PUT')
+    expect(JSON.parse(String(init.body))).toEqual({ envs: ['python', 'postgres'] })
+    // 被擋下：原因顯示出來，編輯區還開著
+    expect(wrapper.find('[role="alert"]').text()).toContain('現在不能換環境')
+    expect(wrapper.find('[data-test="env-editor"]').exists()).toBe(true)
+    // 再按一次成功：收起來、顯示新的環境
+    await wrapper.find('[data-test="env-apply"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="env-editor"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="company-env"]').text()).toContain(
+      '環境：基礎環境＋Python＋PostgreSQL',
+    )
   })
 })

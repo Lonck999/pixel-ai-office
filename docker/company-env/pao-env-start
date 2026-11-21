@@ -1,0 +1,7 @@
+#!/bin/bash
+# 公司容器（選用環境變體）的啟動指令：有裝 PostgreSQL 就先啟動，然後保持容器開著。
+# 以一般使用者（node）執行，不需要 root。PostgreSQL 啟動失敗不讓容器起不來（平台之後會再試、並把原因告訴使用者）。
+if ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1; then
+  pao-pg-ensure || echo "pao-env-start：PostgreSQL 沒有啟動（見上面的訊息）" >&2
+fi
+exec sleep infinity

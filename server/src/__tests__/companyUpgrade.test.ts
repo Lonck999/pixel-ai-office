@@ -876,20 +876,26 @@ describe('#98／#99 流程收斂後的 17 個 agent 公司 → 流程缺口的�
 
 describe('#100／#101 角色實跑後的 17 個 agent 公司 → 接手現有專案（基準報告、現有專案與優化案件的工作說明）', () => {
   const V5_TEMPLATE_DIR = join(HISTORY_DIR, 'v5-17-agents-real-run')
+  // #103 之後又多了 5 份（共同規則等不再寫死「沒有 Python」，改成看平台寫的「這家公司的環境」）
   const CHANGED = [
+    'prompts/_preamble.md',
     'prompts/architect.md',
+    'prompts/db-engineer.md',
     'prompts/development.md',
     'prompts/documentation.md',
     'prompts/optimizer.md',
+    'prompts/planning.md',
     'prompts/pm.md',
     'prompts/requirements.md',
     'prompts/review.md',
     'prompts/scheduler.md',
+    'prompts/skills.md',
+    'prompts/tech-research.md',
     'prompts/test-engineer.md',
     'prompts/verification.md',
   ]
 
-  it('預覽：基準是 v5-17-agents-real-run，agent、工具權限、關卡、流程都一樣，多了基準報告格式、10 份工作說明更新', async () => {
+  it('預覽：基準是 v5-17-agents-real-run，agent、工具權限、關卡、流程都一樣，多了基準報告格式、15 份工作說明更新', async () => {
     await legacyCompany('c17c', V5_TEMPLATE_DIR)
     const p = await service.previewUpgrade('c17c')
     expect(p.state).toBe('available')
@@ -942,14 +948,14 @@ describe('#100／#101 角色實跑後的 17 個 agent 公司 → 接手現有專
     expect((await service.upgrade('c17c')).changed).toBe(true)
   })
 
-  it('使用者改過審查的工作說明：保留他的那一份，其他 9 份換成新版', async () => {
+  it('使用者改過審查的工作說明：保留他的那一份，其他 14 份換成新版', async () => {
     await legacyCompany('c17c', V5_TEMPLATE_DIR)
     const dir = store.configDir('c17c')
     const mine = '# 審查部門\n\n我自己寫的審查規則\n'
     await writeFile(join(dir, 'prompts', 'review.md'), mine)
     const p = await service.previewUpgrade('c17c')
     expect(p.customised).toBe(true)
-    expect(p.prompts.updated).toHaveLength(9)
+    expect(p.prompts.updated).toHaveLength(14)
     expect(p.prompts.updated).not.toContain('prompts/review.md')
     await service.upgrade('c17c')
     expect(await readFile(join(dir, 'prompts', 'review.md'), 'utf8')).toBe(mine)
@@ -962,7 +968,7 @@ describe('#100／#101 角色實跑後的 17 個 agent 公司 → 接手現有專
 describe('接手現有專案（v6）的公司 → 實跑後的修正（測試工程師寫得了測試工具的設定、3 份工作說明）', () => {
   const V6_TEMPLATE_DIR = join(HISTORY_DIR, 'v6-17-agents-existing-projects')
 
-  it('預覽：基準是 v6-17-agents-existing-projects，只有 testing 工具權限與 3 份工作說明變了', async () => {
+  it('預覽：基準是 v6-17-agents-existing-projects，testing 工具權限變了、11 份工作說明變了（3 份實跑後的修正＋#103 的環境說明）', async () => {
     await legacyCompany('c17d', V6_TEMPLATE_DIR)
     const p = await service.previewUpgrade('c17d')
     expect(p.state).toBe('available')
@@ -976,9 +982,17 @@ describe('接手現有專案（v6）的公司 → 實跑後的修正（測試工
     expect(p.deliverableFormats.added).toEqual([])
     expect(p.gates.added).toEqual([])
     expect([...p.prompts.updated].sort()).toEqual([
+      'prompts/_preamble.md',
       'prompts/architect.md',
+      'prompts/db-engineer.md',
+      'prompts/development.md',
+      'prompts/planning.md',
+      'prompts/requirements.md',
       'prompts/scheduler.md',
+      'prompts/skills.md',
+      'prompts/tech-research.md',
       'prompts/test-engineer.md',
+      'prompts/verification.md',
     ])
     expect(p.blockers.ok).toBe(true)
   })
@@ -1002,5 +1016,82 @@ describe('接手現有專案（v6）的公司 → 實跑後的修正（測試工
     await service.rollbackUpgrade('c17d')
     const back = await snapshot(dir)
     for (const [k, buf] of before) expect(back.get(k)!.equals(buf), k).toBe(true)
+  })
+})
+
+describe('#103 之前的公司（v7：工作說明寫死「沒有 Python」）→ 改成看平台寫的「這家公司的環境」', () => {
+  const V7_TEMPLATE_DIR = join(HISTORY_DIR, 'v7-17-agents-fixed-env')
+  const ENV_PROMPTS = [
+    'prompts/_preamble.md',
+    'prompts/architect.md',
+    'prompts/db-engineer.md',
+    'prompts/development.md',
+    'prompts/planning.md',
+    'prompts/requirements.md',
+    'prompts/scheduler.md',
+    'prompts/skills.md',
+    'prompts/tech-research.md',
+    'prompts/test-engineer.md',
+    'prompts/verification.md',
+  ]
+
+  it('預覽：基準是 v7-17-agents-fixed-env，agent、工具權限、流程都沒變，只有 11 份工作說明更新', async () => {
+    await legacyCompany('c17e', V7_TEMPLATE_DIR)
+    const p = await service.previewUpgrade('c17e')
+    expect(p.state).toBe('available')
+    expect(p.baseline).toBe('v7-17-agents-fixed-env')
+    expect(p.customised).toBe(false)
+    expect(p.agentsBefore).toBe(17)
+    expect(p.agentsAfter).toBe(17)
+    expect(p.agents.added).toEqual([])
+    expect(p.agents.removed).toEqual([])
+    expect(p.toolProfiles.changed).toEqual([])
+    expect(p.deliverableFormats.added).toEqual([])
+    expect(p.gates.added).toEqual([])
+    expect(p.gates.removed).toEqual([])
+    expect([...p.prompts.updated].sort()).toEqual(ENV_PROMPTS)
+    expect(p.blockers.ok).toBe(true)
+  })
+
+  it('升級 → 共同規則不再寫「沒有 Python」、改成看「這家公司的環境」；還原回到升級前', async () => {
+    await legacyCompany('c17e', V7_TEMPLATE_DIR)
+    const dir = store.configDir('c17e')
+    const before = await snapshot(dir)
+    const preamble = () => readFile(join(dir, 'prompts', '_preamble.md'), 'utf8')
+    expect(await preamble()).toContain('**沒有 Python**')
+    expect((await service.upgrade('c17e')).changed).toBe(true)
+    expect(await preamble()).not.toContain('沒有 Python')
+    expect(await preamble()).toContain('「這家公司的環境」')
+    expect(await snapshot(dir).then((m) => m.get('departments.json'))).toEqual(
+      await readFile(join(TEMPLATE_DIR, 'departments.json')),
+    )
+    expect((await service.previewUpgrade('c17e')).state).toBe('current')
+    await service.rollbackUpgrade('c17e')
+    const back = await snapshot(dir)
+    for (const [k, buf] of before) expect(back.get(k)!.equals(buf), k).toBe(true)
+    expect(await preamble()).toContain('**沒有 Python**')
+  })
+
+  it('使用者改過共同規則：保留他的那一份（列為自己改的），其他 10 份換成新版', async () => {
+    await legacyCompany('c17e', V7_TEMPLATE_DIR)
+    const dir = store.configDir('c17e')
+    const mine = '# 共同規則\n\n我自己寫的共同規則\n'
+    await writeFile(join(dir, 'prompts', '_preamble.md'), mine)
+    const p = await service.previewUpgrade('c17e')
+    expect(p.customised).toBe(true)
+    expect(p.prompts.updated).toHaveLength(10)
+    expect(p.prompts.updated).not.toContain('prompts/_preamble.md')
+    await service.upgrade('c17e')
+    expect(await readFile(join(dir, 'prompts', '_preamble.md'), 'utf8')).toBe(mine)
+    expect(await readFile(join(dir, 'prompts', 'planning.md'))).toEqual(
+      await readFile(join(TEMPLATE_DIR, 'prompts', 'planning.md')),
+    )
+  })
+
+  it('有工作在跑：不能升級（409）', async () => {
+    await legacyCompany('c17e', V7_TEMPLATE_DIR)
+    runs = [runOf('running')]
+    const res = await app.inject({ method: 'POST', url: '/api/companies/c17e/upgrade' })
+    expect(res.statusCode).toBe(409)
   })
 })

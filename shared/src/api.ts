@@ -1,6 +1,11 @@
 import { z } from 'zod'
 import { idSchema, nameSchema } from './schemas/common.ts'
 import { companySettingsSchema, companyStatusSchema } from './schemas/company.ts'
+import {
+  COMPANY_ENV_IDS,
+  companyEnvIdSchema,
+  companyEnvironmentSchema,
+} from './schemas/companyEnvironment.ts'
 import type { LayoutFile } from './schemas/layout.ts'
 import {
   companyEventSchema,
@@ -58,6 +63,13 @@ export const companyRecordSchema = z
     source: companySourceSchema.nullable().default(null),
     /** #100：匯入與推回的紀錄（新的在後面） */
     timeline: z.array(companyEventSchema).default([]),
+    /** #103：這家公司容器的環境（舊的狀態檔沒有這個欄位＝只有基礎環境、還沒查過版本） */
+    environment: companyEnvironmentSchema.default({
+      envs: [],
+      image: null,
+      probe: null,
+      detected: null,
+    }),
   })
   .strict()
 export type CompanyRecord = z.infer<typeof companyRecordSchema>
@@ -71,6 +83,11 @@ export const createCompanyRequestSchema = z
     settings: companySettingsSchema.partial().optional(),
     /** #100：從 GitHub 匯入現有專案（主機要先設 PAO_GITHUB_ALLOWED_OWNERS） */
     source: companySourceRequestSchema.optional(),
+    /**
+     * #103：選用環境（python、postgres、cpp，可以複選）。不填：從空的開始 = 只有基礎環境；
+     * 從 GitHub 匯入 = 照倉庫內容偵測到的。有填（空陣列也算）就照填的
+     */
+    envs: z.array(companyEnvIdSchema).max(COMPANY_ENV_IDS.length).optional(),
   })
   .strict()
 export type CreateCompanyRequest = z.infer<typeof createCompanyRequestSchema>

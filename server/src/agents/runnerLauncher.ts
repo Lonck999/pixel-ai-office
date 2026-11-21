@@ -1,5 +1,10 @@
 import { execFile, spawn } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import {
+  PG_DROP_RUN_COMMAND,
+  PG_RUN_DATABASE_PATTERN,
+  pgDatabaseUrl,
+} from '@pixel-ai-office/shared'
 import type { RunnerJob } from '@pixel-ai-office/shared'
 import type { ClaudeAuthMode } from '../config.ts'
 import type { CommandRunner } from '../docker/commandRunner.ts'
@@ -44,8 +49,15 @@ export const RUN_PORT_COUNT = 20
  * 給這次工作的環境變數（都不是機密）：PAO_RUN_ID（平台用它找這次工作留下的程序）、
  * PAO_PORT_BASE／PAO_PORT_COUNT（這次工作可以用的連接埠區段）、PORT（= 區段的第一個）
  */
-export function runEnv(job: RunnerJob): Record<string, string> {
+export function runEnv(
+  job: RunnerJob,
+  database?: { name: string; url: string },
+): Record<string, string> {
   const env: Record<string, string> = { PAO_RUN_ID: job.runId }
+  if (database) {
+    env.PAO_PG_DATABASE = database.name
+    env.PAO_DATABASE_URL = database.url
+  }
   if (job.ports) {
     env.PAO_PORT_BASE = String(job.ports.base)
     env.PAO_PORT_COUNT = String(job.ports.count)
@@ -152,6 +164,11 @@ export interface LaunchSpec {
   companyId: string
   /** docker：容器名稱 */
   containerName: string
+  /**
+   * #103：這家公司有 PostgreSQL 時，這次工作自己的資料庫（名稱與連線網址，都不是機密）。
+   * 放進環境變數 PAO_PG_DATABASE／PAO_DATABASE_URL；工作結束後平台把這個名稱（與它加底線開頭的）的資料庫刪掉
+   */
+  database?: { name: string; url: string }
 }
 
 export interface RunnerHandle {
@@ -175,6 +192,16 @@ export interface RunnerLauncher {
   launch(spec: LaunchSpec): RunnerHandle
 }
 
+/** #103：工作結束後，在容器裡刪掉這次工作的資料庫（`pao-pg-drop-run <名稱>`）的 docker 參數 */
+export function buildDropRunDatabaseArgs(spec: {
+  containerName: string
+  database?: { name: string }
+}): string[] {
+  const name = spec.database?.name ?? ''
+  if (!PG_RUN_DATABASE_PATTERN.test(name)) throw new Error(`資料庫名稱格式不對：${name}`)
+  return ['exec', spec.containerName, PG_DROP_RUN_COMMAND, name]
+}
+
 export interface ExecArgsOptions {
   containerName: string
   runId: string
@@ -195,7 +222,15 @@ export function buildExecArgs(o: ExecArgsOptions): string[] {
   const args = ['exec', '-i', '--workdir', o.workdir]
   if (o.passOauthToken) args.push('--env', OAUTH_TOKEN_ENV)
   for (const [k, v] of Object.entries(o.env ?? {})) {
-    if (!/^(PAO_[A-Z_]+|PORT)$/.test(k) || !/^[A-Za-z0-9-]{1,100}$/.test(v)) {
+    // PAO_PG_DATABASE／PAO_DATABASE_URL（#103）：只能是平台算出來的那一種寫法（測試用資料庫，沒有密碼）
+    const ok =
+      k === 'PAO_PG_DATABASE'
+        ? PG_RUN_DATABASE_PATTERN.test(v)
+        : k === 'PAO_DATABASE_URL'
+          ? v.startsWith(pgDatabaseUrl('')) &&
+            PG_RUN_DATABASE_PATTERN.test(v.slice(pgDatabaseUrl('').length))
+          : /^(PAO_[A-Z_]+|PORT)$/.test(k) && /^[A-Za-z0-9-]{1,100}$/.test(v)
+    if (!ok) {
       throw new Error(`工作的環境變數格式不對：${k}`)
     }
     args.push('--env', `${k}=${v}`)
@@ -345,7 +380,7 @@ export class DockerExecLauncher implements RunnerLauncher {
       runnerPath: this.o.runnerPath,
       workdir: containerWorkdir(this.o.workdir, spec.job.cwd),
       passOauthToken,
-      env: runEnv(spec.job),
+      env: runEnv(spec.job, spec.database),
     })
     const env = buildChildEnv(baseEnv, { passOauthToken })
     assertNoSecretsInArgs(args, baseEnv)
@@ -385,9 +420,27 @@ export class DockerExecLauncher implements RunnerLauncher {
         spec.job.runId,
       ])
       const n = Number.parseInt(r.stdout.trim(), 10)
+      // #103：這次工作留下的資料庫（agent 忘了 dropdb 的）也刪掉——要在程序結束之後，連線才不會擋住
+      let dbNote = ''
+      if (spec.database) {
+        const d = await this.o.run(this.o.dockerBin, buildDropRunDatabaseArgs(spec))
+        const dropped = Number.parseInt(d.stdout.trim(), 10)
+        dbNote =
+          d.code === 0 && Number.isFinite(dropped)
+            ? dropped > 0
+              ? `；刪掉這次工作留下的資料庫 ${dropped} 個（${spec.database.name}）`
+              : ''
+            : `；這次工作的資料庫刪不了（${(d.stderr || d.stdout).trim().slice(0, 200)}）`
+      }
       return r.code === 0 && Number.isFinite(n)
-        ? { killed: n, note: `容器裡帶 PAO_RUN_ID=${spec.job.runId} 的程序結束了 ${n} 個` }
-        : { killed: null, note: `清不了（${(r.stderr || r.stdout).trim().slice(0, 200)}）` }
+        ? {
+            killed: n,
+            note: `容器裡帶 PAO_RUN_ID=${spec.job.runId} 的程序結束了 ${n} 個${dbNote}`,
+          }
+        : {
+            killed: null,
+            note: `清不了（${(r.stderr || r.stdout).trim().slice(0, 200)}）${dbNote}`,
+          }
     }
     return wrapChild(child, spec.job, description, forceKill, cleanup)
   }
