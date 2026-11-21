@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import type { CompanyStatus, ContainerState } from '@pixel-ai-office/shared'
+import type { CompanyStatus, ContainerState, GithubStatusResponse } from '@pixel-ai-office/shared'
+import { getGithubStatus } from '@/api/github'
 import { useCompanyEvents } from '@/building/useCompanyEvents'
 import CompanyUpgradeDialog from '@/components/CompanyUpgradeDialog.vue'
 import { useCompaniesStore } from '@/stores/companies'
@@ -25,6 +26,18 @@ const live = useCompanyEvents({
 })
 const newName = ref('')
 const newPriority = ref(false)
+// 接手現有專案（#100）：主機有設允許清單才顯示來源倉庫的欄位
+const github = ref<GithubStatusResponse | null>(null)
+const newRepo = ref('')
+const newBranch = ref('')
+
+const eventText: Record<string, string> = {
+  'source.imported': '匯入',
+  'source.import-failed': '匯入失敗',
+  'pr.pushed': '推回',
+  'pr.blocked': '推回被擋下',
+  'pr.failed': '推回沒做成',
+}
 
 const statusText: Record<CompanyStatus, string> = {
   active: '營運中',
@@ -49,10 +62,18 @@ const containerText: Record<ContainerState, string> = {
 async function submit(): Promise<void> {
   const name = newName.value.trim()
   if (!name) return
-  const ok = await store.create({ name, priority: newPriority.value })
+  const repo = github.value?.enabled ? newRepo.value.trim() : ''
+  const branch = newBranch.value.trim()
+  const ok = await store.create({
+    name,
+    priority: newPriority.value,
+    ...(repo ? { source: { repo, ...(branch ? { branch } : {}) } } : {}),
+  })
   if (ok) {
     newName.value = ''
     newPriority.value = false
+    newRepo.value = ''
+    newBranch.value = ''
   }
 }
 
@@ -66,6 +87,15 @@ onMounted(() => {
   void store.load()
   void upgrade.load()
   live.connect()
+  // 舊的後端沒有這個 API：當成沒開
+  void getGithubStatus().then(
+    (s) => {
+      github.value = s
+    },
+    () => {
+      github.value = null
+    },
+  )
 })
 </script>
 
@@ -82,10 +112,44 @@ onMounted(() => {
         <input v-model="newPriority" type="checkbox" name="priority" />
         優先（排隊時插隊）
       </label>
+      <template v-if="github?.enabled">
+        <label data-test="source-repo">
+          接手現有專案：GitHub 倉庫（不填 = 從空的開始）
+          <input
+            v-model="newRepo"
+            name="repo"
+            maxlength="300"
+            size="34"
+            placeholder="owner/name 或 https://github.com/owner/name"
+          />
+        </label>
+        <label data-test="source-branch">
+          分支（不填 = 預設分支）
+          <input v-model="newBranch" name="branch" maxlength="200" size="14" placeholder="main" />
+        </label>
+      </template>
       <button type="submit" :disabled="!newName.trim() || store.busyId !== null">
-        {{ store.busyId === '__new__' ? '開公司中…' : '開新公司' }}
+        {{
+          store.busyId === '__new__'
+            ? newRepo.trim()
+              ? '匯入中（倉庫大的話要等一下）…'
+              : '開公司中…'
+            : newRepo.trim() && github?.enabled
+              ? '匯入並開公司'
+              : '開新公司'
+        }}
       </button>
     </form>
+    <p v-if="github?.enabled" class="sub hint" data-test="source-hint">
+      可以匯入的帳號／組織：{{ github.allowedOwners.join('、') }}。平台用這台電腦已經登入的 git
+      把那個分支複製進公司工作區（完整歷史）；工作區裡沒有 remote、沒有憑證，agent 推不出去。<strong
+        >客戶的專案要先得到對方同意才能匯入。</strong
+      >
+    </p>
+    <p v-else-if="github" class="sub hint" data-test="source-disabled">
+      「接手現有專案」（從 GitHub 匯入、開 PR 推回）沒有開：在主機的 .env 設
+      <code>PAO_GITHUB_ALLOWED_OWNERS</code> 後重開平台才會出現欄位。
+    </p>
 
     <p v-if="store.error" class="error" role="alert">{{ store.error }}</p>
 
@@ -120,6 +184,25 @@ onMounted(() => {
             {{ c.name }}
             <span v-if="c.priority" class="tag">優先</span>
             <div class="sub">{{ c.id }}</div>
+            <div v-if="c.source" class="source" data-test="company-source">
+              接手自 <strong>{{ c.source.repo }}</strong> 的分支
+              <code>{{ c.source.baseBranch }}</code
+              >（起點 <code :title="c.source.baseCommit">{{ c.source.baseCommit.slice(0, 7) }}</code
+              >，{{ c.source.importedAt.slice(0, 10) }} 匯入，{{ c.source.fileCount }} 個檔案、{{
+                c.source.commitCount
+              }}
+              個 commit）
+              <details v-if="(c.timeline ?? []).length > 0" data-test="company-timeline">
+                <summary>匯入與推回的紀錄（{{ c.timeline.length }}）</summary>
+                <ul>
+                  <li v-for="(t, i) in c.timeline" :key="i">
+                    {{ t.at.slice(0, 16).replace('T', ' ') }}［{{ eventText[t.type] ?? t.type }}］{{
+                      t.text
+                    }}
+                  </li>
+                </ul>
+              </details>
+            </div>
             <a
               v-if="c.status !== 'archived'"
               class="office-link"
@@ -262,6 +345,25 @@ onMounted(() => {
 }
 .empty {
   color: #666;
+}
+.hint {
+  margin: -8px 0 16px;
+  word-break: normal;
+}
+.source {
+  font-size: 12px;
+  color: #334155;
+  margin: 4px 0;
+  word-break: normal;
+}
+.source ul {
+  margin: 4px 0;
+  padding-left: 16px;
+}
+code {
+  background: #e2e8f0;
+  padding: 0 3px;
+  border-radius: 3px;
 }
 .upgrade-row {
   margin-top: 4px;

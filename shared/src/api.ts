@@ -2,6 +2,11 @@ import { z } from 'zod'
 import { idSchema, nameSchema } from './schemas/common.ts'
 import { companySettingsSchema, companyStatusSchema } from './schemas/company.ts'
 import type { LayoutFile } from './schemas/layout.ts'
+import {
+  companyEventSchema,
+  companySourceRequestSchema,
+  companySourceSchema,
+} from './schemas/projectSource.ts'
 
 /**
  * REST API 的請求與回應格式（後端 server/ 與前端 web/ 共用）。
@@ -49,6 +54,10 @@ export const companyRecordSchema = z
     createdAt: z.iso.datetime(),
     updatedAt: z.iso.datetime(),
     container: companyContainerInfoSchema,
+    /** #100：這家公司是從哪個 GitHub 倉庫匯入的（不是匯入的就是 null；舊的狀態檔沒有這個欄位） */
+    source: companySourceSchema.nullable().default(null),
+    /** #100：匯入與推回的紀錄（新的在後面） */
+    timeline: z.array(companyEventSchema).default([]),
   })
   .strict()
 export type CompanyRecord = z.infer<typeof companyRecordSchema>
@@ -60,6 +69,8 @@ export const createCompanyRequestSchema = z
     id: idSchema.optional(),
     priority: z.boolean().optional(),
     settings: companySettingsSchema.partial().optional(),
+    /** #100：從 GitHub 匯入現有專案（主機要先設 PAO_GITHUB_ALLOWED_OWNERS） */
+    source: companySourceRequestSchema.optional(),
   })
   .strict()
 export type CreateCompanyRequest = z.infer<typeof createCompanyRequestSchema>

@@ -23,6 +23,176 @@ const list = <T extends z.ZodType>(item: T, max = 100) => z.array(item).max(max)
 const day = z.iso.date()
 const httpUrl = z.url({ protocol: /^https?$/, error: '要是 http(s) 網址' })
 
+/* ───────── 基準（接手現有專案，#101） ───────── */
+
+/** 沒過的測試名稱清單（測試檔＋測試名稱，照測試工具印出來的寫） */
+const failingTestsSchema = list(nonEmpty(500), 500).default([])
+
+/** 比對測試名稱用：去掉頭尾空白、連續空白變一個、不分大小寫 */
+export function normalizeTestName(name: string): string {
+  return name.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+/** 平台檢查交付時知道的基準（沒有基準 = 不是接手現有專案，照原本的規則） */
+export interface BaselineContext {
+  /** 基準時測試跑不跑得起來（跑不起來 = 這個案件沒辦法用測試驗證，測試沒過不算在案件上） */
+  testsRunnable: boolean
+  /** 基準時就已經失敗的測試 */
+  failingTests: readonly string[]
+}
+
+/** 這次沒過的測試裡，哪些是基準沒有的（= 這個案件造成的） */
+export function newFailures(
+  failingTests: readonly string[],
+  baseline: Pick<BaselineContext, 'failingTests'>,
+): string[] {
+  const known = new Set(baseline.failingTests.map(normalizeTestName))
+  return failingTests.filter((t) => !known.has(normalizeTestName(t)))
+}
+
+/**
+ * 測試算不算過：全過當然算；有基準時，基準就跑不起來、或「沒過的每一個都在基準的失敗清單裡」也算
+ * （原本就壞的不算在這個案件上）。沒過又沒列出是哪些測試 → 不算過（看不出是不是新的）
+ */
+export function testsAcceptable(
+  run: { passed: boolean; failingTests?: readonly string[] },
+  baseline: BaselineContext | 'unknown' | null | undefined,
+): boolean {
+  if (run.passed) return true
+  if (!baseline) return false
+  // 不知道有沒有基準（runner、事件格式檢查）：有列出沒過的測試就先放行，平台收到後再照真的基準檢查一次
+  if (baseline === 'unknown') return (run.failingTests ?? []).length > 0
+  if (!baseline.testsRunnable) return true
+  const failing = run.failingTests ?? []
+  return failing.length > 0 && newFailures(failing, baseline).length === 0
+}
+
+/**
+ * 測試結果在交付檢查裡算哪一種：ok = 算過；bad = 沒過；undecided = 沒過、有列出是哪些測試，
+ * 但檢查的人不知道基準（runner、事件格式檢查）——過或不過都先收，平台收到後照真的基準再檢查一次
+ */
+function testsState(
+  run: { passed: boolean; failingTests?: readonly string[] },
+  baseline: BaselineContext | 'unknown' | null | undefined,
+): 'ok' | 'bad' | 'undecided' {
+  if (run.passed) return 'ok'
+  if (baseline === 'unknown') return (run.failingTests ?? []).length > 0 ? 'undecided' : 'bad'
+  return testsAcceptable(run, baseline) ? 'ok' : 'bad'
+}
+
+/** 測試沒過時給交付的人看的說明（有基準才有） */
+function baselineTestProblem(
+  run: { passed: boolean; failingTests?: readonly string[] },
+  baseline: BaselineContext | 'unknown' | null | undefined,
+): string | null {
+  if (run.passed || !baseline || baseline === 'unknown' || !baseline.testsRunnable) return null
+  const failing = run.failingTests ?? []
+  if (failing.length === 0) {
+    return '測試沒過時要在 failingTests 列出沒過的測試名稱（平台要跟基準比，看哪些是原本就失敗的）'
+  }
+  const fresh = newFailures(failing, baseline)
+  return fresh.length > 0
+    ? `這些測試在基準是過的、現在沒過（算這個案件造成的）：${fresh.slice(0, 20).join('、')}`
+    : null
+}
+
+export const BASELINE_COMMAND_KINDS = ['install', 'test', 'build', 'lint', 'other'] as const
+export const BASELINE_RESULTS = ['pass', 'fail', 'not-runnable', 'not-present'] as const
+export type BaselineResult = (typeof BASELINE_RESULTS)[number]
+export const BASELINE_RESULT_NAMES: Record<BaselineResult, string> = {
+  pass: '通過',
+  fail: '失敗',
+  'not-runnable': '這個環境跑不起來',
+  'not-present': '專案沒有這個指令',
+}
+
+export const baselineCommandSchema = z
+  .object({
+    kind: z.enum(BASELINE_COMMAND_KINDS),
+    /** 實際跑的指令（專案沒有這個指令時寫空字串） */
+    command: z.string().max(500).default(''),
+    result: z.enum(BASELINE_RESULTS),
+    /** 跑了幾秒（沒跑寫 0） */
+    durationSeconds: z.number().min(0).max(86_400).default(0),
+    /** 結果摘要（幾個過、幾個失敗；跑不起來寫原因） */
+    summary: short.default(''),
+    /** 這個指令裡失敗的測試名稱（測試指令失敗時要寫） */
+    failingTests: failingTestsSchema,
+  })
+  .strict()
+export type BaselineCommand = z.infer<typeof baselineCommandSchema>
+
+/** 基準報告（baseline-report）：開發開始前，在 main 上跑專案既有的安裝、測試、建置、檢查 */
+export const baselineDetailsSchema = z
+  .object({
+    /** 報告檔（verification/ 開頭） */
+    reportPath: nonEmpty(500),
+    /** 每個指令的結果；install 與 test 一定要有一筆 */
+    commands: list(baselineCommandSchema, 30).min(1, { error: '要寫每個指令的結果' }),
+    /** 這個環境沒辦法驗證的東西（要 Python、資料庫伺服器、私有套件庫…）：什麼、為什麼 */
+    notVerifiable: list(
+      z.object({ what: nonEmpty(500), reason: nonEmpty(2000) }).strict(),
+      50,
+    ).default([]),
+    /** 專案用什麼（語言、框架、測試工具）——給後面的人看的一句話 */
+    stack: short.default(''),
+  })
+  .strict()
+export type BaselineDetails = z.infer<typeof baselineDetailsSchema>
+
+/** 基準報告整理成平台之後比對用的資料 */
+export function summarizeBaseline(d: BaselineDetails): {
+  testsRunnable: boolean
+  failingTests: string[]
+  notVerifiable: string[]
+} {
+  const install = d.commands.filter((c) => c.kind === 'install')
+  const tests = d.commands.filter((c) => c.kind === 'test')
+  const installBroken = install.some((c) => c.result === 'not-runnable' || c.result === 'fail')
+  const testsRunnable =
+    !installBroken && tests.some((c) => c.result === 'pass' || c.result === 'fail')
+  const seen = new Set<string>()
+  const failingTests: string[] = []
+  for (const c of d.commands) {
+    for (const t of c.failingTests) {
+      const k = normalizeTestName(t)
+      if (seen.has(k)) continue
+      seen.add(k)
+      failingTests.push(t)
+    }
+  }
+  const notVerifiable = [
+    ...d.commands
+      .filter((c) => c.result === 'not-runnable')
+      .map((c) => `${c.kind}${c.command ? `（${c.command}）` : ''}：${c.summary || '跑不起來'}`),
+    ...d.notVerifiable.map((x) => `${x.what}：${x.reason}`),
+  ]
+  return { testsRunnable, failingTests, notVerifiable }
+}
+
+/** 基準摘要（給工作內容、完成報告、PR 內文用的幾行字） */
+export function describeBaseline(b: {
+  commands: ReadonlyArray<
+    Pick<BaselineCommand, 'kind' | 'command' | 'result' | 'durationSeconds' | 'summary'>
+  >
+  failingTests: readonly string[]
+  notVerifiable: readonly string[]
+}): string {
+  const lines = b.commands.map(
+    (c) =>
+      `- ${c.kind}${c.command ? ` \`${c.command}\`` : ''}：${BASELINE_RESULT_NAMES[c.result]}${c.durationSeconds > 0 ? `（${Math.round(c.durationSeconds)} 秒）` : ''}${c.summary ? `——${c.summary}` : ''}`,
+  )
+  lines.push(
+    b.failingTests.length > 0
+      ? `- 基準就已經失敗的測試（${b.failingTests.length} 個，不算在這個案件上）：${b.failingTests.slice(0, 30).join('、')}${b.failingTests.length > 30 ? '…' : ''}`
+      : '- 基準沒有失敗的測試',
+  )
+  if (b.notVerifiable.length > 0) {
+    lines.push(`- 這個環境沒辦法驗證的：${b.notVerifiable.slice(0, 20).join('；')}`)
+  }
+  return lines.join('\n')
+}
+
 /* ───────── 專案經理：工作單與進度回報（work-order） ───────── */
 
 export const workOrderSchema = z
@@ -87,6 +257,11 @@ export const requirementsDetailsSchema = z
     chosenForUser: list(
       z.object({ topic: nonEmpty(), choice: nonEmpty(), reason: nonEmpty() }).strict(),
     ).default([]),
+    /**
+     * 可以量的目標（效能、資料量、打包大小、測試涵蓋…寫出數字與怎麼量）。沒有就是空的；
+     * 優化案件一定要有（#101）。平台用它決定要不要排整體優化
+     */
+    measurableTargets: list(nonEmpty(), 50).default([]),
     /** 這一版改了什麼（哪天、為什麼） */
     version: z.object({ date: day, reason: nonEmpty() }).strict(),
     /** 這個案件要不要畫面 */
@@ -551,6 +726,8 @@ export const optimizationDetailsSchema = z
         command: nonEmpty(500),
         passed: z.boolean(),
         summary: short,
+        /** 沒過的測試名稱（有基準時：基準就已經失敗的不算，其他的都算這次優化造成的） */
+        failingTests: failingTestsSchema,
       })
       .strict(),
     /** 有沒有改變行為（一定要是 false：優化不能改功能） */
@@ -649,7 +826,14 @@ export const verificationDetailsSchema = z
       200,
     ).default([]),
     /** 重跑開發寫的自動測試 */
-    automatedTests: z.object({ command: nonEmpty(500), passed: z.boolean() }).strict(),
+    automatedTests: z
+      .object({
+        command: nonEmpty(500),
+        passed: z.boolean(),
+        /** 沒過的測試名稱（接手現有專案時平台拿來跟基準比：基準就已經失敗的不算在這個案件上） */
+        failingTests: failingTestsSchema,
+      })
+      .strict(),
     /**
      * #92：量到效能／品質目標沒達到時，請平台開優化工作項目給優化工程師（不擋這一項合併）；
      * 目標是硬性的完成條件（hard=true）就照舊：這一項不過、decision=reject
@@ -699,6 +883,8 @@ export const acceptanceDetailsSchema = z
         command: nonEmpty(500),
         passed: z.boolean(),
         summary: short.default(''),
+        /** 沒過的測試名稱（有基準時平台拿來比：基準就已經失敗的不算這個案件造成的） */
+        failingTests: failingTestsSchema,
         /** 測試沒過、而且不是上面哪一項驗收條件造成的：交給哪個角色修 */
         fixRole: idSchema.nullable().default(null),
       })
@@ -823,6 +1009,7 @@ export const FORMAT_DETAIL_SCHEMAS = {
   'optimization-report': optimizationDetailsSchema,
   'verification-report': verificationDetailsSchema,
   'acceptance-report': acceptanceDetailsSchema,
+  'baseline-report': baselineDetailsSchema,
   'review-notes': reviewDetailsSchema,
   'handover-doc': handoverDetailsSchema,
 } as const satisfies Record<string, z.ZodType>
@@ -1052,7 +1239,15 @@ export function checkScheduleRoles(
  * 檢查交付的 details：格式、以及跟 decision 有關的規則（例如驗證不能有不過的項目還交 pass、
  * 審查有「一定要改」就不能 pass）。回傳問題清單（空 = 沒問題）。
  */
-export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
+export function checkDeliverableDetails(
+  d: DeliverableLike,
+  /**
+   * baseline：平台知道的基準。不給 = 不知道（runner 與事件格式檢查：測試沒過但有列出 failingTests 的先放行）；
+   * null = 這個案件沒有基準（測試沒過就是沒過）；有給 = 沒過的測試都在基準的失敗清單裡才放行
+   */
+  ctx: { baseline?: BaselineContext | 'unknown' | null } = {},
+): DetailIssue[] {
+  const baseline = ctx.baseline === undefined ? 'unknown' : ctx.baseline
   const issues: DetailIssue[] = []
   const add = (path: Array<string | number>, message: string) =>
     issues.push({ path: ['details', ...path], message })
@@ -1320,8 +1515,12 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
       const o = v as FormatDetails<'optimization-report'>
       if (/^(main|master)$/i.test(o.branch.trim()))
         add(['branch'], '優化要在自己的分支上做，不能是 main／master')
-      if (d.decision === 'pass' && !o.tests.passed)
-        add(['tests', 'passed'], '既有的測試要全過才能交給驗證部門（優化不能改變行為）')
+      if (d.decision === 'pass' && !testsAcceptable(o.tests, baseline))
+        add(
+          ['tests', 'passed'],
+          baselineTestProblem(o.tests, baseline) ??
+            '既有的測試要全過才能交給驗證部門（優化不能改變行為）',
+        )
       if (d.decision === 'pass' && o.behaviourChanged)
         add(['behaviourChanged'], '優化不能改變行為；要改功能請退件寫原因')
       break
@@ -1341,19 +1540,26 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
         if (c.result === 'fail' && c.reproSteps.length === 0)
           add(['criteria', i, 'reproSteps'], '不過的項目要寫重現步驟')
       })
-      if (
-        d.decision === 'pass' &&
-        (failed.length > 0 || uiFailed.length > 0 || !r.automatedTests.passed)
-      ) {
-        add([], '有不過的項目（或自動測試沒過）就不能交 pass；不能降低標準讓它過')
+      const tests = testsState(r.automatedTests, baseline)
+      if (d.decision === 'pass' && (failed.length > 0 || uiFailed.length > 0 || tests === 'bad')) {
+        add(
+          [],
+          baselineTestProblem(r.automatedTests, baseline) ??
+            '有不過的項目（或自動測試沒過）就不能交 pass；不能降低標準讓它過',
+        )
       }
       if (
         d.decision === 'reject' &&
         failed.length === 0 &&
         uiFailed.length === 0 &&
-        r.automatedTests.passed
+        tests === 'ok'
       ) {
-        add([], '退件要指出哪一項不過')
+        add(
+          [],
+          r.automatedTests.passed
+            ? '退件要指出哪一項不過'
+            : '沒過的測試在基準就已經失敗（或基準時測試就跑不起來），不能算在這個工作項目上：其他都過就交 pass，並在 notes 寫明哪些是原本就失敗的',
+        )
       }
       break
     }
@@ -1370,27 +1576,71 @@ export function checkDeliverableDetails(d: DeliverableLike): DetailIssue[] {
           add(['criteria', i, 'evidence'], '不過的項目要寫證據（看到什麼）')
       })
       const failed = r.criteria.filter((c) => c.result === 'fail').length
-      const broken = !r.fullTest.passed || (r.build !== null && !r.build.passed)
-      if (!r.fullTest.passed && failed === 0 && !r.fullTest.fixRole)
+      const tests = testsState(r.fullTest, baseline)
+      const buildBroken = r.build !== null && !r.build.passed
+      const testProblem = baselineTestProblem(r.fullTest, baseline)
+      if (testProblem && tests === 'bad' && r.fullTest.failingTests.length === 0)
+        add(['fullTest', 'failingTests'], testProblem)
+      // 測試沒過、又沒有哪一項驗收條件不過：要寫交給誰修（不知道基準時，只在報告自己說不過的時候要求）
+      if (
+        failed === 0 &&
+        !r.fullTest.fixRole &&
+        (tests === 'bad' || (tests === 'undecided' && r.verdict === 'fail' && !buildBroken))
+      )
         add(
           ['fullTest', 'fixRole'],
           '完整測試沒過、又沒有哪一項驗收條件不過時，要寫交給哪個角色修（fullTest.fixRole）',
         )
-      const shouldFail = failed > 0 || broken
+      const shouldFail = failed > 0 || buildBroken || tests === 'bad'
+      const shouldPass = failed === 0 && !buildBroken && tests === 'ok'
       if (shouldFail && r.verdict !== 'fail')
         add(
           ['verdict'],
-          '有不過的項目（或完整測試、建置沒過），verdict 要是 fail；不能降低標準讓它過',
+          testProblem ??
+            '有不過的項目（或完整測試、建置沒過），verdict 要是 fail；不能降低標準讓它過',
         )
-      if (!shouldFail && r.verdict !== 'pass')
+      if (shouldPass && r.verdict !== 'pass')
         add(
           ['verdict'],
-          '每一項都沒有不過、測試也過了，verdict 要是 pass（無法驗證的項目不算不過）',
+          r.fullTest.passed
+            ? '每一項都沒有不過、測試也過了，verdict 要是 pass（無法驗證的項目不算不過）'
+            : '每一項都沒有不過，沒過的測試在基準就已經失敗（不算這個案件造成的）：verdict 要是 pass',
         )
       if (d.decision === 'pass' && r.verdict !== 'pass')
         add([], '整體驗收沒過就不能交 pass：decision 要是 reject')
       if (d.decision === 'reject' && r.verdict !== 'fail')
         add([], '整體驗收通過就交 pass；退件（reject）要有不過的項目')
+      break
+    }
+    case 'baseline-report': {
+      const r = v as FormatDetails<'baseline-report'>
+      if (!/^verification\//.test(r.reportPath.replace(/\\/g, '/')))
+        add(['reportPath'], '基準報告要寫在 verification/ 底下')
+      for (const kind of ['install', 'test'] as const) {
+        if (!r.commands.some((c) => c.kind === kind))
+          add(
+            ['commands'],
+            `要有一筆 kind=${kind} 的結果（專案沒有這個指令就寫 result=not-present）`,
+          )
+      }
+      r.commands.forEach((c, i) => {
+        if ((c.result === 'pass' || c.result === 'fail') && c.command.trim() === '')
+          add(['commands', i, 'command'], '跑過的指令要寫出實際的指令')
+        if (c.result === 'not-runnable' && c.summary.trim() === '')
+          add(['commands', i, 'summary'], '跑不起來要寫原因（缺什麼）')
+        if (c.kind === 'test' && c.result === 'fail' && c.failingTests.length === 0)
+          add(
+            ['commands', i, 'failingTests'],
+            '測試失敗要列出失敗的測試名稱（之後平台用它分辨哪些是原本就失敗的）',
+          )
+        if (c.result !== 'fail' && c.failingTests.length > 0)
+          add(['commands', i, 'failingTests'], '沒有失敗的指令不能列失敗的測試')
+      })
+      if (r.commands.some((c) => c.result === 'not-runnable') && r.notVerifiable.length === 0)
+        add(
+          ['notVerifiable'],
+          '有跑不起來的指令時，要在 notVerifiable 寫清楚哪些東西沒辦法驗證、為什麼',
+        )
       break
     }
     case 'review-notes': {
@@ -1451,6 +1701,7 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
       '重新整理頁面後資料還在',
     ],
     confirmed: ['只要電腦版與手機版網頁'],
+    measurableTargets: ['清單 100 筆資料 1 秒內顯示（測試裡放 100 筆，量 API 回應時間）'],
     pending: [],
     chosenForUser: [
       { topic: '資料存哪', choice: '存在瀏覽器', reason: '使用者回「都可以」，需求部門選較簡單的' },
@@ -1658,7 +1909,12 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
         method: '開 SQL 紀錄（DEBUG=sql）數一次請求的查詢',
       },
     ],
-    tests: { command: 'npm test', passed: true, summary: '既有 48 個測試全過（優化前後一樣）' },
+    tests: {
+      command: 'npm test',
+      passed: true,
+      summary: '既有 48 個測試全過（優化前後一樣）',
+      failingTests: [],
+    },
     behaviourChanged: false,
     removedDependencies: [],
     notDone: [],
@@ -1692,8 +1948,52 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
         differences: '',
       },
     ],
-    automatedTests: { command: 'npm test', passed: true },
+    automatedTests: { command: 'npm test', passed: true, failingTests: [] },
     optimizationRequests: [],
+  },
+  'baseline-report': {
+    reportPath: 'verification/baseline.md',
+    stack: 'Node.js 24、Express、測試用 node:test',
+    commands: [
+      {
+        kind: 'install',
+        command: 'npm ci',
+        result: 'pass',
+        durationSeconds: 21,
+        summary: '裝了 143 個套件',
+        failingTests: [],
+      },
+      {
+        kind: 'test',
+        command: 'npm test',
+        result: 'fail',
+        durationSeconds: 8,
+        summary: '42 個測試：40 過、2 失敗',
+        failingTests: [
+          'test/report.test.js > 月報表四捨五入',
+          'test/export.test.js > 匯出 CSV 的編碼',
+        ],
+      },
+      {
+        kind: 'build',
+        command: '',
+        result: 'not-present',
+        durationSeconds: 0,
+        summary: 'package.json 沒有 build',
+        failingTests: [],
+      },
+      {
+        kind: 'lint',
+        command: 'npm run lint',
+        result: 'pass',
+        durationSeconds: 4,
+        summary: '沒有錯誤',
+        failingTests: [],
+      },
+    ],
+    notVerifiable: [
+      { what: '寄信功能的整合測試', reason: '要連真的 SMTP 伺服器，容器裡沒有（測試自己跳過了）' },
+    ],
   },
   'acceptance-report': {
     criteria: [
@@ -1716,7 +2016,13 @@ export const FORMAT_DETAIL_EXAMPLES: Record<KnownFormatId, unknown> = {
         fixHint: '',
       },
     ],
-    fullTest: { command: 'npm test', passed: true, summary: '52 個測試全過', fixRole: null },
+    fullTest: {
+      command: 'npm test',
+      passed: true,
+      summary: '52 個測試全過',
+      failingTests: [],
+      fixRole: null,
+    },
     build: { command: 'npm run build', passed: true, summary: '建置成功' },
     verdict: 'pass',
   },

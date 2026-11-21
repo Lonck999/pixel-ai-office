@@ -94,6 +94,11 @@ export const workItemSpecSchema = z
     scaffold: z.boolean().optional(),
     covers: z.array(idSchema).max(300).optional(),
     /**
+     * #101 優化案件：這一項**會改變行為**時寫改了什麼（優化案件裡 db／backend／frontend 的工作項目一定要寫；
+     * 不改變行為的交給 optimization 或 test）
+     */
+    behaviourChange: z.string().trim().max(2000).optional(),
+    /**
      * #92：role 是 optimization（優化工程師）時的目標：要達到什麼、範圍（效能／重構／拿掉套件）、
      * 跟畫面有沒有關係（有的話由畫面驗證員驗證）。不寫就用 title 當目標、範圍效能
      */
@@ -304,6 +309,20 @@ export const fakeResultSpecSchema = z
     scaffold: z.boolean().optional(),
     /** 假劇本：專案骨架故意不附指令（測平台會不會退回重交） */
     omitCommands: z.boolean().optional(),
+    /** #101 假劇本：需求文件與架構文件都不寫可以量的目標（測整體優化會不會略過） */
+    noTargets: z.boolean().optional(),
+    /** #101 基準報告：基準就失敗的測試、專案是不是裝不起來 */
+    baseline: z
+      .object({
+        failingTests: z.array(z.string().min(1).max(500)).max(100).default([]),
+        notRunnable: z.boolean().default(false),
+      })
+      .strict()
+      .optional(),
+    /** #101 這次跑測試沒過的測試（驗證、整體驗收、優化工程師的報告） */
+    failingTests: z.array(z.string().min(1).max(500)).max(100).optional(),
+    /** #101 沒過的測試裡有基準沒有的（= 算這個案件造成的；平台算好給假 agent） */
+    testsBlamed: z.boolean().optional(),
     /**
      * #94 整體驗收：平台給的驗收條件（編號＋原文）與假劇本要的結果
      * （fail = 哪幾項不過、交給哪個角色；notVerifiable = 哪幾項無法驗證；omit = 故意漏掉哪幾項）
@@ -435,6 +454,7 @@ export function composeFakeDetails(
       const d = ex('requirements-doc')
       d.version = { date: today, reason: spec.context ?? '假 agent 產生的需求文件' }
       d.needsUi = spec.needsUi ?? false
+      d.measurableTargets = spec.noTargets ? [] : ['清單 100 筆資料 1 秒內顯示']
       d.pending =
         spec.decision === 'question'
           ? [
@@ -470,6 +490,7 @@ export function composeFakeDetails(
       const d = ex('architecture-doc')
       d.needsUi = spec.needsUi ?? false
       d.recommendedOptionId = options.find((o) => o.recommended)?.id ?? null
+      if (spec.noTargets) d.nonFunctional = []
       if (spec.context) d.overview = `${d.overview}（${spec.context}）`
       return d
     }
@@ -547,6 +568,11 @@ export function composeFakeDetails(
       d.branch = `work/${spec.workItems?.[0]?.id ?? 'item'}`
       if (spec.optimizationTarget) d.target = spec.optimizationTarget
       d.tests.passed = !reject
+      if (spec.failingTests && spec.failingTests.length > 0) {
+        d.tests.passed = false
+        d.tests.failingTests = [...spec.failingTests]
+        d.tests.summary = `（假 agent）${spec.failingTests.length} 個測試沒過`
+      }
       if (spec.optimizationMetrics === 'missing') d.metrics = []
       else if (spec.optimizationMetrics === 'not-improved')
         d.metrics = d.metrics.map((m) => ({ ...m, after: m.before }))
@@ -558,6 +584,10 @@ export function composeFakeDetails(
       d.criteria[0]!.criterion = spec.workItemTitle
         ? `${spec.workItemTitle}：完成條件`
         : d.criteria[0]!.criterion
+      if (spec.failingTests && spec.failingTests.length > 0) {
+        d.automatedTests.passed = false
+        d.automatedTests.failingTests = [...spec.failingTests]
+      }
       if (reject) {
         d.criteria[0]!.result = 'fail'
         d.criteria[0]!.evidence = spec.rejectReason ?? '不過'
@@ -588,7 +618,7 @@ export function composeFakeDetails(
       const fail = new Map(a.fail.map((f) => [f.id, f]))
       // 劇本只寫退件、沒說哪一項：第一項不過
       const first = a.criteria.find((c) => !a.omit.includes(c.id))
-      if (reject && fail.size === 0 && first) {
+      if (reject && fail.size === 0 && first && !spec.testsBlamed) {
         fail.set(first.id, {
           id: first.id,
           ...(spec.rejectReason ? { reason: spec.rejectReason } : {}),
@@ -616,6 +646,49 @@ export function composeFakeDetails(
           }
         })
       d.verdict = d.criteria.some((c) => c.result === 'fail') ? 'fail' : 'pass'
+      if (spec.failingTests && spec.failingTests.length > 0) {
+        d.fullTest.passed = false
+        d.fullTest.failingTests = [...spec.failingTests]
+        d.fullTest.summary = `（假 agent）${spec.failingTests.length} 個測試沒過`
+        if (spec.testsBlamed) {
+          d.fullTest.fixRole = 'backend'
+          d.verdict = 'fail'
+        }
+      }
+      return d
+    }
+    case 'baseline-report': {
+      const d = ex('baseline-report')
+      const b = spec.baseline ?? { failingTests: [], notRunnable: false }
+      d.stack = '（假 agent）Node.js、node:test'
+      d.notVerifiable = []
+      d.commands = d.commands.map((c) => ({ ...c, failingTests: [] }))
+      const install = d.commands.find((c) => c.kind === 'install')!
+      const test = d.commands.find((c) => c.kind === 'test')!
+      if (b.notRunnable) {
+        Object.assign(install, {
+          result: 'not-runnable',
+          durationSeconds: 3,
+          summary: '（假 agent）安裝要用到這個環境沒有的東西',
+        })
+        Object.assign(test, {
+          result: 'not-runnable',
+          durationSeconds: 0,
+          summary: '（假 agent）裝不起來，測試跑不了',
+        })
+        d.commands = [install, test]
+        d.notVerifiable = [
+          { what: '專案既有的測試', reason: '（假 agent）這個環境裝不起來，沒辦法跑' },
+        ]
+      } else if (b.failingTests.length > 0) {
+        Object.assign(test, {
+          result: 'fail',
+          summary: `（假 agent）${b.failingTests.length} 個測試失敗`,
+          failingTests: [...b.failingTests],
+        })
+      } else {
+        Object.assign(test, { result: 'pass', summary: '（假 agent）測試全過' })
+      }
       return d
     }
     case 'review-notes': {

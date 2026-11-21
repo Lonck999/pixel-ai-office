@@ -19,6 +19,8 @@ import { registerAgentRoutes } from './agents/routes.ts'
 import type { AgentRoutesOptions } from './agents/routes.ts'
 import { registerExportRoutes } from './exports/routes.ts'
 import type { ExportRoutesOptions } from './exports/routes.ts'
+import { registerGithubRoutes } from './github/routes.ts'
+import type { GithubRoutesOptions } from './github/routes.ts'
 import { registerFlowRoutes } from './flow/routes.ts'
 import type { FlowRoutesOptions } from './flow/routes.ts'
 import { registerLibraryRoutes } from './library/routes.ts'
@@ -43,6 +45,8 @@ export interface AppOptions {
   nightMode?: NightModeRoutesOptions
   /** 成品匯出（#93，docs/14）；不給就不註冊 */
   exports?: ExportRoutesOptions
+  /** 接手現有專案（#100，docs/18）；不給就不註冊 */
+  github?: GithubRoutesOptions
 }
 
 function errorBody(code: string, message: string, details?: unknown): ApiErrorResponse {
@@ -162,6 +166,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
   if (options.library) registerLibraryRoutes(app, options.library)
   if (options.nightMode) registerNightModeRoutes(app, options.nightMode)
   if (options.exports) registerExportRoutes(app, options.exports)
+  if (options.github) registerGithubRoutes(app, options.github)
   if (options.telegram) {
     const tg = options.telegram
     // 機器人狀態（有沒有開、最後一次收訊息、最後的錯誤；不含 token）

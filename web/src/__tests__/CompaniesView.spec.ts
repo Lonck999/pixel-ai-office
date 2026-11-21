@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import type { CompanyRecord, UpgradeStatusResponse } from '@pixel-ai-office/shared'
+import type {
+  CompanyRecord,
+  GithubStatusResponse,
+  UpgradeStatusResponse,
+} from '@pixel-ai-office/shared'
 import CompaniesView from '../views/CompaniesView.vue'
 import { upgradePreview } from './upgradeFixtures'
 
@@ -18,6 +22,8 @@ function company(over: Partial<CompanyRecord> = {}): CompanyRecord {
     createdAt: '2026-11-18T00:00:00.000Z',
     updatedAt: '2026-11-18T00:00:00.000Z',
     container: { name: 'pao-company-acme', state: 'running', lastError: null },
+    source: null,
+    timeline: [],
     ...over,
   }
 }
@@ -52,16 +58,25 @@ class FakeEventSource {
 
 let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>
 let upgradeStatus: UpgradeStatusResponse = { templateVersion: 'cfg-new', companies: [] }
+const GITHUB_OFF: GithubStatusResponse = {
+  enabled: false,
+  allowedOwners: [],
+  reason: '「接手現有專案」沒有開',
+}
+let githubStatus: GithubStatusResponse = GITHUB_OFF
 
 beforeEach(() => {
   setActivePinia(createPinia())
   upgradeStatus = { templateVersion: 'cfg-new', companies: [] }
+  githubStatus = GITHUB_OFF
   fetchMock = vi.fn<typeof fetch>()
-  // 部門分工升級狀態（#89）另外回答，不佔用各測試排好的回應順序
+  // 部門分工升級狀態（#89）與接手現有專案的開關（#100）另外回答，不佔用各測試排好的回應順序
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
     String(input) === '/api/companies/upgrade-status'
       ? Promise.resolve(json(upgradeStatus))
-      : fetchMock(input as string, init),
+      : String(input) === '/api/github/status'
+        ? Promise.resolve(json(githubStatus))
+        : fetchMock(input as string, init),
   )
 })
 
@@ -241,6 +256,92 @@ describe('CompaniesView（即時更新）', () => {
     expect(fetchMock.mock.calls.length).toBe(before + 1)
     wrapper.unmount()
     expect(es.readyState).toBe(2)
+  })
+})
+
+describe('CompaniesView（#100 接手現有專案）', () => {
+  it('允許清單沒開：沒有來源倉庫的欄位，說明要設哪個設定', async () => {
+    fetchMock.mockResolvedValueOnce(json({ companies: [] }))
+    const wrapper = mount(CompaniesView)
+    await flushPromises()
+    expect(wrapper.find('input[name="repo"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="source-disabled"]').text()).toContain(
+      'PAO_GITHUB_ALLOWED_OWNERS',
+    )
+  })
+
+  it('允許清單有開：填倉庫與分支送出 source；公司列顯示來源、起點 commit 與匯入／推回紀錄', async () => {
+    githubStatus = { ...GITHUB_OFF, enabled: true, allowedOwners: ['my-org'], reason: null }
+    const imported = company({
+      source: {
+        provider: 'github',
+        repo: 'my-org/shop',
+        baseBranch: 'develop',
+        baseCommit: 'abcdef1234567890abcdef1234567890abcdef12',
+        defaultBranch: 'main',
+        importedAt: '2026-11-21T02:00:00.000Z',
+        fileCount: 120,
+        commitCount: 45,
+      },
+      timeline: [
+        {
+          at: '2026-11-21T02:00:00.000Z',
+          type: 'source.imported',
+          text: '從 my-org/shop 的分支 develop 匯入',
+          caseId: null,
+        },
+        {
+          at: '2026-11-21T05:00:00.000Z',
+          type: 'pr.pushed',
+          text: '案件「加快報表」推回，PR：https://github.example.invalid/my-org/shop/pull/3',
+          caseId: 'case-1',
+        },
+      ],
+    })
+    fetchMock
+      .mockResolvedValueOnce(json({ companies: [] }))
+      .mockResolvedValueOnce(json({ company: imported }, 201))
+      .mockResolvedValueOnce(json({ companies: [imported] }))
+    const wrapper = mount(CompaniesView)
+    await flushPromises()
+    expect(wrapper.find('[data-test="source-hint"]').text()).toContain('my-org')
+    expect(wrapper.find('[data-test="source-hint"]').text()).toContain('客戶的專案要先得到對方同意')
+    await wrapper.find('input[name="name"]').setValue('接手的店')
+    await wrapper.find('input[name="repo"]').setValue(' my-org/shop ')
+    await wrapper.find('input[name="branch"]').setValue('develop')
+    expect(wrapper.find('button[type="submit"]').text()).toBe('匯入並開公司')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    const post = fetchMock.mock.calls.find(([, i]) => i?.method === 'POST')!
+    expect(JSON.parse(String(post[1]?.body))).toEqual({
+      name: '接手的店',
+      priority: false,
+      source: { repo: 'my-org/shop', branch: 'develop' },
+    })
+    const src = wrapper.find('[data-test="company-source"]').text()
+    expect(src).toContain('my-org/shop')
+    expect(src).toContain('develop')
+    expect(src).toContain('abcdef1')
+    expect(src).toContain('120 個檔案')
+    const tl = wrapper.find('[data-test="company-timeline"]').text()
+    expect(tl).toContain('［匯入］')
+    expect(tl).toContain('［推回］')
+  })
+
+  it('不填倉庫就是一般的開公司（不送 source）', async () => {
+    githubStatus = { ...GITHUB_OFF, enabled: true, allowedOwners: ['my-org'], reason: null }
+    fetchMock
+      .mockResolvedValueOnce(json({ companies: [] }))
+      .mockResolvedValueOnce(json({ company: company() }, 201))
+      .mockResolvedValueOnce(json({ companies: [company()] }))
+    const wrapper = mount(CompaniesView)
+    await flushPromises()
+    await wrapper.find('input[name="name"]').setValue('甲公司')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    const post = fetchMock.mock.calls.find(([, i]) => i?.method === 'POST')!
+    expect(JSON.parse(String(post[1]?.body))).toEqual({ name: '甲公司', priority: false })
+    expect(wrapper.find('[data-test="company-source"]').exists()).toBe(false)
   })
 })
 
