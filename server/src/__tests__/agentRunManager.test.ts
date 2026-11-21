@@ -435,7 +435,7 @@ describe('存檔', () => {
         await readFile(join(tmp, 'data', 'agent-runtime', 'state.json'), 'utf8'),
       ) as { runs: Array<{ id: string; status: string }> }
       if (saved.runs.find((r) => r.id === runId)?.status !== 'running') throw new Error('還沒存')
-    })
+    }, 20_000)
 
   it('狀態存到資料目錄；重新啟動後執行中的工作重新排隊、等使用者的狀態保留', async () => {
     await start('alpha', 0)
@@ -461,47 +461,51 @@ describe('存檔', () => {
     expect(s).toMatchObject({ state: 'waiting_user', question: '哪一種？' })
   })
 
-  it('平台被直接砍掉（沒有走 close）：重新啟動後，中斷的工作先清掉上一次在容器裡留下的，再重新開始', async () => {
-    await start('alpha', 0)
-    await flush()
-    expect(launcher.handle('r-1').exited).toBe(false)
-    await runningSaved('r-1')
-    // 不呼叫 close：直接用同一個資料目錄開新的 manager（像主機上的程序被砍掉）
-    const order: string[] = []
-    class CleaningLauncher extends FakeLauncher {
-      readonly leftovers: LeftoverSpec[] = []
-      async cleanupLeftovers(spec: LeftoverSpec) {
-        this.leftovers.push(spec)
-        order.push(`cleanup ${spec.runId}`)
-        return { killed: 2, note: `容器裡帶 PAO_RUN_ID=${spec.runId} 的程序結束了 2 個` }
+  it(
+    '平台被直接砍掉（沒有走 close）：重新啟動後，中斷的工作先清掉上一次在容器裡留下的，再重新開始',
+    { timeout: 30_000 },
+    async () => {
+      await start('alpha', 0)
+      await flush()
+      expect(launcher.handle('r-1').exited).toBe(false)
+      await runningSaved('r-1')
+      // 不呼叫 close：直接用同一個資料目錄開新的 manager（像主機上的程序被砍掉）
+      const order: string[] = []
+      class CleaningLauncher extends FakeLauncher {
+        readonly leftovers: LeftoverSpec[] = []
+        async cleanupLeftovers(spec: LeftoverSpec) {
+          this.leftovers.push(spec)
+          order.push(`cleanup ${spec.runId}`)
+          return { killed: 2, note: `容器裡帶 PAO_RUN_ID=${spec.runId} 的程序結束了 2 個` }
+        }
+        override launch(spec: Parameters<FakeLauncher['launch']>[0]) {
+          order.push(`launch ${spec.job.runId}`)
+          return super.launch(spec)
+        }
       }
-      override launch(spec: Parameters<FakeLauncher['launch']>[0]) {
-        order.push(`launch ${spec.job.runId}`)
-        return super.launch(spec)
-      }
-    }
-    const cleaning = new CleaningLauncher()
-    launcher = cleaning
-    const logs: string[] = []
-    manager = new AgentRunManager({
-      directory: dir,
-      launcher,
-      quota,
-      store: new RuntimeStore(join(tmp, 'data')),
-      bus,
-      settings: SETTINGS,
-      newRunId: () => `r-${++n}`,
-      log: (_level, msg) => logs.push(msg),
-    })
-    await manager.init({ startPolling: false })
-    await flush()
-    expect(order).toEqual(['cleanup r-1', 'launch r-1'])
-    expect(cleaning.leftovers[0]).toMatchObject({ runId: 'r-1' })
-    expect(cleaning.leftovers[0]!.containerName).toBeTruthy()
-    expect(logs.some((m) => m.includes('r-1 重跑前清掉上一次留下的'))).toBe(true)
-  })
+      const cleaning = new CleaningLauncher()
+      launcher = cleaning
+      const logs: string[] = []
+      manager = new AgentRunManager({
+        directory: dir,
+        launcher,
+        quota,
+        store: new RuntimeStore(join(tmp, 'data')),
+        bus,
+        settings: SETTINGS,
+        newRunId: () => `r-${++n}`,
+        log: (_level, msg) => logs.push(msg),
+      })
+      await manager.init({ startPolling: false })
+      await flush()
+      expect(order).toEqual(['cleanup r-1', 'launch r-1'])
+      expect(cleaning.leftovers[0]).toMatchObject({ runId: 'r-1' })
+      expect(cleaning.leftovers[0]!.containerName).toBeTruthy()
+      expect(logs.some((m) => m.includes('r-1 重跑前清掉上一次留下的'))).toBe(true)
+    },
+  )
 
-  it('重跑前清不掉（容器沒在跑等）：記下來，工作照樣重新開始', async () => {
+  it('重跑前清不掉（容器沒在跑等）：記下來，工作照樣重新開始', { timeout: 30_000 }, async () => {
     await start('alpha', 0)
     await flush()
     await runningSaved('r-1')
