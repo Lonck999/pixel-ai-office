@@ -505,7 +505,7 @@ describe('#92 16 個 agent 的公司 → 17 個（加優化工程師）', () => 
     expect(p.agents.removed).toEqual([])
     expect(p.agents.renamed).toEqual([])
     expect(p.toolProfiles.added).toEqual(['optimization'])
-    expect(p.toolProfiles.changed).toEqual(['review'])
+    expect(p.toolProfiles.changed).toEqual(['testing', 'review'])
     // #94 之後範本還多了整體驗收報告
     expect(p.deliverableFormats.added).toEqual([
       'optimization-report',

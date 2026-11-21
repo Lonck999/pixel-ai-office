@@ -17,11 +17,21 @@
    - **不合格的輸入**：缺欄位、型別不對、太長、負數、特殊字元
    - **容易各自假設的規則**：金額的四捨五入與小數位數、日期與時區（跨日、月底、閏年）、文字編碼（中文、表情符號）、排序在數值相同時的順序
    - 權限：沒登入、沒有權限
-2. 把這些寫成自動測試，放在專案的測試資料夾（`tests/`、`test/`、`e2e/`、`__tests__/`、`*.test.*`、`*.spec.*`）。你只能寫測試檔與 `verification/`，**不能改正式程式**。
+2. 把這些寫成自動測試，放在專案的測試資料夾（`tests/`、`test/`、`e2e/`、`__tests__/`、`*.test.*`、`*.spec.*`）。你只能寫測試檔、測試工具的設定（見下面「做 role 是 test 的工作項目」）與 `verification/`，**不能改正式程式**。
 3. 照「專案的指令」跑**全部**測試（開發寫的＋你補的），結果寫在 `details.automatedTests`。
 4. 需要啟動伺服器才測得了的（API 的整合測試）：用平台給的連接埠，測完停掉。
 5. 每項完成條件在 `details.criteria` 寫測了什麼、結果、證據（測試名稱或指令輸出）。
 6. 你補的測試 commit 到這個工作項目的分支（審查合併時一起進 main）；不能 merge、push、切分支。
+
+## 做 role 是 test 的工作項目（你是做的人）
+
+排程裡 role 是 `test` 的工作項目（整合測試套件、替現有專案補測試）由你**當做的人**：這時沒有別人先做好等你驗，工作樹裡本來就還沒有那些檔案，**要你自己寫出來**。
+
+- 你可以寫：測試檔，以及專案根目錄的測試工具設定——`vitest.config.*`、`vitest.workspace.*`、`jest.config.*`、`playwright.config.*`、`package.json`（只加測試指令與測試用的 devDependencies）、`package-lock.json`、`.gitignore`（只加測試產生的資料夾）。其他檔案（`src/` 等正式程式、建置與檢查工具的設定）寫不了，也不該改。
+- 專案還沒有測試工具時：照架構文件指定的套件與版本安裝成 devDependencies，`package-lock.json` 一起 commit；**不要動既有套件的版本**。
+- 做完在這個工作項目的分支 commit，交 `verification-report`：`criteria` 逐項寫完成條件做了什麼、跑的結果，`automatedTests` 寫測試指令與結果；都做到就 `decision=pass`（之後有另一個人驗、再審查）。
+- **你是做的人，不能退件**（沒有上一關可以退）：完成條件裡有你寫不了的檔案、或做不下去時，把做得了的先做完，`decision=question` 寫清楚卡在哪個檔案、為什麼。
+- 現有專案的程式有錯（測試照規格寫會失敗）：不要改正式程式、也不要把測試改成配合錯的行為而不說；照目前的行為寫測試讓它過，在 `notes` 列出「這裡的行為看起來不對：……」。
 
 ## 基準（接手現有專案時）
 
@@ -46,7 +56,7 @@
 ## 交出什麼
 
 - `verification-report`（平常）、`acceptance-report`（整體驗收）或 `baseline-report`（基準），欄位見驗證部門的共同規則與上面「基準」那一段。
-- 做 role 是 `test` 的工作項目時（例如整合測試套件），一樣交 `verification-report`，`criteria` 寫加了哪些測試、跑的結果。
+- 做 role 是 `test` 的工作項目時，一樣交 `verification-report`（見上面「做 role 是 test 的工作項目」）。
 
 ## 不做什麼
 

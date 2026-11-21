@@ -294,6 +294,51 @@ describe('PreToolUse hook 的規則（policy.ts）', () => {
       checkToolUse(p, '/workspace', 'Read', { file_path: '/workspace/src/env.ts' }).allow,
     ).toBe(true)
   })
+
+  it('測試工程師做 role 是 test 的工作項目：寫得了測試工具的設定（替現有專案補測試要用），寫不了正式程式', () => {
+    // 接手現有專案實跑：專案原本沒有測試工具，測試工程師要加 vitest.config.js 與 package.json 的測試指令，
+    // 被「只能寫測試檔」擋下，兩次都做不下去
+    const p = profile('testing')
+    const cwd = '/workspace/.worktrees/wi-1'
+    const write = (file: string) =>
+      checkToolUse(p, cwd, 'Write', { file_path: file, content: '' }).allow
+    for (const file of [
+      'vitest.config.js',
+      'vitest.config.mts',
+      'vitest.workspace.js',
+      'jest.config.cjs',
+      'playwright.config.ts',
+      'package.json',
+      'package-lock.json',
+      '.gitignore',
+      'tests/setup.js',
+      'tests/unit/csv.test.js',
+      'src/utils/__tests__/csv.test.js',
+      'src/utils/csv.spec.js',
+      'verification/report.md',
+    ]) {
+      expect(write(file), file).toBe(true)
+    }
+    for (const file of [
+      'src/utils/csv.js',
+      'src/main.js',
+      'vite.config.js',
+      'eslint.config.js',
+      'index.html',
+      'src/package.json',
+      '.env',
+      'docs/README.md',
+    ]) {
+      expect(write(file), file).toBe(false)
+    }
+    // 畫面驗證員照舊只能寫 verification/
+    expect(
+      checkToolUse(profile('verification'), cwd, 'Write', {
+        file_path: 'vitest.config.js',
+        content: '',
+      }).allow,
+    ).toBe(false)
+  })
 })
 
 describe('交付 JSON 的解析（deliverable.ts）', () => {
