@@ -77,11 +77,15 @@ export function deliverableSummary(done: string, fallback: string): string {
   return d === '' ? fallback : d
 }
 
+const HAS_JSON_BLOCK = /```[ \t]*json/i
+
 export interface MapState {
   sessionStarted: boolean
   toolStartedAt: Map<string, number>
   lastResultText: string | null
   lastAssistantText: string | null
+  /** 這次對話裡最近一段帶 ```json 區塊的回覆（最後一段回覆沒有交付時用） */
+  lastJsonText: string | null
   resultIsError: boolean
   resultSubtype: string | null
 }
@@ -92,6 +96,7 @@ export function newMapState(): MapState {
     toolStartedAt: new Map(),
     lastResultText: null,
     lastAssistantText: null,
+    lastJsonText: null,
     resultIsError: false,
     resultSubtype: null,
   }
@@ -121,7 +126,12 @@ export function mapSdkMessage(msg: SDKMessage, state: MapState): AgentEventBody[
         }
       }
       // 最後一則有文字的回覆（result 沒帶文字時用來找交付）
-      if (texts.length > 0) state.lastAssistantText = texts.join('\n')
+      if (texts.length > 0) {
+        state.lastAssistantText = texts.join('\n')
+        if (HAS_JSON_BLOCK.test(state.lastAssistantText)) {
+          state.lastJsonText = state.lastAssistantText
+        }
+      }
       break
     }
     case 'result': {
@@ -130,6 +140,9 @@ export function mapSdkMessage(msg: SDKMessage, state: MapState): AgentEventBody[
       // 防呆：result 沒帶文字（或型別不對）就當成沒有，之後改用最後一則 assistant 文字
       if (msg.subtype === 'success') {
         state.lastResultText = typeof msg.result === 'string' ? msg.result : null
+        if (state.lastResultText !== null && HAS_JSON_BLOCK.test(state.lastResultText)) {
+          state.lastJsonText = state.lastResultText
+        }
       }
       out.push({
         type: 'usage',
@@ -307,7 +320,18 @@ export async function runClaude(
       const texts = [state.lastResultText, state.lastAssistantText].filter(
         (t): t is string => typeof t === 'string' && t.trim() !== '',
       )
-      const finalText = texts.find((t) => /```[ \t]*json/i.test(t)) ?? texts[0] ?? ''
+      let finalText = texts.find((t) => HAS_JSON_BLOCK.test(t)) ?? null
+      if (finalText === null && state.lastJsonText !== null) {
+        // 交付已經交出來了，之後又多回一段沒有 JSON 的話（實跑：背景指令 11 分鐘後才結束，agent 被叫起來
+        // 補一句「結論不變」）：用前面那一份，不要當成沒交
+        finalText = state.lastJsonText
+        out.emit({
+          type: 'notice',
+          message:
+            '最後一段回覆沒有 ```json 區塊；用這次對話裡前面交出的那一份交付（交出之後又多回了一段話）',
+        })
+      }
+      finalText ??= texts[0] ?? ''
       const parsed = parseDeliverableText(finalText, opts.expectedFormatId)
       if (parsed.ok) {
         if (parsed.warning) out.emit({ type: 'notice', message: parsed.warning })

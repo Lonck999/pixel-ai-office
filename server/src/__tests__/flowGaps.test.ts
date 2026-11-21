@@ -327,6 +327,69 @@ describe('平台的 git：併 main、有沒有專案（真的 git）', { timeout
     })
   })
 
+  it('updateFromMain：兩邊都只加測試檔、沒有改到同一個檔案 → 不用重新驗證；main 改了程式、或改到同一個測試檔 → 照舊重驗', async () => {
+    // 接手現有專案實跑：4 個平行的「補測試」工作項目，每合併一個，其他的就全部重新驗證一次
+    w = await createGitWorld()
+    const { ws, git } = w
+    // main 上原本就有一個測試檔（等一下兩邊各改一頭）
+    await mkdir(join(ws, 'tests', 'unit'), { recursive: true })
+    await writeFile(join(ws, 'tests', 'unit', 'shared.test.js'), 'a\nb\nc\nd\ne\nf\ng\n')
+    await gitAsync(ws, ['add', '-A'])
+    await gitAsync(ws, [...GIT_ID, 'commit', '-q', '-m', '測試：共用'])
+    const t = await git.ensureWorktree('acme', 'wi-t')
+    if (!t.ok) throw new Error('建 worktree 失敗')
+    const dirT = join(ws, '.worktrees', 'wi-t')
+    await writeFile(join(dirT, 'tests', 'unit', 'csv.test.js'), '// csv 的測試\n')
+    await gitAsync(dirT, ['add', '-A'])
+    await gitAsync(dirT, [...GIT_ID, 'commit', '-q', '-m', '測試：csv'])
+    // main 多了別的工作項目的測試檔（還有平台 commit 的驗證報告）
+    await mkdir(join(ws, 'verification'), { recursive: true })
+    await writeFile(join(ws, 'tests', 'unit', 'format.test.js'), '// format 的測試\n')
+    await writeFile(join(ws, 'src', 'menus.spec.js'), '// menus 的測試\n')
+    await writeFile(join(ws, 'verification', 'wi-2.md'), '報告\n')
+    await gitAsync(ws, ['add', '-A'])
+    await gitAsync(ws, [...GIT_ID, 'commit', '-q', '-m', '測試：format、menus'])
+    const r1 = await git.updateFromMain('acme', t.worktree)
+    expect(r1).toMatchObject({ kind: 'merged', codeChanged: false, testsOnly: true })
+    expect(r1.kind === 'merged' && [...r1.files].sort()).toEqual([
+      'src/menus.spec.js',
+      'tests/unit/format.test.js',
+      'verification/wi-2.md',
+    ])
+    // 兩邊改到同一個測試檔（改不同的地方，合併沒有衝突）→ 要重驗
+    await writeFile(join(dirT, 'tests', 'unit', 'shared.test.js'), 'A\nb\nc\nd\ne\nf\ng\n')
+    await gitAsync(dirT, ['add', '-A'])
+    await gitAsync(dirT, [...GIT_ID, 'commit', '-q', '-m', '測試：共用（開頭）'])
+    await writeFile(join(ws, 'tests', 'unit', 'shared.test.js'), 'a\nb\nc\nd\ne\nf\nG\n')
+    await gitAsync(ws, ['add', '-A'])
+    await gitAsync(ws, [...GIT_ID, 'commit', '-q', '-m', '測試：共用（結尾）'])
+    const same = await git.updateFromMain('acme', t.worktree)
+    expect(same).toMatchObject({ kind: 'merged', codeChanged: true })
+    expect(same.kind === 'merged' && same.testsOnly).toBeFalsy()
+    await writeFile(join(ws, 'src', 'app.txt'), 'main 改了正式程式\n')
+    await writeFile(join(ws, 'tests', 'unit', 'app.test.js'), '// app 的測試\n')
+    await gitAsync(ws, ['add', '-A'])
+    await gitAsync(ws, [...GIT_ID, 'commit', '-q', '-m', '功能：改 app，順便補測試'])
+    // main 那邊有正式程式 → 照舊重驗
+    expect(await git.updateFromMain('acme', t.worktree)).toMatchObject({
+      kind: 'merged',
+      codeChanged: true,
+    })
+    // 寫程式的工作分支：main 只多測試檔也照舊重驗（測試可能就是在測它改的程式）
+    const a = await git.ensureWorktree('acme', 'wi-a')
+    if (!a.ok) throw new Error('建 worktree 失敗')
+    const dirA = join(ws, '.worktrees', 'wi-a')
+    await writeFile(join(dirA, 'src', 'other.txt'), '工作分支改的程式\n')
+    await gitAsync(dirA, ['add', '-A'])
+    await gitAsync(dirA, [...GIT_ID, 'commit', '-q', '-m', '功能：other'])
+    await writeFile(join(ws, 'tests', 'unit', 'more.test.js'), '// 又一個測試\n')
+    await gitAsync(ws, ['add', '-A'])
+    await gitAsync(ws, [...GIT_ID, 'commit', '-q', '-m', '測試：more'])
+    const r2 = await git.updateFromMain('acme', a.worktree)
+    expect(r2).toMatchObject({ kind: 'merged', codeChanged: true })
+    expect(r2.kind === 'merged' && r2.testsOnly).toBeFalsy()
+  })
+
   it('abortMerge：主線工作樹卡在衝突的合併可以放棄，回到合併前', async () => {
     w = await createGitWorld()
     const { ws, git } = w

@@ -439,6 +439,26 @@ describe('runClaude 用假的 SDK query()（不連網、不登入）', () => {
     })
   })
 
+  it('交付交出之後又多回一段沒有 JSON 的話（背景指令後來才結束）→ 用前面那一份交付，不當成沒交', async () => {
+    // 接手現有專案實跑：測試工程師交出驗證報告後，11 分鐘後背景指令結束、他又回了一句「結論不變」，
+    // 平台只看最後一段 → 「沒有 ```json 區塊」→ 整件重做
+    const { events } = await runWith(
+      [
+        initMsg,
+        resultMsg(`驗證完成。\n${fence(verificationDeliverable())}`),
+        resultMsg('那個背景指令已經結束，結論不變，沿用上面的交付。'),
+      ],
+      opts('verification', 'verification-report'),
+    )
+    const d = events.find((e) => e.type === 'deliverable')
+    expect(d?.type === 'deliverable' && d.deliverable.decision).toBe('pass')
+    expect(events.some((e) => e.type === 'error')).toBe(false)
+    expect(events.find((e) => e.type === 'notice')).toMatchObject({
+      message: expect.stringContaining('前面交出的那一份'),
+    })
+    expect(events.at(-1)).toMatchObject({ type: 'session.finished', outcome: 'ok' })
+  })
+
   it('JSON 不合格式 → error，沒有 deliverable', async () => {
     const { events } = await runWith(
       [initMsg, resultMsg(fence(verificationDeliverable({ details: { criteria: [] } })))],

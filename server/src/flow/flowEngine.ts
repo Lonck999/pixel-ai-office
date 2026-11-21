@@ -1611,6 +1611,19 @@ export class FlowEngine {
       )
       return false
     }
+    // 只做檢查的工作項目（role 是 test／ui-verify：做的人是驗證部門，交的是驗證報告）：他可以只跑檢查、
+    // 什麼檔案都不用加（例如「整體涵蓋率與不改動檢查」）。工作分支沒有新提交不是漏了 commit，是沒有東西要合併——
+    // 照通過處理，不要退回去要他 commit（他沒有東西可以 commit，會一直退到找使用者）
+    if (check.kind === 'no-commits' && (item.role === 'test' || item.role === 'ui-verify')) {
+      item.updatedAt = this.iso()
+      this.note(
+        c,
+        'work-item.nothing-to-merge',
+        `工作項目「${item.title}」只做檢查、工作分支 ${item.worktree.branch} 沒有新的提交：沒有東西要合併進 main，照審查通過處理`,
+        { stepId: step.id, runId: run.id },
+      )
+      return false
+    }
     if (!flow || node?.type !== 'department') return false
     // 審查沒合併成功：先把 main 併進工作分支看看——有衝突交給工程師解、main 有新的程式就重新驗證
     if (
@@ -1895,7 +1908,7 @@ export class FlowEngine {
       this.note(
         c,
         'merge.synced',
-        `平台把 main 的最新進度併進工作項目「${item.title}」的分支 ${wt.branch}（${r.commit.slice(0, 7)}，沒有衝突；main 那邊改了 ${r.files.length} 個檔案${r.codeChanged ? '' : '，都是文件與驗證結果，不用重新驗證'}）`,
+        `平台把 main 的最新進度併進工作項目「${item.title}」的分支 ${wt.branch}（${r.commit.slice(0, 7)}，沒有衝突；main 那邊改了 ${r.files.length} 個檔案${r.codeChanged ? '' : r.testsOnly ? '，兩邊都只加測試檔、沒有改到同一個檔案，不用重新驗證（整體驗收會跑完整測試）' : '，都是文件與驗證結果，不用重新驗證'}）`,
         { stepId: s.id },
       )
       if (!r.codeChanged) return false

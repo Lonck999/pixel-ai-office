@@ -958,3 +958,49 @@ describe('#100／#101 角色實跑後的 17 個 agent 公司 → 接手現有專
     )
   })
 })
+
+describe('接手現有專案（v6）的公司 → 實跑後的修正（測試工程師寫得了測試工具的設定、3 份工作說明）', () => {
+  const V6_TEMPLATE_DIR = join(HISTORY_DIR, 'v6-17-agents-existing-projects')
+
+  it('預覽：基準是 v6-17-agents-existing-projects，只有 testing 工具權限與 3 份工作說明變了', async () => {
+    await legacyCompany('c17d', V6_TEMPLATE_DIR)
+    const p = await service.previewUpgrade('c17d')
+    expect(p.state).toBe('available')
+    expect(p.baseline).toBe('v6-17-agents-existing-projects')
+    expect(p.customised).toBe(false)
+    expect(p.agentsBefore).toBe(17)
+    expect(p.agentsAfter).toBe(17)
+    expect(p.toolProfiles.added).toEqual([])
+    expect(p.toolProfiles.removed).toEqual([])
+    expect(p.toolProfiles.changed).toEqual(['testing'])
+    expect(p.deliverableFormats.added).toEqual([])
+    expect(p.gates.added).toEqual([])
+    expect([...p.prompts.updated].sort()).toEqual([
+      'prompts/architect.md',
+      'prompts/scheduler.md',
+      'prompts/test-engineer.md',
+    ])
+    expect(p.blockers.ok).toBe(true)
+  })
+
+  it('升級 → 測試工程師的工具權限寫得了 vitest.config.*、package.json；還原回到升級前', async () => {
+    await legacyCompany('c17d', V6_TEMPLATE_DIR)
+    const dir = store.configDir('c17d')
+    const before = await snapshot(dir)
+    const paths = async () =>
+      (await loadCompanyConfigDir(dir)).departments.toolProfiles.find((t) => t.id === 'testing')!
+        .writePaths
+    expect(await paths()).not.toContain('vitest.config.*')
+    expect((await service.upgrade('c17d')).changed).toBe(true)
+    expect(await paths()).toEqual(
+      expect.arrayContaining(['tests/**', 'vitest.config.*', 'package.json', 'package-lock.json']),
+    )
+    expect(await readFile(join(dir, 'prompts', 'test-engineer.md'), 'utf8')).toContain(
+      '你是做的人，不能退件',
+    )
+    expect((await service.previewUpgrade('c17d')).state).toBe('current')
+    await service.rollbackUpgrade('c17d')
+    const back = await snapshot(dir)
+    for (const [k, buf] of before) expect(back.get(k)!.equals(buf), k).toBe(true)
+  })
+})
