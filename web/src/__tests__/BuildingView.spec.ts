@@ -45,6 +45,7 @@ function company(id: string, over: Partial<CompanyRecord> = {}): CompanyRecord {
     container: { name: `pao-company-${id}`, state: 'running', lastError: null },
     source: null,
     timeline: [],
+    environment: { envs: [], image: null, probe: null, detected: null },
     ...over,
   }
 }

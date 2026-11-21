@@ -1,7 +1,22 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import type { CompanyStatus, ContainerState, GithubStatusResponse } from '@pixel-ai-office/shared'
-import { getGithubStatus } from '@/api/github'
+import { computed, onMounted, ref, watch } from 'vue'
+import {
+  COMPANY_ENV_IDS,
+  COMPANY_ENV_INFO,
+  envSetName,
+  normalizeEnvs,
+} from '@pixel-ai-office/shared'
+import type {
+  CompanyEnvId,
+  CompanyRecord,
+  CompanyStatus,
+  ContainerState,
+  DetectEnvironmentResponse,
+  EnvironmentsResponse,
+  GithubStatusResponse,
+} from '@pixel-ai-office/shared'
+import { getEnvironments } from '@/api/companies'
+import { detectEnvironment, getGithubStatus } from '@/api/github'
 import { useCompanyEvents } from '@/building/useCompanyEvents'
 import CompanyUpgradeDialog from '@/components/CompanyUpgradeDialog.vue'
 import { useCompaniesStore } from '@/stores/companies'
@@ -30,6 +45,90 @@ const newPriority = ref(false)
 const github = ref<GithubStatusResponse | null>(null)
 const newRepo = ref('')
 const newBranch = ref('')
+// 容器的環境（#103）：開公司時選；從 GitHub 匯入時先看倉庫內容提議，使用者確認或改掉
+const environments = ref<EnvironmentsResponse | null>(null)
+const envOptions = COMPANY_ENV_IDS.map((id) => ({ id, ...COMPANY_ENV_INFO[id] }))
+const newEnvs = ref<CompanyEnvId[]>([])
+const detection = ref<DetectEnvironmentResponse | null>(null)
+const detecting = ref(false)
+const detectError = ref<string | null>(null)
+/** 偵測的是哪個倉庫與分支（改了就要重新偵測） */
+const detectedFor = ref('')
+const sourceKey = computed(() => `${newRepo.value.trim()}@${newBranch.value.trim()}`)
+const importing = computed(() => !!github.value?.enabled && newRepo.value.trim() !== '')
+/** 匯入而且還沒看過這個倉庫需要什麼環境：按鈕先做偵測 */
+const needsDetect = computed(() => importing.value && detectedFor.value !== sourceKey.value)
+// 換環境（已經開的公司）
+const envEditing = ref<string | null>(null)
+const envDraft = ref<CompanyEnvId[]>([])
+
+/** 這一組環境的映像檔建好了沒（還沒建的話，第一次用要等幾分鐘） */
+function imageHint(envs: CompanyEnvId[]): string | null {
+  const e = environments.value
+  if (!e?.dockerEnabled) return null
+  const list = normalizeEnvs(envs)
+  if (list.length === 0) {
+    return e.baseBuilt ? null : '基礎映像檔還沒建：先在專案資料夾執行 npm run docker:build-image'
+  }
+  const img = e.images.find((i) => i.envs.join(',') === list.join(','))
+  if (!img || img.state === 'built') return null
+  return img.state === 'stale'
+    ? `「${envSetName(list)}」的映像檔要重建（基礎映像檔換過了）：按下去之後平台會先建，大約要 1～5 分鐘`
+    : `第一次用到「${envSetName(list)}」：按下去之後平台會先建映像檔，大約要 1～5 分鐘（要下載套件）`
+}
+function envNames(envs: readonly CompanyEnvId[] | undefined): string {
+  return envSetName(normalizeEnvs(envs ?? []))
+}
+function probeText(c: CompanyRecord): string {
+  const t = c.environment?.probe?.tools
+  if (!t) return ''
+  return Object.entries(t)
+    .map(([k, v]) => `${k}：${v}`)
+    .join('\n')
+}
+
+async function runDetect(): Promise<void> {
+  const repo = newRepo.value.trim()
+  if (!repo) return
+  const key = sourceKey.value
+  detecting.value = true
+  detectError.value = null
+  try {
+    const d = await detectEnvironment(repo, newBranch.value.trim() || undefined)
+    detection.value = d
+    detectedFor.value = key
+    newEnvs.value = [...d.detection.envs]
+  } catch (err) {
+    detection.value = null
+    detectError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    detecting.value = false
+  }
+}
+// 改了來源就把上一次的偵測結果收起來
+watch(sourceKey, () => {
+  if (detectedFor.value !== sourceKey.value) detection.value = null
+})
+
+function loadEnvironments(): void {
+  void getEnvironments().then(
+    (e) => {
+      environments.value = e
+    },
+    () => {
+      environments.value = null
+    },
+  )
+}
+function editEnv(c: CompanyRecord): void {
+  envEditing.value = c.id
+  envDraft.value = [...normalizeEnvs(c.environment?.envs ?? [])]
+}
+async function applyEnv(c: CompanyRecord): Promise<void> {
+  const ok = await store.changeEnvironment(c.id, normalizeEnvs(envDraft.value))
+  if (ok) envEditing.value = null
+  loadEnvironments()
+}
 
 const eventText: Record<string, string> = {
   'source.imported': '匯入',
@@ -37,6 +136,8 @@ const eventText: Record<string, string> = {
   'pr.pushed': '推回',
   'pr.blocked': '推回被擋下',
   'pr.failed': '推回沒做成',
+  'env.changed': '換環境',
+  'env.image-built': '建映像檔',
 }
 
 const statusText: Record<CompanyStatus, string> = {
@@ -64,17 +165,28 @@ async function submit(): Promise<void> {
   if (!name) return
   const repo = github.value?.enabled ? newRepo.value.trim() : ''
   const branch = newBranch.value.trim()
+  // 匯入：先看這個倉庫需要什麼環境、把提議顯示出來，使用者確認（或改掉）之後再按一次才開公司
+  if (repo && needsDetect.value) {
+    await runDetect()
+    return
+  }
   const ok = await store.create({
     name,
     priority: newPriority.value,
     ...(repo ? { source: { repo, ...(branch ? { branch } : {}) } } : {}),
+    // 匯入一定帶（使用者確認過的）；從空的開始時有勾才帶（不帶 = 基礎環境）
+    ...(repo || newEnvs.value.length > 0 ? { envs: normalizeEnvs(newEnvs.value) } : {}),
   })
   if (ok) {
     newName.value = ''
     newPriority.value = false
     newRepo.value = ''
     newBranch.value = ''
+    newEnvs.value = []
+    detection.value = null
+    detectedFor.value = ''
   }
+  loadEnvironments()
 }
 
 function confirmArchive(id: string, name: string): void {
@@ -86,6 +198,7 @@ function confirmArchive(id: string, name: string): void {
 onMounted(() => {
   void store.load()
   void upgrade.load()
+  loadEnvironments()
   live.connect()
   // 舊的後端沒有這個 API：當成沒開
   void getGithubStatus().then(
@@ -128,18 +241,60 @@ onMounted(() => {
           <input v-model="newBranch" name="branch" maxlength="200" size="14" placeholder="main" />
         </label>
       </template>
-      <button type="submit" :disabled="!newName.trim() || store.busyId !== null">
+      <fieldset class="envs" data-test="env-choices">
+        <legend>
+          容器的環境（可以複選；不選 = 只有基礎環境：Node.js、git、Playwright、make／g++、jq）
+        </legend>
+        <label v-for="o in envOptions" :key="o.id" class="check" :title="o.summary">
+          <input v-model="newEnvs" type="checkbox" :value="o.id" :data-test="`env-${o.id}`" />
+          <span
+            ><strong>{{ o.name }}</strong
+            >：{{ o.summary }}</span
+          >
+        </label>
+      </fieldset>
+      <button type="submit" :disabled="!newName.trim() || store.busyId !== null || detecting">
         {{
-          store.busyId === '__new__'
-            ? newRepo.trim()
-              ? '匯入中（倉庫大的話要等一下）…'
-              : '開公司中…'
-            : newRepo.trim() && github?.enabled
-              ? '匯入並開公司'
-              : '開新公司'
+          detecting
+            ? '正在看這個倉庫需要什麼環境…'
+            : store.busyId === '__new__'
+              ? importing
+                ? '匯入中（倉庫大、或要先建環境的映像檔時要等幾分鐘）…'
+                : '開公司中（要先建環境的映像檔時要等幾分鐘）…'
+              : needsDetect
+                ? '下一步：看這個倉庫需要什麼環境'
+                : importing
+                  ? `匯入並開公司（${envNames(newEnvs)}）`
+                  : '開新公司'
         }}
       </button>
     </form>
+    <p v-if="imageHint(newEnvs)" class="sub hint" data-test="env-image-hint">
+      {{ imageHint(newEnvs) }}
+    </p>
+    <div v-if="detection && importing" class="detected" data-test="env-detected">
+      <strong
+        >從 {{ detection.repo }}（{{ detection.branch }}，{{
+          detection.fileCount
+        }}
+        個檔案）的內容看：{{
+          detection.detection.envs.length > 0
+            ? `建議用「${envNames(detection.detection.envs)}」`
+            : '基礎環境就夠了（沒有看到 Python、PostgreSQL、CMake 的設定檔）'
+        }}</strong
+      >
+      <ul v-if="detection.detection.reasons.length > 0">
+        <li v-for="(r, i) in detection.detection.reasons" :key="i">
+          {{ COMPANY_ENV_INFO[r.env].name }}：<code>{{ r.file }}</code> {{ r.reason }}
+        </li>
+      </ul>
+      <span class="sub"
+        >上面的勾選已經照建議填好，可以自己改；確認後再按一次按鈕才會匯入。之後也可以在公司清單換環境。</span
+      >
+    </div>
+    <p v-if="detectError" class="error" role="alert" data-test="env-detect-error">
+      {{ detectError }}
+    </p>
     <p v-if="github?.enabled" class="sub hint" data-test="source-hint">
       可以匯入的帳號／組織：{{ github.allowedOwners.join('、') }}。平台用這台電腦已經登入的 git
       把那個分支複製進公司工作區（完整歷史）；工作區裡沒有 remote、沒有憑證，agent 推不出去。<strong
@@ -194,6 +349,66 @@ onMounted(() => {
               個 commit）
               <details v-if="(c.timeline ?? []).length > 0" data-test="company-timeline">
                 <summary>匯入與推回的紀錄（{{ c.timeline.length }}）</summary>
+                <ul>
+                  <li v-for="(t, i) in c.timeline" :key="i">
+                    {{ t.at.slice(0, 16).replace('T', ' ') }}［{{ eventText[t.type] ?? t.type }}］{{
+                      t.text
+                    }}
+                  </li>
+                </ul>
+              </details>
+            </div>
+            <div class="env" data-test="company-env">
+              環境：<strong :title="probeText(c)">{{ envNames(c.environment?.envs) }}</strong>
+              <span v-if="c.environment?.image" class="sub">（{{ c.environment.image }}）</span>
+              <span v-if="c.environment?.detected" class="sub" data-test="company-env-detected">
+                匯入時從倉庫內容看出：{{
+                  c.environment.detected.envs.length > 0
+                    ? envNames(c.environment.detected.envs)
+                    : '基礎環境就夠'
+                }}
+              </span>
+              <button
+                v-if="c.status !== 'archived' && envEditing !== c.id"
+                type="button"
+                class="link"
+                data-test="env-edit"
+                :disabled="store.busyId !== null"
+                @click="editEnv(c)"
+              >
+                換環境
+              </button>
+              <div v-if="envEditing === c.id" class="env-edit" data-test="env-editor">
+                <label v-for="o in envOptions" :key="o.id" class="check" :title="o.summary">
+                  <input
+                    v-model="envDraft"
+                    type="checkbox"
+                    :value="o.id"
+                    :data-test="`env-edit-${o.id}`"
+                  />
+                  {{ o.name }}
+                </label>
+                <button
+                  type="button"
+                  data-test="env-apply"
+                  :disabled="store.busyId !== null"
+                  @click="applyEnv(c)"
+                >
+                  {{ store.busyId === c.id ? '重建容器中…' : '套用（會重建容器）' }}
+                </button>
+                <button type="button" :disabled="store.busyId !== null" @click="envEditing = null">
+                  取消
+                </button>
+                <div class="sub">
+                  會用新的映像檔重建這家公司的容器；<strong>工作區與容器的家目錄都保留</strong>。有工作在排隊、執行中或暫停中時不能換。選一樣的也可以按：會用現在最新的映像檔重建。
+                  <span v-if="imageHint(envDraft)">{{ imageHint(envDraft) }}</span>
+                </div>
+              </div>
+              <details
+                v-if="!c.source && (c.timeline ?? []).length > 0"
+                data-test="company-env-timeline"
+              >
+                <summary>環境的紀錄（{{ c.timeline.length }}）</summary>
                 <ul>
                   <li v-for="(t, i) in c.timeline" :key="i">
                     {{ t.at.slice(0, 16).replace('T', ' ') }}［{{ eventText[t.type] ?? t.type }}］{{
@@ -287,6 +502,44 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.envs {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+.envs legend {
+  font-size: 0.85rem;
+  color: #475569;
+}
+.detected {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-left: 3px solid #2563eb;
+  background: #eff6ff;
+}
+.detected ul {
+  margin: 4px 0;
+  padding-left: 1.2rem;
+}
+.env {
+  margin-top: 4px;
+  font-size: 0.9rem;
+}
+.env-edit {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 4px 0;
+  padding: 6px 8px;
+  background: #f1f5f9;
+  border-radius: 6px;
+}
 .page {
   max-width: 960px;
   margin: 0 auto;

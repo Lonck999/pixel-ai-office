@@ -26,6 +26,8 @@ const preview = ref<PrPreviewResponse | null>(null)
 const loading = ref(false)
 const pushing = ref(false)
 const allowPartial = ref(false)
+// #103：平台自己的文件預設不推進來源倉庫；勾了才一起推
+const includeDocs = ref(false)
 const error = ref<string | null>(null)
 const findings = ref<SecretFinding[]>([])
 const done = ref<string | null>(null)
@@ -47,6 +49,7 @@ async function open(): Promise<void> {
   try {
     preview.value = await api.getPrPreview(props.caseId)
     allowPartial.value = false
+    includeDocs.value = props.pullRequest?.includePlatformDocs === true
   } catch (err) {
     preview.value = null
     error.value = err instanceof Error ? err.message : String(err)
@@ -61,7 +64,11 @@ async function push(): Promise<void> {
   error.value = null
   findings.value = []
   try {
-    const r = await api.pushPr(props.caseId, preview.value.partial && allowPartial.value)
+    const r = await api.pushPr(
+      props.caseId,
+      preview.value.partial && allowPartial.value,
+      includeDocs.value,
+    )
     done.value = r.created
       ? `PR 開好了${r.pushed ? '' : '（分支已經是最新的）'}`
       : r.pushed
@@ -102,6 +109,11 @@ watch(
       >）。平台只會開一個新分支推上去再開 PR，不會動 <code>{{ source.baseBranch }}</code
       >、不會強制推。
     </p>
+    <p v-if="pullRequest" class="sub" data-test="pr-rename-hint">
+      要改 PR 的名稱，請在 GitHub 上<strong>改 PR 的標題</strong>；<strong
+        >不要改分支 <code>{{ pullRequest.branch }}</code> 的名稱</strong
+      >——GitHub 會把這個 PR 關掉（它的做法是刪掉舊分支、開一個新分支），平台之後再推也對不上。
+    </p>
     <p v-if="pullRequest" class="state" data-test="pr-state">
       <template v-if="pullRequest.url">
         PR：<a
@@ -118,6 +130,9 @@ watch(
       >，commit <code>{{ pullRequest.commit.slice(0, 7) }}</code
       >，推了 {{ pullRequest.pushes }} 次，最近一次
       {{ pullRequest.pushedAt.slice(0, 16).replace('T', ' ') }}
+      <span v-if="(pullRequest.excludedFiles ?? 0) > 0" data-test="pr-excluded"
+        >；平台自己的文件 {{ pullRequest.excludedFiles }} 個沒有推</span
+      >
       <span v-if="pullRequest.partial" class="warn">（推的時候案件還沒完成）</span>
     </p>
     <p v-else class="state" data-test="pr-state">還沒有推過。</p>
@@ -157,6 +172,31 @@ watch(
           >：{{ RULE_TEXT[f.rule] ?? f.rule }}<span v-if="f.commit">（commit {{ f.commit }}）</span>
         </li>
       </ul>
+      <div class="docs" data-test="pr-platform-docs">
+        <template v-if="(preview.platformDocs ?? []).length > 0">
+          <p>
+            <strong
+              >平台自己的文件（{{ preview.platformDocs.length
+              }}{{ preview.platformDocsTruncated ? '+' : '' }} 個）預設不會推進你的倉庫</strong
+            >：需求、架構、排程、交接、驗證報告這些是平台做事用的，留在平台的公司工作區。{{
+              includeDocs ? '你勾了一起推，下面這些會出現在 PR 裡：' : '下面這些不會出現在 PR 裡：'
+            }}
+          </p>
+          <ul class="files" data-test="pr-platform-docs-list">
+            <li v-for="d in preview.platformDocs" :key="d">{{ d }}</li>
+          </ul>
+          <label>
+            <input v-model="includeDocs" type="checkbox" data-test="pr-include-docs" />
+            連平台文件一起推
+          </label>
+          <p class="sub">
+            做法：平台在推上去的分支最後多做一個「拿掉這些檔案」的
+            commit（不改寫任何已經推上去的東西、不碰匯入時就有的檔案）。分支的歷史裡看得到它們被加入又拿掉；要歷史也乾淨，合併
+            PR 時選 squash。
+          </p>
+        </template>
+        <p v-else class="sub">這次沒有平台自己的文件要留下（都是專案的檔案）。</p>
+      </div>
       <details open>
         <summary>commit（新的在前）</summary>
         <ul class="commits">
@@ -220,6 +260,15 @@ watch(
   padding-left: 1.2rem;
   max-height: 14rem;
   overflow: auto;
+}
+.docs {
+  margin: 0.5rem 0;
+  padding: 0.4rem 0.6rem;
+  border-left: 3px solid #94a3b8;
+  background: #f1f5f9;
+}
+.docs p {
+  margin: 0.2rem 0;
 }
 .row {
   display: flex;

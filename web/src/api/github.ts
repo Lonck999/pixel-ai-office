@@ -1,4 +1,5 @@
 import type {
+  DetectEnvironmentResponse,
   GithubStatusResponse,
   PrPreviewResponse,
   PushPrResponse,
@@ -23,10 +24,25 @@ export function getPrPreview(caseId: string): Promise<PrPreviewResponse> {
  * 開新分支推回 GitHub 並開 PR。案件還沒結案時要帶 partial=true 才會推。
  * 被機密掃描擋下時丟 ApiError（status 409、code PR_BLOCKED_SECRETS、details.findings）
  */
-export function pushPr(caseId: string, partial: boolean): Promise<PushPrResponse> {
-  return request<PushPrResponse>(
-    'POST',
-    `/api/cases/${enc(caseId)}/pr`,
-    partial ? { partial: true } : {},
-  )
+export function pushPr(
+  caseId: string,
+  partial: boolean,
+  /** #103：連平台自己的文件一起推（預設不推） */
+  includePlatformDocs = false,
+): Promise<PushPrResponse> {
+  return request<PushPrResponse>('POST', `/api/cases/${enc(caseId)}/pr`, {
+    ...(partial ? { partial: true } : {}),
+    ...(includePlatformDocs ? { includePlatformDocs: true } : {}),
+  })
+}
+
+/** #103：匯入前先看這個倉庫需要哪些選用環境（主機上暫時 clone，看完就刪，不建立任何東西） */
+export function detectEnvironment(
+  repo: string,
+  branch?: string,
+): Promise<DetectEnvironmentResponse> {
+  return request<DetectEnvironmentResponse>('POST', '/api/github/detect-environment', {
+    repo,
+    ...(branch ? { branch } : {}),
+  })
 }
