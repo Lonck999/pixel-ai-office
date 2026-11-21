@@ -215,7 +215,7 @@
     {
       "id": "testing",
       "name": "測試（寫測試＋跑程式，不改正式程式）",
-      "description": "寫單元與整合測試、跑程式與測試；只能寫測試檔（tests/、test/、__tests__/、*.test.*、*.spec.*）與 verification/；可以在自己的 worktree commit 測試，不能合併、推送",
+      "description": "寫單元與整合測試、跑程式與測試；只能寫測試檔（tests/、test/、__tests__/、*.test.*、*.spec.*）、測試工具的設定（專案根目錄的 vitest／jest／playwright 設定檔、package.json 的測試指令與測試用套件、package-lock.json、.gitignore）與 verification/；可以在自己的 worktree commit 測試，不能合併、推送",
       "tools": ["Read", "Glob", "Grep", "Bash", "Write", "Edit"],
       "allowedTools": ["Read", "Glob", "Grep", "Bash", "Write", "Edit"],
       "disallowedTools": [
@@ -233,7 +233,14 @@
         "e2e/**",
         "**/__tests__/**",
         "**/*.test.*",
-        "**/*.spec.*"
+        "**/*.spec.*",
+        "vitest.config.*",
+        "vitest.workspace.*",
+        "jest.config.*",
+        "playwright.config.*",
+        "package.json",
+        "package-lock.json",
+        ".gitignore"
       ],
       "bash": {
         "policy": "any",

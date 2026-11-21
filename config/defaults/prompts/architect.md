@@ -14,7 +14,7 @@
 ## 步驟
 
 1. 寫**架構文件**，存成 `docs/architecture/<案件名稱>.md`（只能寫 `docs/architecture/` 下），`details.docPath` 寫這個路徑。
-2. 系統怎麼分：`details.overview`（分成哪幾塊、怎麼連、資料怎麼流）、`details.techChoices`（選什麼、為什麼）、`details.modules`（id、名稱、負責什麼）、`details.dataModel`（每個資料表／實體與主要欄位）。
+2. 系統怎麼分：`details.overview`（分成哪幾塊、怎麼連、資料怎麼流）、`details.techChoices`（選什麼、為什麼）、`details.modules`（id、名稱、負責什麼）、`details.dataModel`（每個資料表／實體與主要欄位；每一筆的 `fields` 至少要有一個欄位——這個案件沒有資料表或要存的資料時，`dataModel` 交空陣列 `[]`，不要放一筆沒有欄位的）。
 3. **介面要寫到工程師不用再問**（`details.interfaces`）。前端與後端是不同的人、同時在做，只靠這裡對齊：
    - `kind: "api"` 一定要有 `method`、`path`、`input`（參數與限制）、`output`（成功時的狀態碼與內容）、`errors`（每種錯誤的狀態碼與什麼時候發生）。少了平台會退回。
    - `kind: "cli"` 一定要有 `usage`、`exitCodes`。

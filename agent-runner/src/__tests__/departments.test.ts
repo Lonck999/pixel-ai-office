@@ -294,6 +294,51 @@ describe('PreToolUse hook 的規則（policy.ts）', () => {
       checkToolUse(p, '/workspace', 'Read', { file_path: '/workspace/src/env.ts' }).allow,
     ).toBe(true)
   })
+
+  it('測試工程師做 role 是 test 的工作項目：寫得了測試工具的設定（替現有專案補測試要用），寫不了正式程式', () => {
+    // 接手現有專案實跑：專案原本沒有測試工具，測試工程師要加 vitest.config.js 與 package.json 的測試指令，
+    // 被「只能寫測試檔」擋下，兩次都做不下去
+    const p = profile('testing')
+    const cwd = '/workspace/.worktrees/wi-1'
+    const write = (file: string) =>
+      checkToolUse(p, cwd, 'Write', { file_path: file, content: '' }).allow
+    for (const file of [
+      'vitest.config.js',
+      'vitest.config.mts',
+      'vitest.workspace.js',
+      'jest.config.cjs',
+      'playwright.config.ts',
+      'package.json',
+      'package-lock.json',
+      '.gitignore',
+      'tests/setup.js',
+      'tests/unit/csv.test.js',
+      'src/utils/__tests__/csv.test.js',
+      'src/utils/csv.spec.js',
+      'verification/report.md',
+    ]) {
+      expect(write(file), file).toBe(true)
+    }
+    for (const file of [
+      'src/utils/csv.js',
+      'src/main.js',
+      'vite.config.js',
+      'eslint.config.js',
+      'index.html',
+      'src/package.json',
+      '.env',
+      'docs/README.md',
+    ]) {
+      expect(write(file), file).toBe(false)
+    }
+    // 畫面驗證員照舊只能寫 verification/
+    expect(
+      checkToolUse(profile('verification'), cwd, 'Write', {
+        file_path: 'vitest.config.js',
+        content: '',
+      }).allow,
+    ).toBe(false)
+  })
 })
 
 describe('交付 JSON 的解析（deliverable.ts）', () => {
@@ -392,6 +437,26 @@ describe('runClaude 用假的 SDK query()（不連網、不登入）', () => {
       outcome: 'ok',
       summary: expect.stringContaining('沒有有效的交付'),
     })
+  })
+
+  it('交付交出之後又多回一段沒有 JSON 的話（背景指令後來才結束）→ 用前面那一份交付，不當成沒交', async () => {
+    // 接手現有專案實跑：測試工程師交出驗證報告後，11 分鐘後背景指令結束、他又回了一句「結論不變」，
+    // 平台只看最後一段 → 「沒有 ```json 區塊」→ 整件重做
+    const { events } = await runWith(
+      [
+        initMsg,
+        resultMsg(`驗證完成。\n${fence(verificationDeliverable())}`),
+        resultMsg('那個背景指令已經結束，結論不變，沿用上面的交付。'),
+      ],
+      opts('verification', 'verification-report'),
+    )
+    const d = events.find((e) => e.type === 'deliverable')
+    expect(d?.type === 'deliverable' && d.deliverable.decision).toBe('pass')
+    expect(events.some((e) => e.type === 'error')).toBe(false)
+    expect(events.find((e) => e.type === 'notice')).toMatchObject({
+      message: expect.stringContaining('前面交出的那一份'),
+    })
+    expect(events.at(-1)).toMatchObject({ type: 'session.finished', outcome: 'ok' })
   })
 
   it('JSON 不合格式 → error，沒有 deliverable', async () => {

@@ -109,6 +109,15 @@ function isDocsOnlyPath(path: string): boolean {
   return (NON_PROJECT_DIRS as readonly string[]).includes(first)
 }
 
+/** 測試檔（跟 testing 工具權限認得的測試路徑同一組）：tests/、test/、e2e/、__tests__/、*.test.*、*.spec.* */
+export function isTestPath(path: string): boolean {
+  const seg = path.replace(/\\/g, '/').split('/')
+  const name = seg.at(-1) ?? ''
+  if (seg[0] === 'tests' || seg[0] === 'test' || seg[0] === 'e2e') return true
+  if (seg.slice(0, -1).includes('__tests__')) return true
+  return /\.(test|spec)\.[^/]+$/.test(name)
+}
+
 /**
  * 平台把 main 併進工作分支的結果：
  * up-to-date = 工作分支已經有 main 的全部；merged = 併進去了、沒有衝突（codeChanged = main 新的部分有動到程式，
@@ -117,7 +126,14 @@ function isDocsOnlyPath(path: string): boolean {
  */
 export type SyncResult =
   | { kind: 'up-to-date' }
-  | { kind: 'merged'; commit: string; codeChanged: boolean; files: string[] }
+  | {
+      kind: 'merged'
+      commit: string
+      codeChanged: boolean
+      files: string[]
+      /** true = 兩邊都只加測試檔而且沒有改到同一個檔案，所以不用重新驗證（訊息用） */
+      testsOnly?: boolean
+    }
   | { kind: 'conflict'; files: string[]; pending: boolean }
   | { kind: 'error'; error: string }
 
@@ -729,6 +745,19 @@ export class WorkspaceGit implements WorkspaceGitApi {
       const own = await this.git(companyId, ['diff', '--name-only', '-z', 'main...HEAD'], dir)
       const ownFiles = own.code === 0 ? own.stdout.split('\0').filter((x) => x !== '') : []
       const ownDocsOnly = own.code === 0 && ownFiles.length > 0 && ownFiles.every(isDocsOnlyPath)
+      // 兩邊都只改測試檔（加上文件類）、而且沒有改到同一個檔案：main 多的是別的工作項目的測試，
+      // 不會改變這個分支驗過的程式；整套測試合起來的結果由整體驗收的完整測試看。不重新驗證——
+      // 不然 N 個平行的「補測試」工作項目，每合併一個其他的就全部重驗一次
+      const mainCode = files.filter((f) => !isDocsOnlyPath(f))
+      const ownCode = ownFiles.filter((f) => !isDocsOnlyPath(f))
+      const testsOnly =
+        diff.code === 0 &&
+        own.code === 0 &&
+        mainCode.length > 0 &&
+        ownCode.length > 0 &&
+        mainCode.every(isTestPath) &&
+        ownCode.every(isTestPath) &&
+        !mainCode.some((f) => ownCode.includes(f))
       const merge = await this.git(
         companyId,
         [
@@ -750,8 +779,9 @@ export class WorkspaceGit implements WorkspaceGitApi {
           commit: head.stdout.trim(),
           // 看不出 main 改了什麼（diff 失敗）才保守地當成程式變了；
           // main 多的 commit 沒有改到任何檔案（例如內容一樣的合併 commit）不算
-          codeChanged: !ownDocsOnly && (diff.code !== 0 || files.some((f) => !isDocsOnlyPath(f))),
+          codeChanged: !ownDocsOnly && !testsOnly && (diff.code !== 0 || mainCode.length > 0),
           files,
+          ...(testsOnly ? { testsOnly: true } : {}),
         }
       }
       const conflicts = await this.unmerged(companyId, dir)

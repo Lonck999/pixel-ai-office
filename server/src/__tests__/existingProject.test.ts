@@ -394,6 +394,44 @@ describe('優化案件（kind=optimize）', { timeout: 240_000 }, () => {
     expect(retry[0]!.message).toContain('measurableTargets')
     expect(c.requirementVersions).toHaveLength(1)
   })
+
+  it('只做檢查的 test 工作項目（什麼檔案都沒加、工作分支沒有新提交）：審查通過就算完成，不退回去要他 commit', async () => {
+    // 接手現有專案實跑：「整體涵蓋率與不改動檢查」只跑指令、不加檔案，平台當成「開發沒 commit」退了 3 次
+    w = await createGitWorld()
+    const world = w
+    world.launcher.before = async (spec) => {
+      // 第 2 個工作項目（role test）的每一關都不寫檔、不 commit
+      if (spec.job.cwd.replace(/\\/g, '/').endsWith('.worktrees/wi-2') && spec.job.fake) {
+        spec.job.fake.actions = []
+      }
+    }
+    const c = await run(
+      world,
+      [],
+      [
+        ...OPT(1),
+        {
+          title: '整體涵蓋率與不改動檢查',
+          doneWhen: '涵蓋率至少 80%、src 沒有改動',
+          role: 'test',
+          priority: 'must',
+          dependsOn: [1],
+        },
+      ],
+      BODY,
+    )
+    expect(c.status).toBe('waiting_close_approval')
+    expect(c.workItems.map((x) => `${x.role}:${x.status}:${x.rejects}`)).toEqual([
+      'optimization:done:0',
+      'test:done:0',
+    ])
+    expect(timelineOf(c, 'merge.missing')).toHaveLength(0)
+    const nothing = timelineOf(c, 'work-item.nothing-to-merge')
+    expect(nothing).toHaveLength(1)
+    expect(nothing[0]!.message).toContain('整體涵蓋率與不改動檢查')
+    // 寫程式的工作項目照舊要有合併
+    expect(timelineOf(c, 'work-item.merged')).toHaveLength(1)
+  })
 })
 
 describe('一般案件的整體優化：沒有可以量的目標就不排', { timeout: 240_000 }, () => {
