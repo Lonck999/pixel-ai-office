@@ -157,6 +157,31 @@ describe('預設範本的工作說明（#99）', () => {
     }
   })
 
+  it('整體驗收報告的 details 欄位，工作說明列的就是格式真的有的；畫面驗證員知道沒有 uiChecks（#102 實跑：兩輪整體驗收畫面驗證員都多放 uiChecks 被退回重交）', async () => {
+    const { agents } = await load()
+    const example = FORMAT_DETAIL_EXAMPLES['acceptance-report'] as Record<string, unknown>
+    const keys = Object.keys(example).sort()
+    // 格式是嚴格的：多放 uiChecks 真的會被退
+    expect(FORMAT_DETAIL_SCHEMAS['acceptance-report'].safeParse(example).success).toBe(true)
+    expect(
+      FORMAT_DETAIL_SCHEMAS['acceptance-report'].safeParse({ ...example, uiChecks: [] }).success,
+    ).toBe(false)
+    const deliverers = agents.filter((a) => a.formatIds.includes('acceptance-report'))
+    expect(deliverers.map((a) => a.id)).toEqual(
+      expect.arrayContaining(['test-engineer', 'ui-verifier']),
+    )
+    for (const a of deliverers) {
+      const m = /`acceptance-report` 的 `details` 只有 ((?:`[A-Za-z]+`、?)+)/.exec(a.text)
+      expect(m, `${a.id} 沒寫整體驗收報告有哪些欄位`).not.toBeNull()
+      const listed = [...m![1]!.matchAll(/`([A-Za-z]+)`/g)].map((x) => x[1]!).sort()
+      expect(listed, a.id).toEqual(keys)
+      expect(a.text, a.id).toMatch(/沒有 `uiChecks`/)
+    }
+    // 一部分要使用者自己確認的驗收條件：整項寫 not-verifiable（#102：第二輪把真機震動寫成通過）
+    const verification = deliverers.find((a) => a.id === 'test-engineer')!.text
+    expect(verification).toMatch(/一部分要使用者自己確認[\s\S]{0,120}`not-verifiable`/)
+  })
+
   it('工作說明提到的 commands.<欄位> 都是 details.commands 真的有的欄位（第二次角色實跑：architect 被叫去寫不存在的 commands.notes）', async () => {
     const { agents, preamble } = await load()
     const example = FORMAT_DETAIL_EXAMPLES['architecture-doc'] as unknown as {

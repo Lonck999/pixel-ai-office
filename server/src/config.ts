@@ -68,6 +68,8 @@ export interface AgentSettings {
   maxConcurrent: number
   /** 額度剩下幾 % 以下就全部暫停 */
   quotaPausePercent: number
+  /** 每週額度另外的暫停線（PAO_QUOTA_WEEKLY_PAUSE_PERCENT）；null = 跟 quotaPausePercent 一樣（預設） */
+  quotaWeeklyPausePercent: number | null
   /** 多久查一次額度（毫秒） */
   quotaPollMs: number
   /**
@@ -581,6 +583,17 @@ export function loadServerConfig(
         0,
         100,
       ),
+      quotaWeeklyPausePercent:
+        env.PAO_QUOTA_WEEKLY_PAUSE_PERCENT === undefined ||
+        env.PAO_QUOTA_WEEKLY_PAUSE_PERCENT.trim() === ''
+          ? null
+          : parseIntIn(
+              env.PAO_QUOTA_WEEKLY_PAUSE_PERCENT,
+              0,
+              'PAO_QUOTA_WEEKLY_PAUSE_PERCENT',
+              0,
+              100,
+            ),
       quotaPollMs: parseIntIn(
         env.PAO_QUOTA_POLL_MS,
         DEFAULTS.quotaPollMs,

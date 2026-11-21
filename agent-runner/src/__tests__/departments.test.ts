@@ -459,6 +459,36 @@ describe('runClaude 用假的 SDK query()（不連網、不登入）', () => {
     expect(events.at(-1)).toMatchObject({ type: 'session.finished', outcome: 'ok' })
   })
 
+  it('交出結果後對話一直不結束（背景指令永遠不會停）→ 等一下就收工，交付照收、不算失敗', async () => {
+    // 看板 #102 實跑：優化工程師留了 `until … do sleep 3; done` 的背景指令，result 之後 Claude Code
+    // 一直等它，那件工作卡了 21 分鐘
+    const c = collector()
+    await runClaude(
+      job,
+      opts('verification', 'verification-report'),
+      c.out,
+      new AbortController().signal,
+      {
+        resultGraceMs: 20,
+        query: async function* (params) {
+          yield initMsg
+          yield resultMsg(`驗證完成。\n${fence(verificationDeliverable())}`)
+          // 背景指令永遠不會結束：連中斷都不理（最壞的情況）
+          void params
+          await new Promise<void>(() => undefined)
+        },
+      },
+    )
+    const events = c.events()
+    const d = events.find((e) => e.type === 'deliverable')
+    expect(d?.type === 'deliverable' && d.deliverable.decision).toBe('pass')
+    expect(events.some((e) => e.type === 'error')).toBe(false)
+    expect(events.find((e) => e.type === 'notice')).toMatchObject({
+      message: expect.stringContaining('平台直接收工'),
+    })
+    expect(events.at(-1)).toMatchObject({ type: 'session.finished', outcome: 'ok' })
+  })
+
   it('JSON 不合格式 → error，沒有 deliverable', async () => {
     const { events } = await runWith(
       [initMsg, resultMsg(fence(verificationDeliverable({ details: { criteria: [] } })))],

@@ -518,6 +518,17 @@ describe('PostgreSQL：每次工作自己的資料庫', () => {
     expect(calls.map((c) => c[2])).toEqual(['node', 'pao-pg-drop-run'])
     expect(calls[1]).toEqual(['exec', 'pao-company-acme', 'pao-pg-drop-run', 'pao_r_abc_1'])
     expect(r.note).toContain('刪掉這次工作留下的資料庫 2 個（pao_r_abc_1）')
+    // 平台重新啟動後、重跑之前（沒有 handle）：同樣的清理
+    calls.length = 0
+    const again = await launcher.cleanupLeftovers({
+      runId: 'r-abc-1',
+      containerName: 'pao-company-acme',
+      database: { name: 'pao_r_abc_1', url: pgDatabaseUrl('pao_r_abc_1') },
+    })
+    expect(calls[0]!.slice(0, 3)).toEqual(['exec', 'pao-company-acme', 'node'])
+    expect(calls[0]!.at(-1)).toBe('r-abc-1')
+    expect(calls[1]).toEqual(['exec', 'pao-company-acme', 'pao-pg-drop-run', 'pao_r_abc_1'])
+    expect(again.note).toContain('PAO_RUN_ID=r-abc-1')
     calls.length = 0
     const noDb = launcher.launch({ job, companyId: 'acme', containerName: 'pao-company-acme' })
     await noDb.cleanup!()

@@ -892,10 +892,11 @@ describe('#100／#101 角色實跑後的 17 個 agent 公司 → 接手現有專
     'prompts/skills.md',
     'prompts/tech-research.md',
     'prompts/test-engineer.md',
+    'prompts/ui-verifier.md',
     'prompts/verification.md',
   ]
 
-  it('預覽：基準是 v5-17-agents-real-run，agent、工具權限、關卡、流程都一樣，多了基準報告格式、15 份工作說明更新', async () => {
+  it('預覽：基準是 v5-17-agents-real-run，agent、工具權限、關卡、流程都一樣，多了基準報告格式、16 份工作說明更新', async () => {
     await legacyCompany('c17c', V5_TEMPLATE_DIR)
     const p = await service.previewUpgrade('c17c')
     expect(p.state).toBe('available')
@@ -948,14 +949,14 @@ describe('#100／#101 角色實跑後的 17 個 agent 公司 → 接手現有專
     expect((await service.upgrade('c17c')).changed).toBe(true)
   })
 
-  it('使用者改過審查的工作說明：保留他的那一份，其他 14 份換成新版', async () => {
+  it('使用者改過審查的工作說明：保留他的那一份，其他 15 份換成新版', async () => {
     await legacyCompany('c17c', V5_TEMPLATE_DIR)
     const dir = store.configDir('c17c')
     const mine = '# 審查部門\n\n我自己寫的審查規則\n'
     await writeFile(join(dir, 'prompts', 'review.md'), mine)
     const p = await service.previewUpgrade('c17c')
     expect(p.customised).toBe(true)
-    expect(p.prompts.updated).toHaveLength(14)
+    expect(p.prompts.updated).toHaveLength(15)
     expect(p.prompts.updated).not.toContain('prompts/review.md')
     await service.upgrade('c17c')
     expect(await readFile(join(dir, 'prompts', 'review.md'), 'utf8')).toBe(mine)
@@ -968,7 +969,7 @@ describe('#100／#101 角色實跑後的 17 個 agent 公司 → 接手現有專
 describe('接手現有專案（v6）的公司 → 實跑後的修正（測試工程師寫得了測試工具的設定、3 份工作說明）', () => {
   const V6_TEMPLATE_DIR = join(HISTORY_DIR, 'v6-17-agents-existing-projects')
 
-  it('預覽：基準是 v6-17-agents-existing-projects，testing 工具權限變了、11 份工作說明變了（3 份實跑後的修正＋#103 的環境說明）', async () => {
+  it('預覽：基準是 v6-17-agents-existing-projects，testing 工具權限變了、12 份工作說明變了（3 份實跑後的修正＋#103 的環境說明＋#102 實跑後的整體驗收說明）', async () => {
     await legacyCompany('c17d', V6_TEMPLATE_DIR)
     const p = await service.previewUpgrade('c17d')
     expect(p.state).toBe('available')
@@ -992,6 +993,7 @@ describe('接手現有專案（v6）的公司 → 實跑後的修正（測試工
       'prompts/skills.md',
       'prompts/tech-research.md',
       'prompts/test-engineer.md',
+      'prompts/ui-verifier.md',
       'prompts/verification.md',
     ])
     expect(p.blockers.ok).toBe(true)
@@ -1032,10 +1034,11 @@ describe('#103 之前的公司（v7：工作說明寫死「沒有 Python」）�
     'prompts/skills.md',
     'prompts/tech-research.md',
     'prompts/test-engineer.md',
+    'prompts/ui-verifier.md',
     'prompts/verification.md',
   ]
 
-  it('預覽：基準是 v7-17-agents-fixed-env，agent、工具權限、流程都沒變，只有 11 份工作說明更新', async () => {
+  it('預覽：基準是 v7-17-agents-fixed-env，agent、工具權限、流程都沒變，只有 12 份工作說明更新', async () => {
     await legacyCompany('c17e', V7_TEMPLATE_DIR)
     const p = await service.previewUpgrade('c17e')
     expect(p.state).toBe('available')
@@ -1072,14 +1075,14 @@ describe('#103 之前的公司（v7：工作說明寫死「沒有 Python」）�
     expect(await preamble()).toContain('**沒有 Python**')
   })
 
-  it('使用者改過共同規則：保留他的那一份（列為自己改的），其他 10 份換成新版', async () => {
+  it('使用者改過共同規則：保留他的那一份（列為自己改的），其他 11 份換成新版', async () => {
     await legacyCompany('c17e', V7_TEMPLATE_DIR)
     const dir = store.configDir('c17e')
     const mine = '# 共同規則\n\n我自己寫的共同規則\n'
     await writeFile(join(dir, 'prompts', '_preamble.md'), mine)
     const p = await service.previewUpgrade('c17e')
     expect(p.customised).toBe(true)
-    expect(p.prompts.updated).toHaveLength(10)
+    expect(p.prompts.updated).toHaveLength(11)
     expect(p.prompts.updated).not.toContain('prompts/_preamble.md')
     await service.upgrade('c17e')
     expect(await readFile(join(dir, 'prompts', '_preamble.md'), 'utf8')).toBe(mine)
@@ -1093,5 +1096,41 @@ describe('#103 之前的公司（v7：工作說明寫死「沒有 Python」）�
     runs = [runOf('running')]
     const res = await app.inject({ method: 'POST', url: '/api/companies/c17e/upgrade' })
     expect(res.statusCode).toBe(409)
+  })
+})
+
+describe('容器環境之後的公司（v8）→ #102 實跑後的整體驗收說明', () => {
+  const V8_TEMPLATE_DIR = join(HISTORY_DIR, 'v8-17-agents-container-envs')
+
+  it('預覽：基準是 v8-17-agents-container-envs，只有驗證部門共同規則與畫面驗證員 2 份工作說明更新', async () => {
+    await legacyCompany('c17f', V8_TEMPLATE_DIR)
+    const p = await service.previewUpgrade('c17f')
+    expect(p.state).toBe('available')
+    expect(p.baseline).toBe('v8-17-agents-container-envs')
+    expect(p.customised).toBe(false)
+    expect(p.agentsBefore).toBe(17)
+    expect(p.agentsAfter).toBe(17)
+    expect(p.toolProfiles.changed).toEqual([])
+    expect(p.deliverableFormats.added).toEqual([])
+    expect(p.gates.added).toEqual([])
+    expect([...p.prompts.updated].sort()).toEqual([
+      'prompts/ui-verifier.md',
+      'prompts/verification.md',
+    ])
+    expect(p.blockers.ok).toBe(true)
+  })
+
+  it('升級 → 畫面驗證員知道整體驗收報告沒有 uiChecks；還原回到升級前', async () => {
+    await legacyCompany('c17f', V8_TEMPLATE_DIR)
+    const dir = store.configDir('c17f')
+    const before = await snapshot(dir)
+    const uiVerifier = () => readFile(join(dir, 'prompts', 'ui-verifier.md'), 'utf8')
+    expect(await uiVerifier()).not.toContain('沒有 `uiChecks`')
+    expect((await service.upgrade('c17f')).changed).toBe(true)
+    expect(await uiVerifier()).toContain('沒有 `uiChecks`')
+    expect((await service.previewUpgrade('c17f')).state).toBe('current')
+    await service.rollbackUpgrade('c17f')
+    const back = await snapshot(dir)
+    for (const [k, buf] of before) expect(back.get(k)!.equals(buf), k).toBe(true)
   })
 })

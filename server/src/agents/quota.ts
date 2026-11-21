@@ -309,6 +309,11 @@ export interface QuotaRuleOptions {
    * 只有已達上限（status=rejected）或剩 0% 才算問題；每週額度照樣看 pauseAtPercent
    */
   fiveHourHardOnly?: boolean
+  /**
+   * 每週額度另外的暫停線（剩下幾 % 以下暫停）；不給 = 跟 pauseAtPercent 一樣。
+   * PAO_QUOTA_WEEKLY_PAUSE_PERCENT：使用者同意某次試跑每週額度用到超過 80% 也繼續時用（0 = 只有用完或 rejected 才停）
+   */
+  weeklyPausePercent?: number | null
 }
 
 /**
@@ -326,7 +331,12 @@ export function quotaProblems(
     const w = snapshot[key]
     if (!w) continue
     if (w.status === 'rejected') out.hardLimit.push(key)
-    const line = key === 'fiveHour' && options.fiveHourHardOnly ? 0 : pauseAtPercent
+    const line =
+      key === 'fiveHour'
+        ? options.fiveHourHardOnly
+          ? 0
+          : pauseAtPercent
+        : (options.weeklyPausePercent ?? pauseAtPercent)
     if (w.remainingPercent <= line || w.status === 'rejected') out.windows.push(key)
   }
   for (const w of snapshot.others ?? []) {

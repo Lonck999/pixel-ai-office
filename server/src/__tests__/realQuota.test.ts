@@ -84,6 +84,9 @@ describe('ClaudeEventsQuotaProvider：rate_limit 事件 → 額度', () => {
     expect(snap.fiveHour).toBeNull()
     expect(snap.lastEventAt).toBe(T0.toISOString())
     expect(quotaProblems(snap, 20).windows).toEqual(['weekly'])
+    // 每週另外的暫停線：0 = 剩 12% 也不停
+    expect(quotaProblems(snap, 20, { weeklyPausePercent: 0 }).windows).toEqual([])
+    expect(quotaProblems(snap, 20, { weeklyPausePercent: null }).windows).toEqual(['weekly'])
     expect(remainingFromUtilization(0.2)).toBe(80)
     expect(remainingFromUtilization(1.3)).toBe(0)
   })
