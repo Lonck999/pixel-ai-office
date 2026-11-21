@@ -1,0 +1,24 @@
+#!/bin/bash
+# 刪掉一次工作留下的資料庫：名稱剛好是 <參數>，或是 <參數>_ 開頭的。
+# 平台在每次工作結束後跑（agent 忘了 dropdb 的不會越積越多）；輸出刪掉幾個。
+# 參數只接受 pao_ 開頭的小寫英數與底線，別的資料庫（postgres、template*、別的工作的）不會碰。
+set -u
+name="${1:-}"
+if ! [[ "$name" =~ ^pao_[a-z0-9_]{1,56}$ ]]; then
+  echo "資料庫名稱格式不對" >&2
+  exit 2
+fi
+H=127.0.0.1
+P=5432
+if ! pg_isready -q -h "$H" -p "$P"; then
+  echo 0
+  exit 0
+fi
+n=0
+# 名稱只有小寫英數與底線，可以直接放進 SQL；底線在 LIKE 裡是萬用字元，所以用 left() 比對開頭
+list=$(psql -h "$H" -p "$P" -U node -d postgres -v ON_ERROR_STOP=1 -AtX \
+  -c "SELECT datname FROM pg_database WHERE datname = '$name' OR left(datname, length('$name') + 1) = '${name}_'") || exit 1
+for db in $list; do
+  if dropdb -h "$H" -p "$P" -U node --force --if-exists "$db" >/dev/null 2>&1; then n=$((n + 1)); fi
+done
+echo "$n"

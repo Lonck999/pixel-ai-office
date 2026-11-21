@@ -1,4 +1,4 @@
-# 每家公司容器的基礎映像檔
+# 每家公司容器的基礎映像檔（選用環境 python／postgres／cpp 的變體見 docker/company-env/Dockerfile）
 # 建置：npm run docker:build-image
 #   （先建 shared 與 agent-runner，再以「專案根目錄」為建置目錄：
 #     docker build -f docker/company-base/Dockerfile -t pixel-ai-office/company-base:dev .）
@@ -24,8 +24,14 @@ ARG WITH_BROWSER=1
 ARG PLAYWRIGHT_VERSION=1.65.1
 
 # procps：取消工作時，平台用 pkill 找出這件工作的 runner（主機端的 docker exec 斷線，容器裡的程序不一定會結束）
+# 看板 #103（docs/20_容器環境說明.md）基礎環境多裝的：
+#   make、g++、python3：npm 套件要編原生模組（node-gyp）時用；python3 沒有 pip／venv，不是給 Python 專案用的
+#   iproute2（ss）、net-tools（netstat）：看哪個連接埠有人在聽
+#   jq：處理 JSON
+# Python 專案、PostgreSQL、CMake 是「選用環境」，在 docker/company-env/Dockerfile（以這個映像檔為底的變體）
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git bash ca-certificates curl procps \
+    make g++ python3 iproute2 net-tools jq \
   && rm -rf /var/lib/apt/lists/*
 
 # git 的系統設定（整合試跑 #70）：
