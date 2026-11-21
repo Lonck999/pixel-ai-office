@@ -149,6 +149,8 @@ export class TestCompanies implements CompanyDirectory, FlowDirectory {
       status: c.company.status,
       priority: false,
       containerName: `pao-company-${c.company.id}`,
+      // #103：有設選用環境的測試公司才附「這家公司的環境」
+      ...(c.company.envs ? { environment: { envs: c.company.envs, probe: null } } : {}),
     }))
   }
 

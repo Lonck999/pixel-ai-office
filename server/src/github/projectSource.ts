@@ -16,6 +16,8 @@ import {
 import type {
   CasePullRequest,
   CompanyEvent,
+  DetectEnvironmentResponse,
+  EnvDetection,
   CompanyRecord,
   CompanySource,
   FlowCase,
@@ -30,6 +32,7 @@ import { z } from 'zod'
 import { ServiceError } from '../companies/serviceError.ts'
 import type { GithubSettings } from '../config.ts'
 import type { CommandResult } from '../docker/commandRunner.ts'
+import { detectEnvironments } from '../docker/envDetect.ts'
 import { bundleMainCommit, isPartialStatus } from '../exports/caseExport.ts'
 import { SecretScanError, scanRangeForSecrets } from '../exports/secretScan.ts'
 import { CASE_ID_PATTERN } from '../flow/caseStore.ts'
@@ -91,6 +94,56 @@ const PUSH_STAGING = 'pao-export'
 const MAX_PREVIEW_COMMITS = 200
 const MAX_PREVIEW_FILES = 500
 const MAX_FINDINGS = 200
+const MAX_PLATFORM_DOCS = 500
+/** 平台文件一次從索引拿掉幾個（Windows 的指令列長度有限） */
+const RM_CHUNK = 80
+
+/**
+ * 平台自己的文件放的地方（#103 Part B）：需求、架構、排程、交接、案件文件、設計稿、驗證報告、原型。
+ * 推回 GitHub 時，這些位置底下「匯入之後才新增」的檔案預設不推（規則見 platformDocsToExclude）。
+ */
+export const PLATFORM_DOC_DIRS = [
+  'docs/requirements',
+  'docs/architecture',
+  'docs/plans',
+  'docs/handover',
+  'docs/cases',
+  'docs/design',
+  'verification',
+  'prototype',
+] as const
+/** 平台替 agent commit 文件時用的作者信箱（workspaceGit.ts 的 PLATFORM_IDENTITY） */
+export const PLATFORM_AUTHOR_EMAIL = 'platform@pixel-ai-office.invalid'
+
+/** 這個路徑在哪一個平台文件位置底下；不在回 null */
+export function platformDocDirOf(path: string): string | null {
+  return PLATFORM_DOC_DIRS.find((d) => path.startsWith(`${d}/`)) ?? null
+}
+
+/**
+ * 哪些檔案是「平台自己的文件」、推回時要留下來不推。三個條件都要成立：
+ * 1. 匯入的那個 commit 裡**沒有**這個檔案（added = 匯入之後才新增的）——匯入時就有的檔案永遠不碰，改過也照推
+ * 2. 在平台文件的位置底下（PLATFORM_DOC_DIRS）
+ * 3. 那個位置在匯入的 commit 裡本來不存在（整個資料夾都是平台流程建的）；
+ *    本來就有的資料夾（專案自己的 docs/architecture/…）裡，只算「由平台的文件 commit 新增」的檔案，
+ *    工程師自己 commit 的新檔案照推
+ */
+export function platformDocsToExclude(o: {
+  /** 匯入的 commit 到現在新增的檔案 */
+  added: readonly string[]
+  /** 匯入的 commit 裡本來就有的平台文件位置 */
+  dirsInBase: ReadonlySet<string>
+  /** 由平台的文件 commit 新增的檔案 */
+  addedByPlatform: ReadonlySet<string>
+}): string[] {
+  return o.added
+    .filter((p) => {
+      const dir = platformDocDirOf(p)
+      if (!dir) return false
+      return !o.dirsInBase.has(dir) || o.addedByPlatform.has(p)
+    })
+    .sort()
+}
 const CLONE_TIMEOUT_MS = 15 * 60_000
 
 /** 匯入的第一步（主機上 clone 好、還沒放進工作區）的結果 */
@@ -98,6 +151,8 @@ export interface PreparedImport {
   tmpDir: string
   bundleFile: string
   source: CompanySource
+  /** #103：從倉庫內容看出需要哪些選用環境（python、postgres、cpp） */
+  detection?: EnvDetection
 }
 
 export interface ProjectSourceOptions {
@@ -385,6 +440,14 @@ export class ProjectSourceService {
         )
       }
       const count = await this.hostGit(['rev-list', '--count', 'HEAD'], repoDir)
+      // #103：看倉庫內容需要哪些選用環境（只讀檔案清單與少數設定檔，不執行任何東西）
+      const detection = await detectEnvironments({
+        list: files.code === 0 ? files.stdout.split('\0').filter((x) => x !== '') : [],
+        read: async (path) => {
+          const r = await this.hostGit(['show', `HEAD:${path}`], repoDir)
+          return r.code === 0 ? r.stdout : null
+        },
+      }).catch((): EnvDetection => ({ envs: [], reasons: [] }))
       const bundleFile = join(tmpDir, 'import.bundle')
       const bundle = await this.hostGit(
         ['bundle', 'create', bundleFile, `refs/heads/${branch}`],
@@ -409,10 +472,30 @@ export class ProjectSourceService {
           fileCount,
           commitCount: Number(count.stdout.trim()) || 0,
         },
+        detection,
       }
     } catch (err) {
       await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)
       throw err
+    }
+  }
+
+  /**
+   * #103 匯入前先看這個倉庫需要哪些選用環境：跟匯入的第一步一樣在主機上 clone 到暫存資料夾（同樣檢查格式、
+   * 允許清單、大小），看完就刪；不建立公司、不碰任何公司的資料夾
+   */
+  async detectEnvironment(input: unknown): Promise<DetectEnvironmentResponse> {
+    const prepared = await this.prepareImport(input)
+    try {
+      return {
+        repo: prepared.source.repo,
+        branch: prepared.source.baseBranch,
+        commit: prepared.source.baseCommit,
+        fileCount: prepared.source.fileCount,
+        detection: prepared.detection ?? { envs: [], reasons: [] },
+      }
+    } finally {
+      await this.discard(prepared)
     }
   }
 
@@ -644,6 +727,7 @@ export class ProjectSourceService {
       files.push({ status: parts[i] ?? '', path: parts[i + 1] ?? '' })
     }
     const secretFindings = await this.scanNew(c.companyId, source, head)
+    const platformDocs = await this.platformDocs(c.companyId, source, head)
     const partial = isPartialStatus(c.status)
     let reason: string | null = null
     if (commits.length === 0) reason = '工作區的 main 跟匯入時一樣，沒有東西可以推'
@@ -664,10 +748,161 @@ export class ProjectSourceService {
       files: files.slice(0, MAX_PREVIEW_FILES),
       filesTruncated: files.length > MAX_PREVIEW_FILES,
       secretFindings: secretFindings.slice(0, MAX_FINDINGS),
+      platformDocs: platformDocs.slice(0, MAX_PLATFORM_DOCS),
+      platformDocsTruncated: platformDocs.length > MAX_PLATFORM_DOCS,
       pullRequest: c.pullRequest,
       canPush: reason === null,
       reason,
     }
+  }
+
+  /* ───────── 推回：平台自己的文件（#103） ───────── */
+
+  /**
+   * 匯入之後新增、屬於平台自己的文件（推回時預設留下來不推）。在公司工作區算；規則見 platformDocsToExclude。
+   * 算不出來就丟錯（不確定哪些要留下就不推）
+   */
+  private async platformDocs(
+    companyId: string,
+    source: CompanySource,
+    head: string,
+  ): Promise<string[]> {
+    const fail = (what: string, r: CommandResult): never => {
+      throw new ServiceError(409, 'PR_GIT_FAILED', `${what}失敗：${tail(r)}`)
+    }
+    const diff = await this.wsGit(companyId, [
+      '-c',
+      'core.quotePath=false',
+      'diff',
+      '--name-only',
+      '--no-renames',
+      '--diff-filter=A',
+      '-z',
+      source.baseCommit,
+      head,
+      '--',
+      ...PLATFORM_DOC_DIRS,
+    ])
+    if (diff.code !== 0) fail('列出平台的文件', diff)
+    const added = diff.stdout.split('\0').filter((x) => x !== '')
+    if (added.length === 0) return []
+    const ls = await this.wsGit(companyId, [
+      '-c',
+      'core.quotePath=false',
+      'ls-tree',
+      '-d',
+      '--name-only',
+      '-z',
+      source.baseCommit,
+      '--',
+      ...PLATFORM_DOC_DIRS,
+    ])
+    if (ls.code !== 0) fail('讀取匯入時的資料夾', ls)
+    const dirsInBase = new Set(ls.stdout.split('\0').filter((x) => x !== ''))
+    const addedByPlatform = new Set<string>()
+    if (dirsInBase.size > 0) {
+      const log = await this.wsGit(companyId, [
+        '-c',
+        'core.quotePath=false',
+        'log',
+        '--no-renames',
+        '--diff-filter=A',
+        '--name-only',
+        '-z',
+        '--format=%x01%ae%x02',
+        `${source.baseCommit}..${head}`,
+        '--',
+        ...dirsInBase,
+      ])
+      if (log.code !== 0) fail('讀取平台文件的 commit', log)
+      for (const chunk of log.stdout.split('\x01')) {
+        const at = chunk.indexOf('\x02')
+        if (at < 0 || chunk.slice(0, at).trim() !== PLATFORM_AUTHOR_EMAIL) continue
+        for (const f of chunk.slice(at + 1).split(/[\0\n]/)) if (f !== '') addedByPlatform.add(f)
+      }
+    }
+    return platformDocsToExclude({ added, dirsInBase, addedByPlatform })
+  }
+
+  /**
+   * 主機的暫存倉庫裡算出「head 的內容拿掉 paths」的 tree（只動索引，不碰任何分支、不 checkout）。
+   * 做完再檢查一次：跟 head 比只少了 paths 這些檔案，而且沒有一個是匯入的 commit 裡就有的；不對就丟錯
+   */
+  private async treeWithout(
+    repoDir: string,
+    source: CompanySource,
+    head: string,
+    paths: readonly string[],
+  ): Promise<string> {
+    const fail = (what: string, r: CommandResult): never => {
+      throw new ServiceError(409, 'PR_GIT_FAILED', `${what}失敗：${tail(r)}`)
+    }
+    const inBase = await this.hostGit(
+      [
+        '-c',
+        'core.quotePath=false',
+        'ls-tree',
+        '-r',
+        '--name-only',
+        '-z',
+        source.baseCommit,
+        '--',
+        ...PLATFORM_DOC_DIRS,
+      ],
+      repoDir,
+    )
+    if (inBase.code !== 0) fail('讀取匯入時的檔案', inBase)
+    const baseFiles = new Set(inBase.stdout.split('\0').filter((x) => x !== ''))
+    const touched = paths.filter((p) => baseFiles.has(p) || platformDocDirOf(p) === null)
+    if (touched.length > 0) {
+      throw new ServiceError(
+        409,
+        'PR_GIT_FAILED',
+        `算出來要留下不推的檔案裡有匯入時就有的、或不是平台文件的（${touched.slice(0, 5).join('、')}），沒有推`,
+      )
+    }
+    const read = await this.hostGit(['read-tree', head], repoDir)
+    if (read.code !== 0) fail('讀取工作區 main 的內容', read)
+    for (let i = 0; i < paths.length; i += RM_CHUNK) {
+      const rm = await this.hostGit(
+        [
+          '--literal-pathspecs',
+          'rm',
+          '--cached',
+          '-q',
+          '--ignore-unmatch',
+          '--',
+          ...paths.slice(i, i + RM_CHUNK),
+        ],
+        repoDir,
+      )
+      if (rm.code !== 0) fail('拿掉平台的文件', rm)
+    }
+    const written = await this.hostGit(['write-tree'], repoDir)
+    const tree = written.stdout.trim()
+    if (written.code !== 0 || !/^[0-9a-f]{40,64}$/.test(tree))
+      fail('寫出不含平台文件的內容', written)
+    const check = await this.hostGit(
+      ['-c', 'core.quotePath=false', 'diff', '--name-status', '--no-renames', '-z', head, tree],
+      repoDir,
+    )
+    if (check.code !== 0) fail('檢查不含平台文件的內容', check)
+    const parts = check.stdout.split('\0')
+    const removed: string[] = []
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      if (parts[i] !== 'D') {
+        throw new ServiceError(
+          409,
+          'PR_GIT_FAILED',
+          '拿掉平台文件之後，內容多了不該有的改動，沒有推',
+        )
+      }
+      removed.push(parts[i + 1] ?? '')
+    }
+    if (removed.sort().join('\0') !== [...paths].sort().join('\0')) {
+      throw new ServiceError(409, 'PR_GIT_FAILED', '拿掉的檔案跟預覽列的不一樣，沒有推')
+    }
+    return tree
   }
 
   /* ───────── 推回：開分支、開 PR ───────── */
@@ -688,7 +923,11 @@ export class ProjectSourceService {
     const companyId = this.o.getCase?.(caseId).companyId ?? ''
     return this.serial(companyId, async () => {
       try {
-        return await this.pushNow(caseId, parsed.data.partial === true)
+        return await this.pushNow(
+          caseId,
+          parsed.data.partial === true,
+          parsed.data.includePlatformDocs === true,
+        )
       } catch (err) {
         if (err instanceof ServiceError && companyId) {
           const blocked = err.code === 'PR_BLOCKED_SECRETS'
@@ -703,7 +942,11 @@ export class ProjectSourceService {
     })
   }
 
-  private async pushNow(caseId: string, allowPartial: boolean): Promise<PushPrResponse> {
+  private async pushNow(
+    caseId: string,
+    allowPartial: boolean,
+    includePlatformDocs: boolean,
+  ): Promise<PushPrResponse> {
     const { c, source, branch } = await this.context(caseId)
     const { companyId } = c
     const partial = isPartialStatus(c.status)
@@ -737,6 +980,8 @@ export class ProjectSourceService {
         { findings: findings.slice(0, MAX_FINDINGS), truncated: findings.length > MAX_FINDINGS },
       )
     }
+    // #103：平台自己的文件預設不推（使用者勾「連平台文件一起推」才推）
+    const excluded = includePlatformDocs ? [] : await this.platformDocs(companyId, source, head)
     const url = this.remoteUrl(source.repo)
     const ws = this.o.hostWorkspaceDir(companyId)
     const stamp = `pr-${this.now().getTime().toString(36)}-${(this.seq += 1)}`
@@ -807,7 +1052,7 @@ export class ProjectSourceService {
           '工作區的 main 跟來源倉庫的歷史接不上，不能推回',
         )
       }
-      // 4. 遠端已經有這個分支：只有「同一個案件之前推的」才能再推，而且只能往前（fast-forward）
+      // 4. 遠端已經有這個分支：只有「同一個案件之前推的」才能再推，而且只能往前（不改寫、不強制推）
       const remote = await this.hostGit(
         ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`],
         repoDir,
@@ -815,7 +1060,14 @@ export class ProjectSourceService {
       if (remote.code !== 0)
         throw this.explainRemoteError('讀取來源倉庫的分支', source.repo, remote)
       const remoteTip = remote.stdout.trim().split(/\s+/)[0] ?? ''
-      let pushed = true
+      const isAncestor = async (a: string, b: string): Promise<boolean> =>
+        (await this.hostGit(['merge-base', '--is-ancestor', a, b], repoDir)).code === 0
+      const treeOf = async (commit: string): Promise<string> => {
+        const r = await this.hostGit(['rev-parse', '--verify', `${commit}^{tree}`], repoDir)
+        if (r.code !== 0)
+          throw new ServiceError(409, 'PR_GIT_FAILED', `讀不到 commit 的內容：${tail(r)}`)
+        return r.stdout.trim()
+      }
       if (remoteTip !== '') {
         if (!c.pullRequest || c.pullRequest.branch !== branch) {
           throw new ServiceError(
@@ -824,36 +1076,94 @@ export class ProjectSourceService {
             `來源倉庫已經有分支「${branch}」，而且不是這個案件之前推的；平台不會蓋掉它`,
           )
         }
-        if (remoteTip === head) {
-          pushed = false
-        } else {
-          const got = await this.hostGit(
-            [
-              'fetch',
-              '--quiet',
-              '--no-tags',
-              'origin',
-              `refs/heads/${branch}:refs/remotes/origin/${branch}`,
-            ],
-            repoDir,
+        const got = await this.hostGit(
+          [
+            'fetch',
+            '--quiet',
+            '--no-tags',
+            'origin',
+            `refs/heads/${branch}:refs/remotes/origin/${branch}`,
+          ],
+          repoDir,
+        )
+        // 遠端的最後一個 commit 要是平台上次推的那一個（或工作區 main 歷史上的）；不是就是有人直接改了那個分支
+        const known =
+          got.code === 0 &&
+          (remoteTip === (c.pullRequest.branchTip ?? c.pullRequest.commit) ||
+            (await isAncestor(remoteTip, head)))
+        if (!known) {
+          throw new ServiceError(
+            409,
+            'PR_NOT_FAST_FORWARD',
+            `來源倉庫的分支「${branch}」有工作區沒有的 commit（有人直接改了那個分支？）；平台不強制推，請先處理那個分支`,
           )
-          const ff =
-            got.code === 0
-              ? await this.hostGit(
-                  ['merge-base', '--is-ancestor', remoteTip, `refs/heads/${branch}`],
-                  repoDir,
-                )
-              : got
-          if (ff.code !== 0) {
-            throw new ServiceError(
-              409,
-              'PR_NOT_FAST_FORWARD',
-              `來源倉庫的分支「${branch}」有工作區沒有的 commit（有人直接改了那個分支？）；平台不強制推，請先處理那個分支`,
-            )
-          }
         }
       }
+      // 4b. #103：平台自己的文件預設不推——在主機的暫存倉庫算出「拿掉那些檔案」的內容，接在後面多做一個 commit。
+      //     只會刪「匯入之後才新增的平台文件」；匯入時就有的檔案、專案自己的文件不碰；工作區的歷史原封不動
+      const headTree = await treeOf(head)
+      const wantTree =
+        excluded.length > 0 ? await this.treeWithout(repoDir, source, head, excluded) : headTree
+      let tip = head
+      let pushed = true
+      const commitTree = async (parents: string[], message: string): Promise<string> => {
+        const r = await this.hostGit(
+          [
+            '-c',
+            'user.name=Pixel AI Office',
+            '-c',
+            `user.email=${PLATFORM_AUTHOR_EMAIL}`,
+            'commit-tree',
+            wantTree,
+            ...parents.flatMap((x) => ['-p', x]),
+            '-m',
+            message,
+          ],
+          repoDir,
+        )
+        const sha = r.stdout.trim()
+        if (r.code !== 0 || !/^[0-9a-f]{40,64}$/.test(sha)) {
+          throw new ServiceError(
+            409,
+            'PR_GIT_FAILED',
+            `做「不含平台文件」的 commit 失敗：${tail(r)}`,
+          )
+        }
+        return sha
+      }
+      const leftOut = `平台自己的文件不放進這個分支（${excluded.length} 個檔案，留在平台的公司工作區）`
+      if (remoteTip !== '') {
+        const headIn = await isAncestor(head, remoteTip)
+        if (headIn && (await treeOf(remoteTip)) === wantTree) {
+          // 遠端已經是這個內容
+          tip = remoteTip
+          pushed = false
+        } else if (wantTree === headTree && (await isAncestor(remoteTip, head))) {
+          tip = head
+        } else {
+          // 接在遠端現在的最後一個 commit 後面（遠端只會往前）；工作區有新的 commit 就一起當成上一層
+          const parents = headIn
+            ? [remoteTip]
+            : (await isAncestor(remoteTip, head))
+              ? [head]
+              : [remoteTip, head]
+          tip = await commitTree(
+            parents,
+            excluded.length > 0
+              ? `整理：${headIn ? '' : `併入工作區 main（${head.slice(0, 7)}）；`}${leftOut}`
+              : `整理：${headIn ? '' : `併入工作區 main（${head.slice(0, 7)}）；`}平台的文件一起放進這個分支`,
+          )
+        }
+      } else if (wantTree !== headTree) {
+        tip = await commitTree([head], `整理：${leftOut}`)
+      }
       if (pushed) {
+        if (tip !== head) {
+          const upd = await this.hostGit(['update-ref', `refs/heads/${branch}`, tip], repoDir)
+          if (upd.code !== 0) {
+            throw new ServiceError(409, 'PR_GIT_FAILED', `設定要推的分支失敗：${tail(upd)}`)
+          }
+        }
         // 只推這一個新分支；refspec 沒有「+」、沒有 --force：不是 fast-forward 遠端會拒絕
         const push = await this.hostGit(
           ['push', '--quiet', 'origin', `refs/heads/${branch}:refs/heads/${branch}`],
@@ -873,13 +1183,16 @@ export class ProjectSourceService {
         createdAt: c.pullRequest?.createdAt ?? nowIso,
         pushedAt: nowIso,
         pushes: (c.pullRequest?.pushes ?? 0) + 1,
+        branchTip: tip,
+        excludedFiles: excluded.length,
+        includePlatformDocs,
       }
       // 分支推上去了就先記下來（之後 gh 失敗，再按一次才認得這是同一個案件的分支）
       await this.o.recordPullRequest?.(
         c.id,
         base,
         pushed
-          ? `平台把工作區的 main（${head.slice(0, 7)}）推到 ${source.repo} 的新分支 ${branch}（沒有動 ${source.baseBranch}）`
+          ? `平台把工作區的 main（${head.slice(0, 7)}）推到 ${source.repo} 的新分支 ${branch}（沒有動 ${source.baseBranch}）${excluded.length > 0 ? `；平台自己的文件 ${excluded.length} 個沒有推` : includePlatformDocs ? '；連平台自己的文件一起推' : ''}`
           : `${source.repo} 的分支 ${branch} 已經是最新的（${head.slice(0, 7)}），沒有新的 commit 要推`,
       )
       // 5. 開 PR（已經有開著的就沿用）
@@ -902,7 +1215,11 @@ export class ProjectSourceService {
       if (existing.code === 0) prUrl = lastUrl(existing.stdout)
       if (prUrl === '') {
         const bodyFile = join(tmp, 'pr-body.md')
-        await writeFile(bodyFile, buildPrBody(c, source, { partial, head }), 'utf8')
+        await writeFile(
+          bodyFile,
+          buildPrBody(c, source, { partial, head, excludedDocs: excluded.length }),
+          'utf8',
+        )
         const title = `${partial ? '（還沒完成）' : ''}${c.title}`.slice(0, 200)
         const create = await this.gh([
           'pr',
@@ -970,7 +1287,7 @@ function plain(text: string, max: number): string {
 export function buildPrBody(
   c: FlowCase,
   source: CompanySource,
-  o: { partial: boolean; head: string },
+  o: { partial: boolean; head: string; excludedDocs?: number },
 ): string {
   const closeGate = c.gates.filter((g) => g.kind === 'close').at(-1)
   const report = closeGate?.handoffId
@@ -1016,6 +1333,11 @@ export function buildPrBody(
     `由像素辦公室 AI 工作平台從分支 ${source.baseBranch}（${source.baseCommit.slice(0, 7)}）接手後產生；案件 ${c.id}，工作區 main ${o.head.slice(0, 7)}。`,
     '平台只推這個新分支，沒有動目標分支。請照一般流程審查後再合併。',
   )
+  if ((o.excludedDocs ?? 0) > 0) {
+    lines.push(
+      `平台自己的文件（需求、架構、排程、交接、驗證報告等 ${o.excludedDocs} 個檔案）沒有放進這個分支。`,
+    )
+  }
   return `${lines.join('\n')}\n`
 }
 

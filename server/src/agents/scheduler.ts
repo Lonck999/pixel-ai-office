@@ -2,6 +2,8 @@ import type {
   AgentKey,
   AgentRun,
   AgentStatus,
+  CompanyEnvId,
+  EnvProbe,
   PauseReason,
   SessionOutcome,
   ToolActivity,
@@ -21,6 +23,8 @@ export interface CompanyInfo {
   status: 'active' | 'paused' | 'archived'
   priority: boolean
   containerName: string
+  /** #103：這家公司容器的環境（選了哪些、平台查到的版本）；有給，每次派工都會附「這家公司的環境」 */
+  environment?: { envs: CompanyEnvId[]; probe: EnvProbe | null }
 }
 
 export interface DepartmentInfo {

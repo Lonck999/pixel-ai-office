@@ -6,6 +6,7 @@ import type {
   CompanyAction,
   CompanyListResponse,
   CompanyResponse,
+  EnvironmentsResponse,
   HealthResponse,
   OfficeLayoutResponse,
   UpgradePreviewResponse,
@@ -133,6 +134,15 @@ export function buildApp(options: AppOptions): FastifyInstance {
     '/api/companies/:id/priority',
     async (request): Promise<CompanyResponse> => ({
       company: await service.setPriority(request.params.id, request.body),
+    }),
+  )
+
+  // 容器的環境（#103，docs/20）：有哪些選用環境、映像檔建好了沒；換一家公司的環境（重建容器）
+  app.get('/api/environments', async (): Promise<EnvironmentsResponse> => service.environments())
+  app.put<{ Params: { id: string } }>(
+    '/api/companies/:id/environment',
+    async (request): Promise<CompanyResponse> => ({
+      company: await service.changeEnvironment(request.params.id, request.body),
     }),
   )
 

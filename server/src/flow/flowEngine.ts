@@ -34,6 +34,7 @@ import {
   decideChangeRequestSchema,
   fakeCaseScriptSchema,
   formatPath,
+  normalizeEnvs,
   returnRequestSchema,
   summarizeCase,
 } from '@pixel-ai-office/shared'
@@ -51,6 +52,7 @@ import type {
   CaseQuestion,
   CaseSummary,
   ChangeRequest,
+  CompanyEnvId,
   Deliverable,
   DeliverableFormat,
   DepartmentConfig,
@@ -171,6 +173,31 @@ export const DEFAULT_MAX_OPTIMIZATION_ITEMS = 3
 export const DEFAULT_OPTIMIZE_CASE_MAX_ITEMS = 8
 /** #101 基準的交付格式；基準報告不合格時平台最多退回重交幾次（之後案件照常繼續、沒有基準） */
 export const BASELINE_FORMAT = 'baseline-report'
+
+/**
+ * #103：基準那一步照這家公司的環境要多跑什麼。有 Python 就跑 Python 的測試、有 PostgreSQL 就跑要資料庫的測試；
+ * 沒有的環境不寫（那些測試照「跑不起來」處理，記在 notVerifiable）
+ */
+export function baselineEnvLines(envs: readonly CompanyEnvId[]): string[] {
+  const list = normalizeEnvs(envs)
+  const out: string[] = []
+  if (list.includes('python')) {
+    out.push(
+      '- **這家公司有 Python**：專案有 Python 的部分（`pyproject.toml`、`requirements*.txt`…）就照專案的做法裝與跑——在主線工作樹**外面**建虛擬環境（例如 `python3 -m venv /tmp/baseline-venv`，不要在專案資料夾裡留下 `.venv`），裝相依套件，跑專案的測試（pytest／unittest…）。安裝與測試各寫一筆 `commands`（`summary` 註明是 Python 的）。',
+    )
+  }
+  if (list.includes('postgres')) {
+    out.push(
+      '- **這家公司有 PostgreSQL**：專案的測試要資料庫的，照「這家公司的環境」先 `createdb "$PAO_PG_DATABASE"`，用環境變數把連線指到它（專案讀 `DATABASE_URL` 就在指令前面加 `DATABASE_URL="$PAO_DATABASE_URL"`；專案有自己的變數名稱就照它的），有 migration 就照專案的指令先跑，再跑測試。**不要改專案的設定檔**。要資料庫的測試因此跑得起來，就不要寫成 not-runnable。做完 `dropdb "$PAO_PG_DATABASE"`。',
+    )
+  }
+  if (list.includes('cpp')) {
+    out.push(
+      '- **這家公司有 CMake**：專案有 `CMakeLists.txt` 就照專案的做法設定與建置（建置資料夾放在 `/tmp` 底下，例如 `cmake -S . -B /tmp/baseline-build -G Ninja && cmake --build /tmp/baseline-build`），有測試就跑 `ctest --test-dir /tmp/baseline-build --output-on-failure`；建置寫一筆 `kind` 是 build 的 `commands`，測試寫一筆 test。',
+    )
+  }
+  return out
+}
 const BASELINE_MAX_RETRIES = 2
 const BASELINE_FORMAT_FALLBACK: DeliverableFormat = {
   id: BASELINE_FORMAT,
@@ -6761,9 +6788,10 @@ export class FlowEngine {
           '## 基準（接手現有專案）',
           `- 你的工作目錄是主線工作樹 \`${ws}\`（main）。**不要改程式、不要修測試、不要 commit、不要切分支**；只能寫 \`verification/\` 底下（報告寫在 \`verification/baseline.md\`，\`details.reportPath\` 寫這個路徑）。`,
           '- 先看專案怎麼裝、怎麼跑：`package.json` 的 scripts、鎖定檔（有 `package-lock.json` 用 `npm ci`）、README、CI 設定檔。**照專案原本的指令**，不要自己發明、不要升級套件。',
+          ...baselineEnvLines(cfg.company.envs ?? []),
           '- 依序跑：安裝 → 測試 → 建置（有的話）→ 程式檢查 lint／typecheck（有的話）。每個指令在 `details.commands` 寫一筆：`kind`（install／test／build／lint／other）、實際的 `command`、`result`（pass／fail／not-runnable／not-present）、`durationSeconds`、`summary`。install 與 test 一定要有一筆（專案沒有就寫 not-present）。',
           '- 測試有失敗：`result` 寫 fail，**把每個失敗的測試名稱完整寫在那一筆的 `failingTests`**（測試檔＋測試名稱，照測試工具印出來的寫）。之後平台用這份清單分辨「原本就失敗」與「這個案件弄壞的」，寫漏了、寫錯了，別人會被冤枉或壞掉的測試會被放過。',
-          '- 這個環境跑不起來（要 Python、要資料庫伺服器、要私有套件庫的帳號、要別的作業系統…）：`result` 寫 not-runnable、`summary` 寫缺什麼，並在 `details.notVerifiable` 寫清楚哪些東西因此沒辦法驗證。**不要為了讓它跑起來去改專案或裝大型的東西**；能跑的部分照常跑。',
+          '- 這個環境跑不起來的（工作內容最後「這家公司的環境」寫**沒有**的東西、要私有套件庫的帳號、要別的作業系統…）：`result` 寫 not-runnable、`summary` 寫缺什麼，並在 `details.notVerifiable` 寫清楚哪些東西因此沒辦法驗證。**不要為了讓它跑起來去改專案或裝大型的東西**；能跑的部分照常跑。',
           '- `details.stack` 用一句話寫專案用什麼（語言、框架、測試工具）。',
           '- 基準只是記錄現況：不管結果好壞 `decision` 都是 pass。失敗的測試、跑不起來的東西不用你修。',
         ].join('\n'),

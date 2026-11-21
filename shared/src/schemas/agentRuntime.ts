@@ -370,6 +370,8 @@ export const COMPANY_CHANGES = [
   'priority',
   'config-upgraded',
   'config-rolled-back',
+  // #103：換了容器的環境（重建容器）
+  'environment',
 ] as const
 export type CompanyChange = (typeof COMPANY_CHANGES)[number]
 

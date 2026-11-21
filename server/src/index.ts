@@ -39,7 +39,9 @@ async function main(): Promise<void> {
   // 開發用時鐘（PAO_DEV_CLOCK=true，只在開發環境）：模擬夜間用；平常就是真的時間
   const devClock = config.nightMode.devClock ? new DevClock() : null
   const now: () => Date = devClock ? () => devClock.now() : () => new Date()
-  const docker = new DockerManager(config.docker, execFileRunner)
+  const docker = new DockerManager(config.docker, execFileRunner, (level, message) =>
+    console.log(`[${level}] ${message}`),
+  )
   const store = new CompanyStore(config.dataDir, (msg) => console.warn(`[警告] ${msg}`))
   // agent 執行層（#63）
   const agentCfg = config.agents
@@ -424,6 +426,13 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => void shutdown('SIGTERM'))
 
   await app.listen({ host: config.host, port: config.port })
+  // #103：容器在跑、但還沒查過版本的公司（之前開的公司）補查一次，「這家公司的環境」才會寫容器裡真的有的東西
+  void service
+    .probeMissing()
+    .then((n) => {
+      if (n > 0) console.log(`[info] 補查了 ${n} 家公司容器裡的環境`)
+    })
+    .catch((err: unknown) => console.warn(`[警告] 查公司容器的環境失敗：${String(err)}`))
 }
 
 main().catch((err: unknown) => {

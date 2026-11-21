@@ -32,6 +32,11 @@ export interface DockerSettings {
    * null = 不掛（PAO_SKILLS_MOUNT=false）
    */
   skills?: { dir: string; root: string; target: string } | null
+  /**
+   * #103：選用環境映像檔的建置資料夾（docker/company-env：Dockerfile 與啟動腳本）；
+   * 預設是專案裡的那一個，PAO_DOCKER_ENV_DIR 可以改
+   */
+  envContextDir?: string
 }
 
 /**
@@ -556,6 +561,7 @@ export function loadServerConfig(
       containerHome: env.PAO_CONTAINER_HOME?.trim() || DEFAULTS.containerHome,
       containerWorkspace: env.PAO_CONTAINER_WORKSPACE?.trim() || DEFAULTS.containerWorkspace,
       skills,
+      envContextDir: expandPath(env.PAO_DOCKER_ENV_DIR?.trim() || 'docker/company-env', home),
     },
     agents: {
       defaultMode,

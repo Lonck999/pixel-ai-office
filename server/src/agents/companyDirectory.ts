@@ -32,6 +32,7 @@ export class StoreCompanyDirectory implements CompanyDirectory {
       status: c.status,
       priority: c.priority,
       containerName: c.container.name || this.containerName(c.id),
+      environment: { envs: c.environment.envs, probe: c.environment.probe },
     }))
   }
 

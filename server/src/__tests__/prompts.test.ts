@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
+  ENV_SECTION_TITLE,
   FORMAT_DETAIL_EXAMPLES,
   FORMAT_DETAIL_SCHEMAS,
   agentFormatId,
@@ -285,7 +286,8 @@ describe('預設範本的工作說明（#99）', () => {
       'PAO_PORT_BASE',
       'PAO_PORT_COUNT',
       '做完要自己停掉',
-      '沒有 Python',
+      '「這家公司的環境」',
+      '不能自己安裝系統套件',
       '絕對不能出現',
       '.env',
       '剛好一個',
@@ -294,5 +296,36 @@ describe('預設範本的工作說明（#99）', () => {
     ]) {
       expect(preamble, `共同規則少了「${must}」`).toContain(must)
     }
+  })
+  it('#103 環境不寫死：沒有一份工作說明還在說「沒有 Python」「Node.js 24」這種固定的事；規劃與動手的角色都指到平台寫的「這家公司的環境」', async () => {
+    const { cfg, preamble } = await load()
+    const all = new Map<string, string>([['prompts/_preamble.md', preamble]])
+    for (const ref of promptRefs(cfg.departments)) {
+      all.set(ref.path, await readFile(join(TEMPLATE_DIR, ref.path), 'utf8'))
+    }
+    for (const [path, text] of all) {
+      expect(text, `${path} 還寫著「沒有 Python」`).not.toMatch(/沒有\s*Python/)
+      expect(text, `${path} 還寫死 Node.js 的版本`).not.toMatch(/Node\.js\s*24/)
+      expect(text, `${path} 還寫著「不需要 Python」`).not.toMatch(/不需要 Python|需要 Python 或/)
+    }
+    // 需求、架構、排程、工程師（開發部門共同規則）、驗證、技術蒐集、資料庫、測試：都要提到去看那一段
+    for (const path of [
+      'prompts/_preamble.md',
+      'prompts/requirements.md',
+      'prompts/architect.md',
+      'prompts/scheduler.md',
+      'prompts/development.md',
+      'prompts/verification.md',
+      'prompts/test-engineer.md',
+      'prompts/tech-research.md',
+      'prompts/db-engineer.md',
+      'prompts/planning.md',
+      'prompts/skills.md',
+    ]) {
+      expect(all.get(path), `${path} 沒有提到「這家公司的環境」`).toContain('「這家公司的環境」')
+    }
+    // 那一段的標題跟平台實際寫進工作內容的一樣
+    expect(ENV_SECTION_TITLE).toBe('## 這家公司的環境')
+    expect(preamble).toContain('不要假設有那一段沒列的東西')
   })
 })
