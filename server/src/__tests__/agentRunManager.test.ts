@@ -338,6 +338,22 @@ describe('額度', () => {
     expect(manager.quotaStatus().paused?.windows).toEqual(['weekly'])
   })
 
+  it('PAO_QUOTA_WEEKLY_PAUSE_PERCENT：每週額度另外的暫停線（0 = 只有用完才停），5 小時照原本的 20%', async () => {
+    await manager.close()
+    manager = await makeManager({ quotaWeeklyPausePercent: 0 })
+    quota.set({ weekly: 5 })
+    await start('alpha', 0)
+    await flush()
+    expect(launcher.launched).toHaveLength(1)
+    expect(manager.quotaStatus().paused).toBeNull()
+    await manager.close()
+    manager = await makeManager({ quotaWeeklyPausePercent: 0 })
+    quota.set({ weekly: 50, fiveHour: 20 })
+    await start('beta', 0)
+    await flush()
+    expect(manager.quotaStatus().paused?.windows).toEqual(['fiveHour'])
+  })
+
   it('沒有暫停時按恢復 → 409', async () => {
     await expect(manager.resumeAfterQuota()).rejects.toMatchObject({ code: 'QUOTA_NOT_PAUSED' })
   })

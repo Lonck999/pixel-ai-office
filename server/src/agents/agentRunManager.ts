@@ -63,6 +63,8 @@ export interface CompanyDirectory {
 export interface AgentRunManagerSettings {
   maxConcurrent: number
   quotaPausePercent: number
+  /** 每週額度另外的暫停線（PAO_QUOTA_WEEKLY_PAUSE_PERCENT）；不給或 null = 跟 quotaPausePercent 一樣 */
+  quotaWeeklyPausePercent?: number | null
   quotaPollMs: number
   cancelGraceMs: number
   defaultMode: AgentMode
@@ -318,7 +320,10 @@ export class AgentRunManager {
   }
 
   private ruleOptions(): QuotaRuleOptions {
-    return { fiveHourHardOnly: this.nightRulesActive() }
+    return {
+      fiveHourHardOnly: this.nightRulesActive(),
+      weeklyPausePercent: this.o.settings.quotaWeeklyPausePercent ?? null,
+    }
   }
 
   /**

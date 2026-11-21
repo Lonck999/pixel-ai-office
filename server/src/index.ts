@@ -110,6 +110,7 @@ async function main(): Promise<void> {
     settings: {
       maxConcurrent: agentCfg.maxConcurrent,
       quotaPausePercent: agentCfg.quotaPausePercent,
+      quotaWeeklyPausePercent: agentCfg.quotaWeeklyPausePercent,
       quotaPollMs: agentCfg.quotaPollMs,
       cancelGraceMs: agentCfg.cancelGraceMs,
       ports: { base: agentCfg.runPortBase, count: RUN_PORT_COUNT },
@@ -378,6 +379,7 @@ async function main(): Promise<void> {
       claudeAuth: agentCfg.auth,
       maxConcurrentAgents: agentCfg.maxConcurrent,
       quotaPausePercent: agentCfg.quotaPausePercent,
+      quotaWeeklyPausePercent: agentCfg.quotaWeeklyPausePercent,
       quotaProvider: `${agentCfg.quotaProvider}（設定 ${agentCfg.quotaProviderSetting}）`,
       flow: config.flow,
       // 只記錄允許哪些 owner 與上限；主機的 git／gh 憑證平台不讀、不記錄
