@@ -353,6 +353,9 @@ describe('(A) 合併衝突（真的 git）', { timeout: 180_000 }, () => {
     expect(sh(ws, 'diff', '--numstat', before, 'main')).toMatch(/^1\t0\tsrc\/calc\.js$/)
     expect(await readFile(join(ws, 'src', 'calc.js'), 'utf8')).toContain('// 注入的一行\n')
     expect(sh(ws, 'status', '--porcelain')).toBe('')
+    // 注入的 commit 不能改到檔案權限（實跑時從主機寫檔，commit 多了 100644 → 100755）
+    expect(sh(ws, 'show', '--format=', '--summary', 'main')).not.toContain('mode change')
+    expect(sh(ws, 'ls-tree', 'main', '--', 'src/calc.js')).toMatch(/^100644 /)
     const sync = await git.updateFromMain('acme', wt)
     expect(sync).toMatchObject({ kind: 'conflict', files: ['src/calc.js'] })
   })
@@ -377,6 +380,8 @@ describe('(A) 合併衝突（真的 git）', { timeout: 180_000 }, () => {
     const r = await git.injectMainConflict('acme', wt, { line: '注入的一行' })
     expect(r).toMatchObject({ ok: true, file: 'src/new.py', mode: 'add-add' })
     expect(await readFile(join(ws, 'src', 'new.py'), 'utf8')).toBe('# 注入的一行\n')
+    expect(sh(ws, 'ls-tree', 'main', '--', 'src/new.py')).toMatch(/^100644 /)
+    expect(sh(ws, 'status', '--porcelain')).toBe('')
     expect(await git.updateFromMain('acme', wt)).toMatchObject({
       kind: 'conflict',
       files: ['src/new.py'],
@@ -488,6 +493,9 @@ describe('(D) 5 小時額度用完（注入 rejected）', { timeout: 30_000 }, (
     const resetsAt = injectedAt + 5 * 60_000
     expect(pause.reason.startsWith(TEST_FAULT_MARK)).toBe(true)
     expect(pause.reason).toContain('額度已達上限')
+    // 夜間、只有 5 小時額度已達上限：原因要寫會自動恢復（實跑時發現寫的是「等使用者恢復」）
+    expect(pause.reason).toContain('夜間會在重置後自動恢復')
+    expect(pause.reason).not.toContain('等使用者恢復')
     expect(pause.hardLimit).toEqual(['fiveHour'])
     expect(pause.snapshot.fiveHour).toMatchObject({
       status: 'rejected',
@@ -539,6 +547,21 @@ describe('(D) 5 小時額度用完（注入 rejected）', { timeout: 30_000 }, (
       resetsAt: resetsAt / 1000 + 9000,
     })
     expect((await quota.get()).fiveHour).toMatchObject({ status: 'allowed', remainingPercent: 70 })
+  })
+
+  it('白天（夜間模式關閉）：一樣暫停，但原因寫「等使用者恢復」、不會排自動恢復', async () => {
+    const faults = inline({ quota: { afterRuns: 1, resetInMinutes: 5, delaySec: 0 } }, null, clock)
+    await make(faults, false)
+    expect(night.status().mode).toBe('day')
+    await start(0)
+    await waitFor(() => expect(manager.quotaStatus().paused).not.toBeNull())
+    const pause = manager.quotaStatus().paused!
+    expect(pause.reason.startsWith(TEST_FAULT_MARK)).toBe(true)
+    expect(pause.reason).toContain('等使用者恢復')
+    expect(pause.reason).not.toContain('自動恢復')
+    await tickAt(t + 10 * 60_000)
+    expect(night.status().scheduledResume).toBeNull()
+    expect(manager.quotaStatus().paused).not.toBeNull()
   })
 
   it('只在指定部門的工作上觸發；那件工作在注入前就結束了 → 不注入，留給下一件', async () => {

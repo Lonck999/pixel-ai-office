@@ -747,7 +747,12 @@ export class AgentRunManager {
       { hardLimit: problems.hardLimit, snapshot: snap },
       this.o.settings.timeZone,
     )
-    return `額度已達上限（${hard}${detail ? `；${detail}` : ''}），全部暫停${resets ? `，${resets}重置` : ''}，等使用者恢復`
+    // 夜間規則、而且只有 5 小時額度已達上限：夜間模式會在重置後自動恢復（docs/12），不要寫「等使用者恢復」
+    const nightAuto =
+      this.nightRulesActive() &&
+      problems.hardLimit.every((id) => id === 'fiveHour') &&
+      !problems.windows.includes('weekly')
+    return `額度已達上限（${hard}${detail ? `；${detail}` : ''}），全部暫停${resets ? `，${resets}重置` : ''}，${nightAuto ? '夜間會在重置後自動恢復' : '等使用者恢復'}`
   }
 
   /**

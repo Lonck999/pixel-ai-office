@@ -934,27 +934,53 @@ export class WorkspaceGit implements WorkspaceGitApi {
           skipped.push(`${file}（main 與分岔點一邊有一邊沒有）`)
           continue
         }
+        // 檔案權限：從主機寫進綁定掛載的檔案，在容器裡會變成可執行（實跑時注入的 commit 多了
+        // 「100644 → 100755」）。所以 index 裡的權限照原本的設、commit 整個 index（不帶路徑，帶路徑會重讀工作樹的權限），
+        // 最後把主機寫的那個檔刪掉、讓 git 在容器裡重新寫出來（權限與擁有者才會對）
+        const tree = await this.git(companyId, ['ls-tree', 'main', '--', file])
+        const executable = tree.stdout.trim().startsWith('100755')
+        const restore = async (): Promise<void> => {
+          await this.git(companyId, ['reset', '-q', '--', file])
+          await rm(host, { force: true })
+          if (inMain === 0) await this.git(companyId, ['checkout', '-q', 'HEAD', '--', file])
+        }
         const add = await this.git(companyId, ['add', '--', file])
-        const commit =
-          add.code === 0
-            ? await this.git(companyId, [
-                ...PLATFORM_IDENTITY,
-                'commit',
-                '-q',
-                '--no-verify',
-                '-m',
-                `測試注入：故意在 main 改 ${file}，製造合併衝突（PAO_TEST_FAULTS，不是真的工作）`,
-                '--',
-                file,
-              ])
-            : add
+        if (add.code !== 0) {
+          await restore()
+          return fail(`git add 失敗：${(add.stderr || add.stdout).trim().slice(0, 300)}`)
+        }
+        await this.git(companyId, [
+          'update-index',
+          `--chmod=${executable ? '+' : '-'}x`,
+          '--',
+          file,
+        ])
+        const staged = await this.git(companyId, ['diff', '--cached', '--name-only', '-z'])
+        const stagedFiles = staged.stdout.split('\0').filter((x) => x !== '')
+        if (staged.code !== 0 || stagedFiles.length !== 1 || stagedFiles[0] !== file) {
+          await restore()
+          return fail(
+            `主線工作樹的 index 裡有別的還沒 commit 的改動（${stagedFiles
+              .filter((f) => f !== file)
+              .slice(0, 5)
+              .join('、')}），不注入`,
+          )
+        }
+        const commit = await this.git(companyId, [
+          ...PLATFORM_IDENTITY,
+          'commit',
+          '-q',
+          '--no-verify',
+          '-m',
+          `測試注入：故意在 main 改 ${file}，製造合併衝突（PAO_TEST_FAULTS，不是真的工作）`,
+        ])
         if (commit.code !== 0) {
           // 沒 commit 成功：把主線工作樹還原，不留下沒人負責的改動
-          await this.git(companyId, ['reset', '-q', '--', file])
-          if (inMain === 0) await this.git(companyId, ['checkout', '-q', 'HEAD', '--', file])
-          else await rm(host, { force: true })
+          await restore()
           return fail(`git commit 失敗：${(commit.stderr || commit.stdout).trim().slice(0, 300)}`)
         }
+        await rm(host, { force: true })
+        await this.git(companyId, ['checkout', '-q', 'HEAD', '--', file])
         const now = await this.git(companyId, ['rev-parse', 'HEAD'])
         return { ok: true, commit: now.stdout.trim(), file, mode }
       }
