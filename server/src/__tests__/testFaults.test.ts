@@ -10,6 +10,7 @@ import { EventBus } from '../agents/eventBus.ts'
 import { ClaudeEventsQuotaProvider } from '../agents/quota.ts'
 import { RuntimeStore } from '../agents/runtimeStore.ts'
 import { ConfigError, loadServerConfig } from '../config.ts'
+import { escalationOptionsText } from '../flow/flowEngine.ts'
 import { WorkspaceGit, commentLineFor, hostGitRunner } from '../flow/workspaceGit.ts'
 import { NightModeController } from '../nightMode/controller.ts'
 import {
@@ -186,6 +187,10 @@ describe('(B) 強制退件', { timeout: 60_000 }, () => {
     expect(q.workItemId).toBe('wi-1')
     expect(q.text).toContain('退件 3 次')
     expect(q.text).toContain(TEST_FAULT_MARK)
+    // 問題裡寫的選項要跟真的給的一樣：開發部門沒有同職能的人可以改派，就不能寫「可以選改派」
+    expect(q.choices.map((x) => x.id)).toEqual(['restart', 'cancel-item', 'instruct'])
+    expect(q.text).toContain('可以選用新對話重做、取消這個工作項目，或寫文字指示交給「開發」繼續')
+    expect(q.text).not.toContain('改派')
     expect(q.text).toContain('邊界情況沒測到')
     // 退件單看得出是注入的；驗證的人是真的跑完了（3 次都有工作）
     const rejects = c.handoffs.filter((x) => x.kind === 'reject' && x.workItemId === 'wi-1')
@@ -218,6 +223,23 @@ describe('(B) 強制退件', { timeout: 60_000 }, () => {
     expect(c.status).toBe('waiting_close_approval')
     expect(faultNotes(c)).toHaveLength(0)
     expect(faults.history()).toEqual([])
+  })
+})
+
+describe('找使用者的問題只列真的有的選項', () => {
+  const ch = (id: 'reassign' | 'restart' | 'cancel-item' | 'instruct') => ({
+    id,
+    label: id,
+    agentId: null,
+  })
+  it('有改派的人才寫改派；不是工作項目就沒有取消；什麼選項都沒有就請寫文字指示', () => {
+    expect(
+      escalationOptionsText([ch('reassign'), ch('restart'), ch('cancel-item'), ch('instruct')]),
+    ).toBe('可以選改派、用新對話重做、取消這個工作項目，或寫文字指示')
+    expect(escalationOptionsText([ch('restart'), ch('instruct')])).toBe(
+      '可以選用新對話重做，或寫文字指示',
+    )
+    expect(escalationOptionsText([])).toBe('請寫文字指示')
   })
 })
 

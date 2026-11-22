@@ -281,6 +281,20 @@ type WaitDesired = {
 const USER: HandoffParty = { kind: 'user', departmentId: null, agentId: null, nodeId: null }
 const PLATFORM: HandoffParty = { kind: 'platform', departmentId: null, agentId: null, nodeId: null }
 
+/**
+ * 找使用者時問題裡寫的「可以選…」：只列真的有的選項
+ * （實跑時沒有同職能的人可以改派、選項裡沒有改派，問題卻寫「可以選改派」）
+ */
+export function escalationOptionsText(choices: readonly QuestionChoice[]): string {
+  const ids = new Set(choices.map((x) => x.id))
+  const names = [
+    ids.has('reassign') ? '改派' : '',
+    ids.has('restart') ? '用新對話重做' : '',
+    ids.has('cancel-item') ? '取消這個工作項目' : '',
+  ].filter((x) => x !== '')
+  return names.length > 0 ? `可以選${names.join('、')}，或寫文字指示` : '請寫文字指示'
+}
+
 function isOpen(c: FlowCase): boolean {
   return c.status !== 'closed' && c.status !== 'cancelled'
 }
@@ -1212,15 +1226,16 @@ export class FlowEngine {
             await this.o.manager.cancelRun(run.id).catch(() => undefined)
             continue
           }
+          const stuckChoices = cfg ? this.escalationChoices(c, cfg, s) : []
           this.openQuestion(c, cfg, {
             kind: 'escalation-stuck',
             askedBy: this.ownerRef(cfg),
             via: null,
-            text: `${why}。要怎麼處理？可以選改派、用新對話重做、取消這個工作項目，或寫文字指示（回答後會停掉這次工作，用新的對話重做）`,
+            text: `${why}。要怎麼處理？${escalationOptionsText(stuckChoices)}（回答後會停掉這次工作，用新的對話重做）`,
             stepId: s.id,
             workItemId: s.workItemId,
             note: run.id,
-            choices: cfg ? this.escalationChoices(c, cfg, s) : [],
+            choices: stuckChoices,
           })
         }
         const remind = (
@@ -4359,15 +4374,16 @@ export class FlowEngine {
         return s
       }
       s.status = 'held'
+      const choices = this.escalationChoices(c, cfg, s)
       this.openQuestion(c, cfg, {
         kind: 'escalation-reject',
         askedBy: this.ownerRef(cfg),
         via: null,
-        text: `${subject}已經被退件 ${n} 次（最後一次：${reason}）。要怎麼處理？可以選改派、用新對話重做、取消這個工作項目，或寫文字指示交給「${targetName}」繼續`,
+        text: `${subject}已經被退件 ${n} 次（最後一次：${reason}）。要怎麼處理？${escalationOptionsText(choices)}交給「${targetName}」繼續`,
         stepId: s.id,
         workItemId,
         note: key,
-        choices: this.escalationChoices(c, cfg, s),
+        choices,
       })
     }
     return s
