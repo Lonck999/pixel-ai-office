@@ -147,13 +147,23 @@ export class TelegramApi {
       const timeout = AbortSignal.timeout(opts.timeoutMs ?? this.o.requestTimeoutMs)
       const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout
       let res: Response
+      let body: TgResponse<T> | null
       try {
-        res = await this.o.fetch(url, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(params),
+        // fetch 自己也收得到 signal，但連線掛著時不一定會照做：再跟 signal 比一次誰先，
+        // 逾時或被中斷一定回得來（回應本文讀到一半卡住也算）
+        res = await raceAbort(
+          this.o.fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(params),
+            signal,
+          }),
           signal,
-        })
+        )
+        body = await raceAbort(
+          res.json().catch(() => null) as Promise<TgResponse<T> | null>,
+          signal,
+        )
       } catch (err) {
         if (opts.signal?.aborted) throw new TelegramApiError(method, '已停止', null, null)
         lastError = new TelegramApiError(
@@ -169,7 +179,6 @@ export class TelegramApi {
         }
         throw lastError
       }
-      const body = (await res.json().catch(() => null)) as TgResponse<T> | null
       if (res.ok && body?.ok) return body.result as T
       const code = body?.error_code ?? res.status
       const desc = this.redact(body?.description ?? `HTTP ${res.status}`)
@@ -197,6 +206,30 @@ export class TelegramApi {
     }
     throw lastError ?? new TelegramApiError(method, '呼叫失敗', null, null)
   }
+}
+
+/** p 跟 signal 誰先：signal 先中斷就丟錯（p 之後才回來的結果丟掉，不會變成沒人接的錯誤） */
+export function raceAbort<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('已中斷'))
+    }
+    if (signal.aborted) {
+      p.catch(() => undefined)
+      return onAbort()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(v)
+      },
+      (e: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(e instanceof Error ? e : new Error(String(e)))
+      },
+    )
+  })
 }
 
 function describeError(err: unknown): string {
