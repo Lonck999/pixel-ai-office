@@ -14,6 +14,7 @@ import { CompanyStore } from './companies/companyStore.ts'
 import { REPO_ROOT, loadServerConfig } from './config.ts'
 import { loadCompanyConfigDir } from './configLoader.ts'
 import { execFileRunner } from './docker/commandRunner.ts'
+import { checkImageFreshness, describeImageFreshness } from './docker/imageFreshness.ts'
 import { DockerManager } from './docker/dockerManager.ts'
 import { CaseExportService } from './exports/caseExport.ts'
 import { ProjectSourceService } from './github/projectSource.ts'
@@ -428,6 +429,18 @@ async function main(): Promise<void> {
     app.log.warn(
       '連不到 Docker（Docker Desktop 有開嗎？）；開公司時容器會標成 error，開好 Docker 後按「恢復」重試',
     )
+  } else if (docker.enabled) {
+    // 映像檔比程式舊（改了 agent-runner 或 shared 卻沒重建）：只警告，不擋啟動
+    const note = describeImageFreshness(
+      await checkImageFreshness({
+        bin: config.docker.bin,
+        image: config.docker.image,
+        root: REPO_ROOT,
+        run: execFileRunner,
+      }),
+      config.docker.image,
+    )
+    if (note) app.log[note.level](note.message)
   }
 
   const shutdown = async (signal: string) => {

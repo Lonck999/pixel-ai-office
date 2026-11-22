@@ -385,7 +385,41 @@ describe('架構文件：專案的指令、目錄配置、介面的內容', () =
     expect(withCommands({ install: null, test: 'npm test', notes: '補充' })).not.toEqual([])
     expect(withCommands({ install: null, test: 'npm test', lint: null })).not.toEqual([])
     expect(withCommands({ install: 0, test: 'npm test' })).not.toEqual([])
-    expect(withCommands({ install: null, test: 'npm test', port: null })).not.toEqual([])
+    // port 沒有就空字串；寫 null 也當成空字串（實跑 2026-11-23：命令列工具沒有連接埠，工程師寫 null 被退回）
+    expect(withCommands({ install: null, test: 'npm test', port: null })).toEqual([])
+    expect(
+      parseDetails('architecture-doc', {
+        ...(structuredClone(FORMAT_DETAIL_EXAMPLES['architecture-doc']) as Loose),
+        commands: { install: null, test: 'node --test', port: null },
+      })!.commands!.port,
+    ).toBe('')
+    expect(withCommands({ install: null, test: 'npm test', port: 3000 })).not.toEqual([])
+  })
+
+  it('kind=cli 的 exitCodes 只寫成一段文字時當成一項（實跑 2026-11-23：架構師寫成字串被格式退回）', () => {
+    const cli = (exitCodes: Loose): Loose =>
+      arch((x) => {
+        x.details.interfaces = [
+          {
+            name: 'textstat',
+            kind: 'cli',
+            description: '統計文字檔',
+            usage: 'node src/cli.js <檔案路徑>',
+            exitCodes,
+          },
+        ]
+      })
+    expect(problems(cli('0：成功；1：錯誤'))).toEqual([])
+    expect(
+      parseDetails('architecture-doc', cli('0：成功；1：錯誤').details)!.interfaces[0]!.exitCodes,
+    ).toEqual(['0：成功；1：錯誤'])
+    // 其他的沒有放寬：空字串、空陣列、數字照樣擋下
+    for (const bad of ['', '   ', [], 0, [0, 1]]) {
+      expect(
+        problems(cli(bad)).some((m) => m.startsWith('details.interfaces.0.exitCodes')),
+        JSON.stringify(bad),
+      ).toBe(true)
+    }
   })
 
   it('kind=api 要有 method、path、input、output、errors；kind=cli 要有 usage、exitCodes；其他種類不用', () => {
@@ -467,6 +501,43 @@ describe('架構文件：專案的指令、目錄配置、介面的內容', () =
         commandsChanged,
       })
     expect(changed({ install: null })!.commandsChanged).toEqual({ install: null })
+    // 實跑 2026-11-23 被退回的那一份：命令列工具沒有連接埠、沒有測試資料，工程師寫 null
+    expect(changed({ install: null, test: 'node --test', port: null })!.commandsChanged).toEqual({
+      install: null,
+      test: 'node --test',
+      port: null,
+    })
+    expect(applyCommandsPatch(null, { install: null, test: 'node --test', port: null })).toEqual({
+      install: null,
+      test: 'node --test',
+      build: null,
+      start: null,
+      port: '',
+    })
+    expect(applyCommandsPatch(base, { port: null })).toEqual({ ...base, port: '' })
+    const run = (howToRun: Loose) =>
+      parseDetails('change-note', {
+        ...(structuredClone(FORMAT_DETAIL_EXAMPLES['change-note']) as Loose),
+        howToRun,
+      })
+    expect(run({ start: 'node src/cli.js', env: null, seed: null })!.howToRun).toEqual({
+      start: 'node src/cli.js',
+      env: '',
+      seed: '',
+    })
+    expect(run({ start: 'node src/cli.js' })!.howToRun).toEqual({
+      start: 'node src/cli.js',
+      env: '',
+      seed: '',
+    })
+    expect(run({ start: 'npm start', env: 'PORT=3000', seed: 'npm run seed' })!.howToRun).toEqual({
+      start: 'npm start',
+      env: 'PORT=3000',
+      seed: 'npm run seed',
+    })
+    // 其他的沒有放寬：start 還是一定要寫、不是字串的值照樣擋下
+    expect(run({ start: null, env: null, seed: null })).toBeNull()
+    expect(run({ start: 'node src/cli.js', seed: 0 })).toBeNull()
     expect(changed({ test: null })).toBeNull()
     expect(changed({ install: '' })).toBeNull()
     // 假工程師做不用安裝的專案骨架：交出 install: null、test 是指令

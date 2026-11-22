@@ -63,6 +63,12 @@ export function envImageTag(baseImage: string, envs: readonly CompanyEnvId[]): s
 
 /** 映像檔變體記在標籤上的資料：是從哪一個基礎映像檔（id）建的、含哪些環境 */
 export const ENV_IMAGE_LABEL_BASE_ID = 'pixel-ai-office.env-base-id'
+/**
+ * 基礎映像檔上的標籤：裡面的 agent runner（agent-runner/dist＋shared/dist）是哪一版（內容指紋）。
+ * 建映像檔時記（scripts/build-base-image.mjs），平台啟動時比（server/src/docker/imageFreshness.ts）；
+ * 選用環境的變體是以基礎映像檔為底建的，標籤會跟著
+ */
+export const RUNNER_FINGERPRINT_LABEL = 'pixel-ai-office.runner-fingerprint'
 export const ENV_IMAGE_LABEL_ENVS = 'pixel-ai-office.envs'
 
 /**
