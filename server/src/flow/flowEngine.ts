@@ -216,6 +216,12 @@ const BASELINE_FORMAT_FALLBACK: DeliverableFormat = {
 /** #94 整體驗收的交付格式、退件次數的 key、驗證的人在主線工作樹能寫的範圍 */
 export const ACCEPTANCE_FORMAT = 'acceptance-report'
 const ACCEPTANCE_KEY = 'acceptance'
+
+/** 專案的指令裡寫 null 的步驟：工作內容明講「沒有這一步，跳過」，不留空白的指令給人去跑（#105） */
+const NO_INSTALL_STEP =
+  '（沒有安裝步驟：這個專案不用安裝，跳過這一步，不要自己找指令來裝；寫文件時照寫「不用安裝」）'
+const NO_BUILD_STEP = '（沒有建置步驟，跳過這一步）'
+const NO_START_STEP = '（沒有要啟動的服務，跳過這一步）'
 const ACCEPTANCE_WRITE_GLOBS = ['verification/**'] as const
 /** 公司設定還沒有 acceptance-report 這個格式時（自己加了整體驗收節點的舊設定）用的段落 */
 const ACCEPTANCE_FORMAT_FALLBACK: DeliverableFormat = {
@@ -2416,10 +2422,10 @@ export class FlowEngine {
     const lines = ['## 專案的指令（平台整理的目前版本）']
     if (commands) {
       lines.push(
-        `- 安裝：\`${commands.install}\``,
+        `- 安裝：${commands.install ? `\`${commands.install}\`` : NO_INSTALL_STEP}`,
         `- 測試：\`${commands.test}\``,
-        `- 建置：${commands.build ? `\`${commands.build}\`` : '（沒有）'}`,
-        `- 啟動：${commands.start ? `\`${commands.start}\`` : '（沒有要啟動的服務）'}`,
+        `- 建置：${commands.build ? `\`${commands.build}\`` : NO_BUILD_STEP}`,
+        `- 啟動：${commands.start ? `\`${commands.start}\`` : NO_START_STEP}`,
         `- 連接埠怎麼決定：${commands.port || '（沒寫）'}`,
       )
     } else {
@@ -2437,13 +2443,13 @@ export class FlowEngine {
       item?.scaffold && !writesChangeNote
         ? '- 這個工作項目是**專案骨架**：請確認上面的指令真的跑得起來。指令跑不起來、或跟實際不一樣，寫在交付的 notes 或退件原因（你的交付格式沒有 `commandsChanged` 這個欄位，不要加）。'
         : item?.scaffold
-          ? '- 你做的是**專案骨架**：把上面的指令真的建起來，實際的指令寫在 `details.commandsChanged`（至少 install、test；有的話 build、start、port）。沒寫平台會退回。'
+          ? '- 你做的是**專案骨架**：把上面的指令真的建起來，實際的指令寫在 `details.commandsChanged`（`install`、`test` 兩欄一定要有：`test` 一定要是指令，專案真的不用安裝 `install` 就寫 `null`；有的話 build、start、port）。沒寫平台會退回。'
           : '- 照這些指令做。指令跑不起來、或跟實際不一樣：工程師改好後寫在 `details.commandsChanged`／`details.howToRun`，其他人寫在交付的 notes 或退件原因。',
     )
     return [lines.join('\n')]
   }
 
-  /** 專案骨架的程式改動說明一定要附指令（至少 install、test）：沒有就退回同一個人（算一次退件） */
+  /** 專案骨架的程式改動說明一定要附指令（install、test 兩欄都要有；install 可以是 null）：沒有就退回同一個人（算一次退件） */
   private checkScaffoldReport(
     c: FlowCase,
     cfg: FlowCompanyConfig,
@@ -2459,7 +2465,7 @@ export class FlowEngine {
     const details = parseDetails('change-note', d.details)
     if (details && applyCommandsPatch(null, details.commandsChanged)) return false
     const reason =
-      '平台檢查專案骨架的交付不合格：details.commandsChanged 要寫專案實際的指令（至少 install、test；有的話 build、start，以及 port 怎麼決定），後面的工程師、驗證與文件都照這份指令做'
+      '平台檢查專案骨架的交付不合格：details.commandsChanged 要寫專案實際的指令（install、test 兩欄一定要有：test 一定要是指令，專案真的不用安裝 install 就寫 null；有的話 build、start，以及 port 怎麼決定），後面的工程師、驗證與文件都照這份指令做'
     const h = this.addHandoff(c, {
       kind: 'reject',
       from: PLATFORM,
@@ -6987,7 +6993,7 @@ export class FlowEngine {
           '## 現有專案（公司工作區已經有程式，不是從零開始）',
           `- **先讀現有的程式**（\`${ws}\`）：目錄結構、\`package.json\` 的 scripts 與相依套件、用的框架與版本、測試怎麼寫怎麼跑、命名與排版的慣例、README 與既有文件。`,
           '- 架構文件不要從頭設計：`overview` 先寫「**現況**」（現在怎麼分、資料怎麼流），再寫「**這次要改哪裡、不改哪裡**」（要動的模組與檔案、明確不動的部分與原因）。`modules` 寫現有的模組（標出這次會動的），新增的另外列。',
-          '- `details.commands`（install／test／build／start／port）與 `details.layout` **照專案現在的樣子抄**（下面的基準有實際跑過的指令），不要自己發明、不要換工具。',
+          '- `details.commands`（install／test／build／start／port）與 `details.layout` **照專案現在的樣子抄**（下面的基準有實際跑過的指令），不要自己發明、不要換工具；專案真的沒有安裝步驟（基準的 install 是 not-present），`install` 寫 `null`。',
           '- 尊重現有的慣例：沿用現有的框架、測試工具、資料夾配置與寫法；真的要換，寫在 `techChoices` 並說明為什麼值得。',
           '- 不要安排「順便」升級套件、重排版、搬檔案——除非那就是這次的需求。',
         )
@@ -7576,6 +7582,7 @@ export class FlowEngine {
       result.scaffold = true
       if (rule?.omitCommands) result.omitCommands = true
     }
+    if (rule?.noInstall) result.noInstall = true
     if (node?.type === 'department' && node.workItems === 'split') {
       const plan = c.handoffs.find((h) => h.id === (c.scheduleHandoffId ?? c.approvedPlanHandoffId))
       if (plan) result.workItems = plan.workItems

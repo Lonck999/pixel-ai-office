@@ -343,6 +343,51 @@ describe('架構文件：專案的指令、目錄配置、介面的內容', () =
     )
   })
 
+  it('專案的指令：install、build、start 沒有這一步可以寫 null；test 一定要是指令（#105 實跑：不用裝套件的專案 install 寫 null 被退回）', () => {
+    const withCommands = (commands: Loose) =>
+      problems(
+        arch((x) => {
+          x.details.commands = commands
+        }),
+      )
+    // 實跑被退回的那一份：不用安裝的專案
+    expect(
+      withCommands({ install: null, test: 'node --test', build: null, start: null, port: '' }),
+    ).toEqual([])
+    const parsed = parseDetails('architecture-doc', {
+      ...(structuredClone(FORMAT_DETAIL_EXAMPLES['architecture-doc']) as Loose),
+      commands: { install: null, test: 'node --test' },
+    })
+    expect(parsed!.commands).toEqual({
+      install: null,
+      test: 'node --test',
+      build: null,
+      start: null,
+      port: '',
+    })
+    // test 不能是 null、不能不寫、不能是空的
+    for (const test of [null, undefined, '', '   ']) {
+      const p = withCommands({ install: 'npm ci', test, build: null, start: null, port: '' })
+      expect(
+        p.some((m) => m.startsWith('details.commands.test')),
+        String(test),
+      ).toBe(true)
+    }
+    // install 這一欄要寫出來：省略、空字串都擋下（null 才是「沒有這一步」）
+    for (const install of [undefined, '', '  ']) {
+      const p = withCommands({ install, test: 'npm test', build: null, start: null, port: '' })
+      expect(
+        p.some((m) => m.startsWith('details.commands.install')),
+        String(install),
+      ).toBe(true)
+    }
+    // 其他的沒有放寬：多的欄位、不是字串的值照樣擋下
+    expect(withCommands({ install: null, test: 'npm test', notes: '補充' })).not.toEqual([])
+    expect(withCommands({ install: null, test: 'npm test', lint: null })).not.toEqual([])
+    expect(withCommands({ install: 0, test: 'npm test' })).not.toEqual([])
+    expect(withCommands({ install: null, test: 'npm test', port: null })).not.toEqual([])
+  })
+
   it('kind=api 要有 method、path、input、output、errors；kind=cli 要有 usage、exitCodes；其他種類不用', () => {
     const p = problems(
       arch((x) => {
@@ -406,6 +451,38 @@ describe('架構文件：專案的指令、目錄配置、介面的內容', () =
       build: null,
     })
     expect(applyCommandsPatch(base, null)).toEqual(base)
+    // #105 不用安裝的專案：install 寫 null 也成立；只有 test 沒有 install 這一欄、test 是 null 都不成立
+    expect(applyCommandsPatch(null, { install: null, test: 'node --test' })).toEqual({
+      install: null,
+      test: 'node --test',
+      build: null,
+      start: null,
+      port: '',
+    })
+    expect(applyCommandsPatch(null, { test: 'node --test' })).toBeNull()
+    expect(applyCommandsPatch(base, { install: null })).toEqual({ ...base, install: null })
+    const changed = (commandsChanged: Loose) =>
+      parseDetails('change-note', {
+        ...(structuredClone(FORMAT_DETAIL_EXAMPLES['change-note']) as Loose),
+        commandsChanged,
+      })
+    expect(changed({ install: null })!.commandsChanged).toEqual({ install: null })
+    expect(changed({ test: null })).toBeNull()
+    expect(changed({ install: '' })).toBeNull()
+    // 假工程師做不用安裝的專案骨架：交出 install: null、test 是指令
+    const fake = composeFakeDeliverable({
+      departmentName: '開發',
+      formatId: 'change-note',
+      formatName: '程式改動說明',
+      sections: ['做了什麼', '還缺什麼', '要注意什麼'],
+      decision: 'pass',
+      scaffold: true,
+      noInstall: true,
+    } as Loose)
+    expect(parseDetails('change-note', fake.details)!.commandsChanged).toMatchObject({
+      install: null,
+      test: 'node --test',
+    })
   })
 })
 

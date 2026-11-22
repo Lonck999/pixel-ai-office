@@ -524,6 +524,50 @@ describe(
       expect(ranPath(c, 'wi-1')).toEqual(['dev', 'dev', 'verify', 'review'])
     })
 
+    it('不用安裝的專案（#105 實跑）：架構文件與專案骨架的指令 install 寫 null → 格式檢查收下、沒有退件；後面每個人的工作內容寫「沒有安裝步驟，跳過」，不會出現空的或 null 的指令', async () => {
+      w = await createGitWorld({ seed: false })
+      const c = await run(
+        w,
+        [
+          { department: 'planning', agent: 'architect', noInstall: true },
+          { department: 'development', workItem: 1, noInstall: true },
+        ],
+        THREE,
+      )
+      expect(c.status).toBe('waiting_close_approval')
+      // 沒有任何退件、沒有被當成「骨架沒附指令」
+      expect(timelineOf(c, 'step.rejected')).toHaveLength(0)
+      expect(timelineOf(c, 'scaffold.commands-missing')).toHaveLength(0)
+      expect(c.workItems.filter((x) => x.source === 'plan').map((x) => x.rejects)).toEqual([
+        0, 0, 0,
+      ])
+      // 核准的架構文件真的是 install: null 那一份
+      const arch = c.handoffs.find((h) => h.id === c.approvedPlanHandoffId)!
+      expect((arch.details as { commands: unknown }).commands).toMatchObject({
+        install: null,
+        test: 'node --test',
+        build: null,
+      })
+      const withCmd = prompts(w, (p) => p.includes('## 專案的指令（平台整理的目前版本）'))
+      expect(withCmd.length).toBeGreaterThan(0)
+      for (const p of withCmd) {
+        expect(p).toContain('- 安裝：（沒有安裝步驟：這個專案不用安裝，跳過這一步')
+        expect(p).toContain('- 測試：`node --test`')
+        expect(p).toContain('- 建置：（沒有建置步驟，跳過這一步）')
+        expect(p).not.toMatch(/^- (安裝|測試|建置|啟動)：.*null/m)
+        expect(p).not.toContain('- 安裝：``')
+        expect(p).not.toContain('npm ci')
+      }
+      // 做的人、驗證、審查、整體驗收、最終文件都看得到
+      const has = (frag: string) => withCmd.some((p) => p.includes(frag))
+      expect(has('工作項目 wi-1')).toBe(true)
+      expect(has('工作項目 wi-2「API」')).toBe(true)
+      expect(has('的「驗證」部門成員')).toBe(true)
+      expect(has('的「審查」部門成員')).toBe(true)
+      expect(has('整體驗收（第 1 輪）')).toBe(true)
+      expect(has('寫最終的交接文件')).toBe(true)
+    })
+
     it('已經有專案：不用專案骨架；排程漏掉一項驗收條件 → 平台退回重排', async () => {
       w = await createGitWorld()
       const c = await run(

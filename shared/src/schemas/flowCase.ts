@@ -853,6 +853,8 @@ export const fakeRuleSchema = z
       .optional(),
     /** 專案骨架的程式改動說明故意不附指令（測平台會不會退回重交） */
     omitCommands: z.boolean().optional(),
+    /** #105 不用安裝的專案：架構文件與專案骨架的指令 install 寫 null（測平台收不收、後面的人看到什麼） */
+    noInstall: z.boolean().optional(),
     /**
      * #101 基準這次的結果（配 stepKind: baseline）：failingTests = 基準就失敗的測試；
      * notRunnable = 專案在這個環境裝不起來（測試跑不了）
