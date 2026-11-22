@@ -215,6 +215,11 @@ export interface ServerConfig {
   library: LibrarySettings
   telegram: TelegramSettings
   nightMode: NightModeSettings
+  /**
+   * 測試用：故意製造狀況（PAO_TEST_FAULTS，見 server/src/testFaults.ts、docs/22）。
+   * 環境變數的原始值（JSON 字串或檔案路徑）；沒設 = null = 完全關閉。NODE_ENV=production 時不能設
+   */
+  testFaults: string | null
 }
 
 /** 專案根目錄：server/src 或 server/dist 的上兩層 */
@@ -707,5 +712,18 @@ export function loadServerConfig(
     },
     telegram: loadTelegramSettings(env),
     nightMode: loadNightModeSettings(env, devRoutes),
+    testFaults: loadTestFaults(env),
   }
+}
+
+/** PAO_TEST_FAULTS：只能在測試環境用；正式環境設了直接啟動失敗（不會默默忽略） */
+function loadTestFaults(env: NodeJS.ProcessEnv): string | null {
+  const value = env.PAO_TEST_FAULTS?.trim() ?? ''
+  if (value === '') return null
+  if (env.NODE_ENV?.trim() === 'production') {
+    throw new ConfigError(
+      'PAO_TEST_FAULTS（測試用：故意製造狀況）不能在 NODE_ENV=production 時設定',
+    )
+  }
+  return value
 }

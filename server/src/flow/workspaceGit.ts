@@ -202,7 +202,52 @@ export interface WorkspaceGitApi {
   ): Promise<string[]>
   /** 放棄進行中的合併（git merge --abort：工作樹回到合併前）；回錯誤原因或 null */
   abortMerge?(companyId: string, workdir: string | null): Promise<string | null>
+  /**
+   * 測試用（PAO_TEST_FAULTS，server/src/testFaults.ts）：在 main 上對這個工作分支改過的同一段加一行、commit，
+   * 讓接下來「把 main 併進工作分支」真的衝突。沒開測試注入時流程引擎不會呼叫
+   */
+  injectMainConflict?(
+    companyId: string,
+    wt: WorkItemWorktree,
+    opts: { file?: string; line: string },
+  ): Promise<InjectConflictResult>
 }
+
+export type InjectConflictResult =
+  | { ok: true; commit: string; file: string; mode: 'same-lines' | 'add-add' }
+  | { ok: false; reason: string }
+
+/** 注入的那一行用哪種註解寫法（看副檔名；不認得的當成 //） */
+export function commentLineFor(file: string, text: string): string {
+  const ext = posix.extname(file).toLowerCase()
+  if (['.py', '.sh', '.rb', '.yml', '.yaml', '.toml', '.sql'].includes(ext)) {
+    return ext === '.sql' ? `-- ${text}` : `# ${text}`
+  }
+  if (['.md', '.html', '.htm', '.vue', '.xml', '.svg'].includes(ext)) return `<!-- ${text} -->`
+  if (ext === '.css') return `/* ${text} */`
+  if (ext === '.txt') return text
+  return `// ${text}`
+}
+
+const INJECTABLE_EXT = new Set([
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.tsx',
+  '.jsx',
+  '.vue',
+  '.py',
+  '.sh',
+  '.rb',
+  '.go',
+  '.rs',
+  '.java',
+  '.css',
+  '.html',
+  '.sql',
+  '.txt',
+])
 
 export class WorkspaceGit implements WorkspaceGitApi {
   private readonly o: WorkspaceGitOptions
@@ -789,6 +834,157 @@ export class WorkspaceGit implements WorkspaceGitApi {
       // 不是衝突（例如沒 commit 的改動會被蓋掉）：還原，回報原因
       await this.git(companyId, ['merge', '--abort'], dir)
       return { kind: 'error', error: (merge.stderr || merge.stdout).trim().slice(0, 300) }
+    })
+  }
+
+  injectMainConflict(
+    companyId: string,
+    wt: WorkItemWorktree,
+    opts: { file?: string; line: string },
+  ): Promise<InjectConflictResult> {
+    return this.serial<InjectConflictResult>(companyId, async () => {
+      const fail = (reason: string): InjectConflictResult => ({ ok: false, reason })
+      const head = await this.git(companyId, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+      if (head.code !== 0 || head.stdout.trim() !== 'main') return fail('主線工作樹不在 main')
+      const merging = await this.git(companyId, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])
+      if (merging.code === 0) return fail('主線工作樹有合併還沒結束')
+      const base = await this.git(companyId, ['merge-base', 'main', wt.branch])
+      if (base.code !== 0) return fail(`找不到 main 與 ${wt.branch} 的分岔點`)
+      const baseCommit = base.stdout.trim()
+      const own = await this.git(companyId, [
+        'diff',
+        '--name-only',
+        '-z',
+        `${baseCommit}..${wt.branch}`,
+      ])
+      const ownFiles = own.code === 0 ? own.stdout.split('\0').filter((x) => x !== '') : []
+      const candidates = opts.file
+        ? ownFiles.filter((f) => f === opts.file)
+        : [
+            // 先挑不是測試的程式檔，再挑測試檔
+            ...ownFiles.filter((f) => !isTestPath(f)),
+            ...ownFiles.filter((f) => isTestPath(f)),
+          ].filter((f) => !isDocsOnlyPath(f) && INJECTABLE_EXT.has(posix.extname(f).toLowerCase()))
+      if (candidates.length === 0) {
+        return fail(
+          opts.file
+            ? `工作分支 ${wt.branch} 沒有改 ${opts.file}`
+            : `工作分支 ${wt.branch} 沒有改到可以加一行的程式檔`,
+        )
+      }
+      const skipped: string[] = []
+      for (const file of candidates) {
+        const host = join(this.o.hostWorkspaceDir(companyId), file)
+        const dirty = await this.git(companyId, ['status', '--porcelain', '--', file])
+        if (dirty.code !== 0 || dirty.stdout.trim() !== '') {
+          skipped.push(`${file}（主線工作樹裡有沒 commit 的改動）`)
+          continue
+        }
+        const inBase = (await this.git(companyId, ['cat-file', '-e', `${baseCommit}:${file}`])).code
+        const inMain = (await this.git(companyId, ['cat-file', '-e', `main:${file}`])).code
+        const line = commentLineFor(file, opts.line)
+        let mode: 'same-lines' | 'add-add'
+        if (inBase !== 0 && inMain !== 0) {
+          // 工作分支新加的檔案：main 也加一個同名、內容不同的檔案（兩邊都新增）
+          await mkdir(dirname(host), { recursive: true })
+          await writeFile(host, `${line}\n`)
+          mode = 'add-add'
+        } else if (inBase === 0 && inMain === 0) {
+          // main 這邊在分岔之後沒動過這個檔案，行號才對得上
+          const same = await this.git(companyId, [
+            'diff',
+            '--quiet',
+            baseCommit,
+            'main',
+            '--',
+            file,
+          ])
+          if (same.code !== 0) {
+            skipped.push(`${file}（main 在分岔之後也改過）`)
+            continue
+          }
+          const diff = await this.git(companyId, [
+            'diff',
+            '-U0',
+            `${baseCommit}..${wt.branch}`,
+            '--',
+            file,
+          ])
+          const m = /^@@ -(\d+)(?:,(\d+))? \+/m.exec(diff.stdout)
+          if (diff.code !== 0 || !m) {
+            skipped.push(`${file}（看不出工作分支改了哪幾行）`)
+            continue
+          }
+          const start = Number(m[1])
+          const count = m[2] === undefined ? 1 : Number(m[2])
+          const cur = await readFile(host, 'utf8')
+          const eol = cur.includes('\r\n') ? '\r\n' : '\n'
+          const lines = cur.split(eol)
+          if (count === 0) {
+            // 工作分支在第 start 行後面加東西：main 也在同一個位置加一行
+            lines.splice(Math.min(start, lines.length), 0, line)
+          } else {
+            // 工作分支改了第 start 行起的幾行：main 把第一行換成「注入的一行＋原本那一行」
+            const i = Math.min(Math.max(start - 1, 0), Math.max(lines.length - 1, 0))
+            lines.splice(i, 1, line, lines[i] ?? '')
+          }
+          await writeFile(host, lines.join(eol))
+          mode = 'same-lines'
+        } else {
+          skipped.push(`${file}（main 與分岔點一邊有一邊沒有）`)
+          continue
+        }
+        // 檔案權限：從主機寫進綁定掛載的檔案，在容器裡會變成可執行（實跑時注入的 commit 多了
+        // 「100644 → 100755」）。所以 index 裡的權限照原本的設、commit 整個 index（不帶路徑，帶路徑會重讀工作樹的權限），
+        // 最後把主機寫的那個檔刪掉、讓 git 在容器裡重新寫出來（權限與擁有者才會對）
+        const tree = await this.git(companyId, ['ls-tree', 'main', '--', file])
+        const executable = tree.stdout.trim().startsWith('100755')
+        const restore = async (): Promise<void> => {
+          await this.git(companyId, ['reset', '-q', '--', file])
+          await rm(host, { force: true })
+          if (inMain === 0) await this.git(companyId, ['checkout', '-q', 'HEAD', '--', file])
+        }
+        const add = await this.git(companyId, ['add', '--', file])
+        if (add.code !== 0) {
+          await restore()
+          return fail(`git add 失敗：${(add.stderr || add.stdout).trim().slice(0, 300)}`)
+        }
+        await this.git(companyId, [
+          'update-index',
+          `--chmod=${executable ? '+' : '-'}x`,
+          '--',
+          file,
+        ])
+        const staged = await this.git(companyId, ['diff', '--cached', '--name-only', '-z'])
+        const stagedFiles = staged.stdout.split('\0').filter((x) => x !== '')
+        if (staged.code !== 0 || stagedFiles.length !== 1 || stagedFiles[0] !== file) {
+          await restore()
+          return fail(
+            `主線工作樹的 index 裡有別的還沒 commit 的改動（${stagedFiles
+              .filter((f) => f !== file)
+              .slice(0, 5)
+              .join('、')}），不注入`,
+          )
+        }
+        const commit = await this.git(companyId, [
+          ...PLATFORM_IDENTITY,
+          'commit',
+          '-q',
+          '--no-verify',
+          '-m',
+          `測試注入：故意在 main 改 ${file}，製造合併衝突（PAO_TEST_FAULTS，不是真的工作）`,
+        ])
+        if (commit.code !== 0) {
+          // 沒 commit 成功：把主線工作樹還原，不留下沒人負責的改動
+          await restore()
+          return fail(`git commit 失敗：${(commit.stderr || commit.stdout).trim().slice(0, 300)}`)
+        }
+        await rm(host, { force: true })
+        await this.git(companyId, ['checkout', '-q', 'HEAD', '--', file])
+        const now = await this.git(companyId, ['rev-parse', 'HEAD'])
+        return { ok: true, commit: now.stdout.trim(), file, mode }
+      }
+      return fail(`找不到可以注入的檔案：${skipped.join('；')}`)
     })
   }
 

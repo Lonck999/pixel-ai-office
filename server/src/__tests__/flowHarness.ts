@@ -20,6 +20,8 @@ import { AgentRunManager } from '../agents/agentRunManager.ts'
 import type { CompanyDirectory } from '../agents/agentRunManager.ts'
 import { EventBus } from '../agents/eventBus.ts'
 import { FakeQuotaProvider } from '../agents/quota.ts'
+import type { QuotaProvider } from '../agents/quota.ts'
+import type { TestFaults } from '../testFaults.ts'
 import type { LaunchSpec, RunnerHandle } from '../agents/runnerLauncher.ts'
 import { RuntimeStore } from '../agents/runtimeStore.ts'
 import type { CompanyInfo, DepartmentInfo } from '../agents/scheduler.ts'
@@ -200,7 +202,14 @@ export interface Harness {
 export async function createHarness(
   settings: Partial<FlowEngineSettings> = {},
   tmpDir?: string,
-  opts: { library?: boolean; git?: WorkspaceGitApi } = {},
+  opts: {
+    library?: boolean
+    git?: WorkspaceGitApi
+    /** 測試注入（PAO_TEST_FAULTS）：有給才傳給 agent 執行層與流程引擎 */
+    faults?: TestFaults | null
+    /** 額度來源（預設假額度；測試額度注入時給 ClaudeEventsQuotaProvider） */
+    quota?: (now: () => Date) => QuotaProvider
+  } = {},
 ): Promise<Harness> {
   const tmp = tmpDir ?? (await mkdtemp(join(tmpdir(), 'pao-flow-')))
   const clock = new Clock()
@@ -218,7 +227,7 @@ export async function createHarness(
     const manager = new AgentRunManager({
       directory: companies,
       launcher,
-      quota: new FakeQuotaProvider({}, clock.now),
+      quota: opts.quota ? opts.quota(clock.now) : new FakeQuotaProvider({}, clock.now),
       store: new RuntimeStore(tmp, (m) => console.warn(`[runtime] ${m}`)),
       bus,
       settings: {
@@ -231,6 +240,7 @@ export async function createHarness(
         containerWorkspace: '/workspace',
       },
       now: clock.now,
+      ...(opts.faults ? { faults: opts.faults } : {}),
     })
     const library = opts.library
       ? createLibrary({
@@ -254,6 +264,7 @@ export async function createHarness(
         ? { skills: library.skills, research: library.research, documents: library.documents }
         : {}),
       ...(opts.git ? { git: opts.git } : {}),
+      ...(opts.faults ? { faults: opts.faults } : {}),
     })
     const runtime = new RuntimeStore(tmp, (m) => console.warn(`[runtime] ${m}`))
     const attached = library

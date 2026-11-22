@@ -26,6 +26,7 @@ import { NightModeController } from './nightMode/controller.ts'
 import { CriticalAlertMonitor } from './nightMode/criticalAlerts.ts'
 import { DevClock } from './nightMode/routes.ts'
 import { TelegramBot } from './telegram/bot.ts'
+import { TEST_FAULT_MARK, TestFaults, testFaultsStateFile } from './testFaults.ts'
 
 async function main(): Promise<void> {
   const config = loadServerConfig()
@@ -94,6 +95,17 @@ async function main(): Promise<void> {
       now,
     )
   }
+  // 測試用：故意製造狀況（docs/22）。只有 PAO_TEST_FAULTS 這個環境變數可以開；沒設就是 null，什麼都不做
+  const faults = TestFaults.fromEnvValue(config.testFaults, {
+    stateFile: testFaultsStateFile(config.dataDir),
+    now,
+    log: (level, message) => logAgent(level, message),
+  })
+  if (faults) {
+    console.warn(
+      `[警告] ${'!'.repeat(20)} ${TEST_FAULT_MARK}PAO_TEST_FAULTS 開著：平台會故意製造狀況（合併衝突、強制退件、整體驗收不過、5 小時額度用完）。這是測試環境才能用的設定，結果不能當成真的。${faults.describe()} ${'!'.repeat(20)}`,
+    )
+  }
   // 夜間自動模式（docs/12）：manager 與夜間模式互相用到，先宣告
   let night: NightModeController | null = null
   // 重大失敗通知（docs/12）：manager 回報失敗、夜間模式判斷白天／夜間、CompanyService 暫停公司、Telegram 送出
@@ -123,6 +135,7 @@ async function main(): Promise<void> {
     log: (level, message, data) => logAgent(level, message, data),
     now,
     nightRules: () => night?.nightRulesActive() ?? false,
+    faults,
     failures: {
       runFailed: (run, info) => alerts?.runFailed(run, info),
       runSucceeded: (run) => alerts?.runSucceeded(run),
@@ -197,6 +210,7 @@ async function main(): Promise<void> {
     skills: library.skills,
     research: library.research,
     documents: library.documents,
+    faults,
     // 公司工作區的 git（#70 第二次試跑）：工作項目的 worktree、docs／verification 進版控、確認審查真的合併。
     // 只在公司容器裡跑（worktree 的路徑記錄是容器裡的 /workspace/...）
     ...(useDocker
@@ -394,6 +408,7 @@ async function main(): Promise<void> {
         : null,
       library: config.library,
       nightMode: config.nightMode,
+      testFaults: faults ? `開著（${faults.describe()}）` : '關閉',
       // 只記錄有沒有開、允許幾個人；token 絕不記錄
       telegram: {
         enabled: tg.enabled,
@@ -404,6 +419,11 @@ async function main(): Promise<void> {
     },
     '設定載入完成',
   )
+  if (faults) {
+    app.log.warn(
+      `${TEST_FAULT_MARK}PAO_TEST_FAULTS 開著：這次啟動平台會故意製造狀況，結果不能當成真的。${faults.describe()}`,
+    )
+  }
   if (docker.enabled && !(await docker.isAvailable())) {
     app.log.warn(
       '連不到 Docker（Docker Desktop 有開嗎？）；開公司時容器會標成 error，開好 Docker 後按「恢復」重試',
