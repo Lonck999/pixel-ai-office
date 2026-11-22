@@ -42,7 +42,7 @@
 | 指令 | 做什麼 |
 | --- | --- |
 | `npm install` | 安裝所有 workspace 的套件 |
-| `npm run docker:build-image` | 建 shared 與 agent-runner，再建立公司容器的基礎映像檔 `pixel-ai-office/company-base:dev`（含 Claude Code、agent-runner、Playwright、make／g++／python3／jq）。重建之後，已經開的公司要在公司清單按「換環境」→ 套用，才會換到新的映像檔 |
+| `npm run docker:build-image` | 建 shared 與 agent-runner，再建立公司容器的基礎映像檔 `pixel-ai-office/company-base:dev`（含 Claude Code、agent-runner、Playwright、make／g++／python3／jq）。改了 `agent-runner/`、`shared/`、`docker/` 就要重建（平台啟動時會檢查，映像檔比程式舊會警告，見 `docs/20_容器環境說明.md`）。重建之後，已經開的公司要在公司清單按「換環境」→ 套用，才會換到新的映像檔 |
 | `npm run docker:build-envs` | 事先建選用環境（python、postgres、cpp）的映像檔變體；不建也可以，第一次有公司用到時平台會自己建（要等幾分鐘）。`-- python+postgres` 只建那一組。見 `docs/20_容器環境說明.md` |
 | `npm run dev:server` | 啟動後端（預設 http://127.0.0.1:3170，改檔自動重啟） |
 | `npm run dev:web` | 啟動前端開發伺服器（預設 http://127.0.0.1:5180，`/api` 轉到後端） |
