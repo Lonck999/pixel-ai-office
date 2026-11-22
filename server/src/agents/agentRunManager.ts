@@ -11,6 +11,7 @@ import {
   formatPath,
   parseAgentEventLine,
   quotaResetsText,
+  quotaWindowIdOf,
   quotaWindowLabel,
   startRunRequestSchema,
 } from '@pixel-ai-office/shared'
@@ -32,6 +33,8 @@ import type {
 import { z } from 'zod'
 import { ServiceError } from '../companies/companyService.ts'
 import type { ClaudeAuthMode } from '../config.ts'
+import { TEST_FAULT_MARK } from '../testFaults.ts'
+import type { TestFaults } from '../testFaults.ts'
 import type { EventBus } from './eventBus.ts'
 import { hasQuotaProblem, quotaProblems } from './quota.ts'
 import type {
@@ -136,6 +139,11 @@ export interface AgentRunManagerOptions {
    * 不給 = 不偵測
    */
   failures?: RunFailureObserver
+  /**
+   * 測試用：故意製造狀況（PAO_TEST_FAULTS，server/src/testFaults.ts）。
+   * 沒開 = 不給（undefined／null），下面所有 `this.o.faults?.…` 都不會做任何事
+   */
+  faults?: TestFaults | null
 }
 
 /** 工作失敗的原因：launch = runner 啟動不了；crash = runner 結束了但沒有回報結果；reported = runner 回報失敗 */
@@ -213,6 +221,8 @@ export class AgentRunManager {
    */
   private readonly pendingWrites = new Set<Promise<unknown>>()
   private pollTimer: NodeJS.Timeout | null = null
+  /** 測試注入（PAO_TEST_FAULTS）排好還沒到時間的額度注入；沒開就一直是空的 */
+  private readonly faultTimers = new Set<NodeJS.Timeout>()
   private closed = false
   /**
    * 夜間規則下開始的工作（docs/12）：09:00 換回白天規則時，這些工作讓它跑完；
@@ -299,6 +309,8 @@ export class AgentRunManager {
   async close(): Promise<void> {
     this.closed = true
     if (this.pollTimer) clearInterval(this.pollTimer)
+    for (const t of this.faultTimers) clearTimeout(t)
+    this.faultTimers.clear()
     const waits = [...this.procs.entries()].map(([runId, p]) => {
       const run = this.findRun(runId)
       if (run && run.status === 'running') this.interrupt(run, 'shutdown')
@@ -641,6 +653,15 @@ export class AgentRunManager {
   async observeRateLimit(ev: RateLimitObservation): Promise<QuotaStatus> {
     const provider = this.o.quota
     if (!provider.observeRateLimit) return this.quotaStatus()
+    // 測試注入的 5 小時額度用完還沒到重置時間：被中斷的工作收尾時送來的「還可以用」不能把它蓋掉
+    // （真的用完時不會再收到 allowed）。真的 rejected 照樣收
+    if (
+      this.o.faults?.quotaHoldUntil() != null &&
+      quotaWindowIdOf(ev.window) === 'fiveHour' &&
+      ev.status !== 'rejected'
+    ) {
+      return this.quotaStatus()
+    }
     try {
       await provider.observeRateLimit(ev)
     } catch (err) {
@@ -698,6 +719,17 @@ export class AgentRunManager {
 
   /** 暫停原因的文字：有已達上限的額度就寫「額度已達上限」＋重置時間（台灣時間），否則「額度不足」 */
   private quotaPauseReason(snap: QuotaSnapshot, problems: QuotaProblems): string {
+    const reason = this.realQuotaPauseReason(snap, problems)
+    // 測試注入造成的暫停要看得出來（畫面、Telegram、晨報都引用這段文字）
+    const injected =
+      this.o.faults?.quotaHoldUntil() != null &&
+      (problems.hardLimit.includes('fiveHour') || problems.windows.includes('fiveHour'))
+    return injected
+      ? `${TEST_FAULT_MARK}（5 小時額度是平台故意注入的，不是真的用完）${reason}`
+      : reason
+  }
+
+  private realQuotaPauseReason(snap: QuotaSnapshot, problems: QuotaProblems): string {
     const detail = problems.windows
       .filter((w) => !problems.hardLimit.includes(w))
       .map((w) => `${windowName(w)}剩 ${snap[w]?.remainingPercent ?? '?'}%`)
@@ -752,6 +784,56 @@ export class AgentRunManager {
     this.log('warn', `暫停原因更新：${pause.reason}`, { before: prev.reason })
     this.o.bus.publish({ type: 'quota.paused', pause })
     this.persist()
+  }
+
+  /**
+   * 測試注入 (D)：這件工作開始 delaySec 秒後（還在跑才做）送一筆 5 小時額度 rejected，
+   * 之後的暫停、排自動恢復、恢復、重新排隊全部是原本的流程。沒開測試注入時直接返回
+   */
+  private armQuotaFault(run: AgentRun): void {
+    const faults = this.o.faults
+    if (!faults || !this.o.quota.observeRateLimit) return
+    const t = faults.quotaTrigger(this.state.runs.length, run.departmentId)
+    if (!t) return
+    const timer = setTimeout(() => {
+      this.faultTimers.delete(timer)
+      // 這件已經結束了（或被別的原因中斷）：不注入，留給下一件
+      if (this.closed || !this.procs.has(run.id) || run.status !== 'running') return
+      if (faults.quotaTrigger(this.state.runs.length, run.departmentId) === null) return
+      const resetsAt = Math.ceil((this.now().getTime() + t.resetInMinutes * 60_000) / 1000)
+      faults.markQuota(run.id, resetsAt)
+      this.writeInjectedNote(run, resetsAt)
+      void this.injectRateLimit({
+        status: 'rejected',
+        window: 'five_hour',
+        utilization: null,
+        resetsAt,
+      }).catch((err: unknown) =>
+        this.log('error', `${TEST_FAULT_MARK}額度注入失敗：${String(err)}`),
+      )
+    }, t.delaySec * 1000)
+    timer.unref()
+    this.faultTimers.add(timer)
+  }
+
+  private writeInjectedNote(run: AgentRun, resetsAt: number): void {
+    const proc = this.procs.get(run.id)
+    if (!proc) return
+    this.writeLog(
+      run,
+      proc,
+      `[測試注入] 平台故意送出 5 小時額度 rejected（重置 ${new Date(resetsAt * 1000).toISOString()}）；這不是 Claude 回報的\n`,
+    )
+  }
+
+  /** 測試注入的額度事件：不經過 observeRateLimit 的「注入期間不收 allowed」那一關 */
+  private async injectRateLimit(ev: RateLimitObservation): Promise<QuotaStatus> {
+    try {
+      await this.o.quota.observeRateLimit?.(ev)
+    } catch (err) {
+      this.log('error', `記錄額度失敗：${String(err)}`)
+    }
+    return this.checkQuota()
   }
 
   private triggerQuotaPause(snap: QuotaSnapshot, problems: QuotaProblems): void {
@@ -982,6 +1064,7 @@ export class AgentRunManager {
     if (this.nightRulesActive()) this.nightLaunched.add(run.id)
     else this.nightLaunched.delete(run.id)
     this.log('info', `開始工作 ${run.id}（第 ${run.attempt} 次，全新對話）：${handle.description}`)
+    this.armQuotaFault(run)
     const splitter = new LineSplitter()
     handle.onStdout((chunk) => {
       for (const line of splitter.push(chunk)) this.onLine(run, proc, line)

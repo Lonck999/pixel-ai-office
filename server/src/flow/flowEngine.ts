@@ -116,6 +116,8 @@ import type { ResearchIndex } from '../library/researchIndex.ts'
 import { SkillLibraryError } from '../library/skillLibrary.ts'
 import type { SkillLibrary } from '../library/skillLibrary.ts'
 import type { CommitResult, SyncResult, TreeState, WorkspaceGitApi } from './workspaceGit.ts'
+import { TEST_FAULT_MARK } from '../testFaults.ts'
+import type { TestFaults } from '../testFaults.ts'
 import { WORKSPACE_DOC_DIR } from '../library/documentStore.ts'
 import {
   changedDirtyPaths,
@@ -250,6 +252,11 @@ export interface FlowEngineOptions {
    * ②交付後把 docs/、verification/ commit 起來、③審查通過前確認工作分支真的合併進 main
    */
   git?: WorkspaceGitApi
+  /**
+   * 測試用：故意製造狀況（PAO_TEST_FAULTS，server/src/testFaults.ts）。
+   * 沒開 = 不給（undefined／null），下面所有 `this.o.faults?.…` 都不會做任何事
+   */
+  faults?: TestFaults | null
 }
 
 const TERMINAL_RUN = new Set<AgentRun['status']>([
@@ -1562,8 +1569,10 @@ export class FlowEngine {
     cfg: FlowCompanyConfig,
     step: FlowStep,
     run: AgentRun,
-    d: Deliverable,
+    delivered: Deliverable,
   ): Promise<void> {
+    // 測試注入（沒開就是原本的交付）：指定工作項目的「通過」改成退件
+    const d = this.applyRejectFault(c, cfg, step, run, delivered)
     // 引用其他公司的研究報告：要對得上共用研究索引（#69），對不上就當成沒有交出合格的交付
     if (d.decision !== 'question' && d.formatId === 'research-report' && this.o.research) {
       const r = parseDetails('research-report', d.details)
@@ -1911,6 +1920,8 @@ export class FlowEngine {
     const git = this.o.git
     const wt = item.worktree
     if (!git?.updateFromMain || !wt || wt.status !== 'active') return false
+    // 測試注入（沒開就什麼都不做）：先在 main 上改同一段，下面的合併才會真的衝突
+    await this.injectConflictFault(c, s, item)
     let r: SyncResult
     try {
       r = await git.updateFromMain(c.companyId, wt)
@@ -2169,6 +2180,114 @@ export class FlowEngine {
       ...again.inputHandoffIds,
     ]
     return true
+  }
+
+  /* ───────── 測試注入（PAO_TEST_FAULTS；沒開的時候這三個函式都直接返回） ───────── */
+
+  /** (A) 審查前平台併 main 之前：在 main 上對這個工作分支改過的同一段加一行（標明是注入的 commit） */
+  private async injectConflictFault(c: FlowCase, s: FlowStep, item: WorkItem): Promise<void> {
+    const faults = this.o.faults
+    const git = this.o.git
+    const wt = item.worktree
+    if (!faults || !git?.injectMainConflict || !wt) return
+    const f = faults.conflictFor(item)
+    if (!f) return
+    let r: Awaited<ReturnType<NonNullable<WorkspaceGitApi['injectMainConflict']>>>
+    try {
+      r = await git.injectMainConflict(c.companyId, wt, f)
+    } catch (err) {
+      r = { ok: false, reason: String(err) }
+    }
+    if (!r.ok) {
+      this.log('warn', `${TEST_FAULT_MARK}合併衝突沒有注入（${item.id}）：${r.reason}`)
+      return
+    }
+    // 平台自己的 commit：別的工作結束時的主線檢查不要把它算在那次工作頭上
+    this.recordPlatformCommit(c.companyId, r.commit)
+    faults.markConflict(item, r.commit, r.file)
+    this.note(
+      c,
+      'test-fault.conflict',
+      `${TEST_FAULT_MARK}平台故意在 main 上改了 ${r.file}（commit ${r.commit.slice(0, 7)}，${r.mode === 'add-add' ? '兩邊都新增同一個檔案' : '跟工作分支改到同一段'}），讓工作項目「${item.title}」併 main 時真的衝突。這不是真的工作造成的`,
+      { stepId: s.id },
+    )
+  }
+
+  /** (B) 指定工作項目的驗證交「通過」：改成退件（agent 是真的跑完了；之後的退件、升級都是原本的流程） */
+  private applyRejectFault(
+    c: FlowCase,
+    cfg: FlowCompanyConfig,
+    step: FlowStep,
+    run: AgentRun,
+    d: Deliverable,
+  ): Deliverable {
+    const faults = this.o.faults
+    if (!faults || d.decision !== 'pass' || step.kind !== 'main' || !step.workItemId) return d
+    if (d.requests.length > 0) return d
+    const item = c.workItems.find((w) => w.id === step.workItemId)
+    const dept = findDepartment(cfg.departments, step.departmentId)
+    // 負責合併的部門交通過時已經合併進 main 了，改成退件會跟 git 對不上：不注入
+    if (!item || !dept || dept.permissions.canMerge) return d
+    const f = faults.takeReject(item, step.departmentId)
+    if (!f) return d
+    const reason = `${TEST_FAULT_MARK}（平台故意退件第 ${f.n}/${f.of} 次，不是「${dept.name}」的判斷）${f.reason}`
+    this.note(
+      c,
+      'test-fault.reject',
+      `${TEST_FAULT_MARK}「${dept.name}」對工作項目「${item.title}」交的是通過，平台故意改成退件（第 ${f.n}/${f.of} 次）：${f.reason}`,
+      { stepId: step.id, runId: run.id },
+    )
+    // 驗證報告：退件要指出哪一項不過（平台的案件規則會檢查），把第一項完成條件標成不過
+    const v =
+      d.formatId === 'verification-report' ? parseDetails('verification-report', d.details) : null
+    const first = v?.criteria[0]
+    if (v && first && !v.criteria.some((k) => k.result === 'fail')) {
+      first.result = 'fail'
+      first.evidence = reason.slice(0, 2000)
+      if (first.reproSteps.length === 0) first.reproSteps = [`${TEST_FAULT_MARK}${f.reason}`]
+    }
+    return {
+      ...d,
+      decision: 'reject',
+      rejectReason: reason.slice(0, 4000),
+      ...(v ? { details: v } : {}),
+    }
+  }
+
+  /** (C) 整體驗收第 1 輪的第一份報告：把一項改成不過（之後開修正工作項目、再驗一輪都是原本的流程） */
+  private applyAcceptanceFault(
+    c: FlowCase,
+    step: FlowStep,
+    run: AgentRun,
+    round: AcceptanceRound,
+    details: NonNullable<ReturnType<typeof parseDetails<'acceptance-report'>>>,
+    fallbackRole: string | null,
+  ): string | null {
+    const faults = this.o.faults
+    if (!faults) return null
+    const f = faults.takeAcceptance(
+      round.round,
+      details.criteria.map((x) => x.id),
+    )
+    if (!f) return null
+    const x = details.criteria.find((k) => k.id === f.criterionId)
+    if (!x) return null
+    const was = x.result
+    x.result = 'fail'
+    x.evidence = `${TEST_FAULT_MARK}（平台故意判不過，驗收的人原本寫的是 ${was}）${f.reason}`.slice(
+      0,
+      2000,
+    )
+    x.fixRole = f.fixRole ?? x.fixRole ?? fallbackRole
+    x.fixHint = f.fixHint ?? x.fixHint ?? f.reason
+    details.verdict = 'fail'
+    this.note(
+      c,
+      'test-fault.acceptance',
+      `${TEST_FAULT_MARK}整體驗收第 ${round.round} 輪：平台故意把 ${x.id} 從 ${was} 改成不過：${f.reason}`,
+      { stepId: step.id, runId: run.id },
+    )
+    return x.evidence
   }
 
   /* ───────── 專案骨架、驗收條件、專案的指令 ───────── */
@@ -5965,11 +6084,22 @@ export class FlowEngine {
         `平台檢查整體驗收報告不合格：${problems.join('；')}`,
       )
     }
+    // 測試注入（沒開就什麼都不做）：第 1 輪第一份報告的一項改成不過
+    const injected = this.applyAcceptanceFault(
+      c,
+      step,
+      run,
+      round,
+      details,
+      this.fixRoles(cfg, c)[0] ?? null,
+    )
     const h = this.addHandoff(c, {
       kind: 'acceptance',
       from: this.stepParty(step),
       to: PLATFORM,
-      ...this.fromDeliverable(d),
+      ...this.fromDeliverable(
+        injected ? { ...d, decision: 'reject', rejectReason: injected, details } : d,
+      ),
       runId: run.id,
       attachments: [this.runAttachment(run)],
     })

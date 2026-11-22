@@ -6,6 +6,7 @@ import type { FakeAction, FlowCase } from '@pixel-ai-office/shared'
 import type { FlowEngineSettings } from '../flow/flowEngine.ts'
 import type { LaunchSpec, RunnerHandle } from '../agents/runnerLauncher.ts'
 import { WorkspaceGit, hostGitRunner } from '../flow/workspaceGit.ts'
+import type { TestFaults } from '../testFaults.ts'
 import type { FakeHandle } from './fakeAgents.ts'
 import { ScriptedLauncher, TEMPLATE_DIR, createHarness, play } from './flowHarness.ts'
 import type { Harness } from './flowHarness.ts'
@@ -99,6 +100,7 @@ export async function createGitWorld(
     seed?: boolean
     settings?: Partial<FlowEngineSettings>
     template?: string
+    faults?: TestFaults | null
   } = {},
 ): Promise<GitWorld> {
   const root = await mkdtemp(join(tmpdir(), 'pao-gitworld-'))
@@ -122,7 +124,10 @@ export async function createGitWorld(
     posixPaths: true,
     registerSafeDirectory: false,
   })
-  const h = await createHarness({ fakeGitActions: true, ...opts.settings }, undefined, { git })
+  const h = await createHarness({ fakeGitActions: true, ...opts.settings }, undefined, {
+    git,
+    ...(opts.faults ? { faults: opts.faults } : {}),
+  })
   const launcher = new GitLauncher()
   launcher.ws = ws
   await h.restart(launcher)
