@@ -57,6 +57,7 @@ async function setup(): Promise<void> {
       apiBase: mock.baseUrl,
       webBaseUrl: 'http://127.0.0.1:5999',
       pollTimeoutSec: 0,
+      pollStallSec: 120,
     },
     dataDir: h.tmp,
     engine: h.engine,

@@ -167,6 +167,11 @@ export interface TelegramSettings {
   webBaseUrl: string
   /** getUpdates 長輪詢等幾秒 */
   pollTimeoutSec: number
+  /**
+   * 一次 getUpdates 等超過幾秒還沒回來就當成卡住：中斷、記警告、重新連（PAO_TELEGRAM_POLL_STALL_SEC）。
+   * 不設 = 長輪詢秒數 × 3 + 30（預設 120）
+   */
+  pollStallSec: number
 }
 
 /** 夜間自動模式（docs/12_夜間自動模式說明.md） */
@@ -408,6 +413,14 @@ export function loadTelegramSettings(env: NodeJS.ProcessEnv): TelegramSettings {
     0,
     50,
   )
+  // 一次請求本身最多等「長輪詢秒數 + 15 秒」，卡住的門檻要比它長，不然正常的等待也會被中斷
+  const pollStallSec = parseIntIn(
+    env.PAO_TELEGRAM_POLL_STALL_SEC,
+    pollTimeoutSec * 3 + 30,
+    'PAO_TELEGRAM_POLL_STALL_SEC',
+    pollTimeoutSec + 20,
+    3600,
+  )
   if (!enabled) {
     return {
       enabled: false,
@@ -417,6 +430,7 @@ export function loadTelegramSettings(env: NodeJS.ProcessEnv): TelegramSettings {
       apiBase,
       webBaseUrl,
       pollTimeoutSec,
+      pollStallSec,
     }
   }
   if (!token) {
@@ -441,6 +455,7 @@ export function loadTelegramSettings(env: NodeJS.ProcessEnv): TelegramSettings {
     apiBase,
     webBaseUrl,
     pollTimeoutSec,
+    pollStallSec,
   }
 }
 

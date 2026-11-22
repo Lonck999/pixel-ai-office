@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { readFile } from 'node:fs/promises'
 import type { FlowCase } from '@pixel-ai-office/shared'
 import { TelegramBot } from '../telegram/bot.ts'
+import type { TelegramFlowActions } from '../telegram/bot.ts'
 import { TelegramApi, redactSecret } from '../telegram/botApi.ts'
 import { MockBotApi } from '../telegram/mockBotApi.ts'
 import type { MockSentMessage } from '../telegram/mockBotApi.ts'
@@ -31,7 +32,16 @@ let bot: TelegramBot
 let logs: Array<{ level: string; message: string; data?: object }>
 let sleeps: number[]
 
-function makeBot(extra: { poll?: boolean; pollTimeoutSec?: number } = {}): TelegramBot {
+function makeBot(
+  extra: {
+    poll?: boolean
+    pollTimeoutSec?: number
+    pollStallSec?: number
+    engine?: TelegramFlowActions
+    api?: TelegramApi
+    now?: () => Date
+  } = {},
+): TelegramBot {
   return new TelegramBot({
     settings: {
       enabled: true,
@@ -41,9 +51,14 @@ function makeBot(extra: { poll?: boolean; pollTimeoutSec?: number } = {}): Teleg
       apiBase: mock.baseUrl,
       webBaseUrl: WEB,
       pollTimeoutSec: extra.pollTimeoutSec ?? 0,
+      pollStallSec: extra.pollStallSec ?? 120,
     },
     dataDir: h.tmp,
-    engine: h.engine,
+    engine: extra.engine ?? h.engine,
+    ...(extra.api ? { api: extra.api } : {}),
+    ...(extra.now ? { now: extra.now } : {}),
+    // 測試自己叫 checkStall，不開定時檢查
+    stallCheckMs: 0,
     directory: h.companies,
     bus: h.bus,
     poll: extra.poll ?? false,
@@ -186,7 +201,8 @@ describe('送出（平台事件 → Telegram）', () => {
     const after = await settle(h, c.id)
     const g = after.gates.find((x) => x.id === gate.id)!
     expect(g).toMatchObject({ status: 'approved', chosenOptionId: gate.options[0]!.id })
-    expect(mock.callsOf('answerCallbackQuery').at(-1)!.params.text).toContain('已確認')
+    // 按鈕先回「收到，處理中…」，結果留在改過的訊息上
+    expect(mock.callsOf('answerCallbackQuery').at(-1)!.params.text).toBe('收到，處理中…')
     await waitFor(() => mock.sent.get(msg.message_id)!.edits.length > 0, '改訊息')
     const edited = mock.sent.get(msg.message_id)!
     expect(edited.text).toContain(`已確認，選「${gate.options[0]!.title}」`)
@@ -231,7 +247,7 @@ describe('送出（平台事件 → Telegram）', () => {
     expect(buttons(msg).map((b) => b.text)).toEqual(['核准', '要求修改'])
     mock.press(USER, msg.message_id, buttons(msg)[0]!.callback_data)
     await deliver()
-    expect(mock.callsOf('answerCallbackQuery').at(-1)!.params.text).toBe('已核准架構文件')
+    expect(mock.callsOf('answerCallbackQuery').at(-1)!.params.text).toBe('收到，處理中…')
     const after = h.engine.getCase(c.id)
     expect(after.gates[0]).toMatchObject({ kind: 'architecture', status: 'approved' })
     await waitFor(() => mock.sent.get(msg.message_id)!.edits.length > 0, '改訊息')
@@ -582,5 +598,277 @@ describe('網路錯誤、429、token 不外洩', () => {
     expect(JSON.stringify(logs)).not.toContain(TOKEN)
     expect(JSON.stringify(bot.status())).not.toContain(TOKEN)
     expect(redactSecret(`a ${encodeURIComponent(TOKEN)} b`, TOKEN)).toBe('a *** b')
+  })
+})
+
+/** 把流程引擎的某個方法換掉（其他照舊） */
+function engineWith(over: Partial<TelegramFlowActions>): TelegramFlowActions {
+  return new Proxy(h.engine, {
+    get(target, key) {
+      if (key in over) return (over as Record<string | symbol, unknown>)[key]
+      const v: unknown = Reflect.get(target, key)
+      return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
+    },
+  }) as unknown as TelegramFlowActions
+}
+
+/** 不等機器人做完（flush 會卡在還沒做完的那一筆），只等條件成立 */
+async function until(pred: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
+  const start = Date.now()
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs) throw new Error(`等不到：${what}`)
+    await new Promise((r) => setTimeout(r, 5))
+  }
+}
+
+function infoLogs(message: string): Array<Record<string, unknown>> {
+  return logs
+    .filter((l) => l.level === 'info' && l.message === message)
+    .map((l) => l.data as Record<string, unknown>)
+}
+
+describe('#104 按鈕馬上有反應、有紀錄；長輪詢卡住會自己重連', () => {
+  it('按鈕：流程引擎還沒做完就先回「收到，處理中…」；做完原訊息改成結果、拿掉按鈕；一次按只回一次', async () => {
+    const { c, msg } = await toPlanGate()
+    const gate = c.gates.find((g) => g.status === 'open')!
+    const btns = buttons(msg)
+    await bot.stop()
+    let release: () => void = () => {}
+    const blocked = new Promise<void>((r) => (release = r))
+    let t = Date.parse('2026-11-22T02:00:00.000Z')
+    logs = []
+    bot = makeBot({
+      now: () => new Date(t),
+      pollStallSec: 60,
+      engine: engineWith({
+        approvePlan: async (...a) => {
+          await blocked
+          return h.engine.approvePlan(...a)
+        },
+      }),
+    })
+    await bot.start()
+    const answersBefore = mock.callsOf('answerCallbackQuery').length
+    mock.press(USER, msg.message_id, btns[0]!.callback_data)
+    const polling = bot.pollOnce(0)
+    await until(
+      () => mock.callsOf('answerCallbackQuery').length === answersBefore + 1,
+      '按鈕馬上回應',
+    )
+    // 引擎還卡著：已經回應了，關卡還開著，訊息還沒改
+    expect(mock.callsOf('answerCallbackQuery').at(-1)!.params.text).toBe('收到，處理中…')
+    expect(h.engine.getCase(c.id).gates.find((x) => x.id === gate.id)!.status).toBe('open')
+    expect(mock.sent.get(msg.message_id)!.edits).toHaveLength(0)
+    // 處理很久：長輪詢停著，記一次警告（不是中斷，因為沒有在等 getUpdates）
+    expect(bot.checkStall()).toBe(false)
+    t += 61_000
+    expect(bot.checkStall()).toBe(false)
+    expect(bot.checkStall()).toBe(false)
+    const busy = logs.filter((l) => l.level === 'warn' && l.message.includes('處理很久'))
+    expect(busy).toHaveLength(1)
+    expect(busy[0]!.data).toMatchObject({ action: 'po', busySec: 61 })
+
+    release()
+    await polling
+    await flush()
+    expect(h.engine.getCase(c.id).gates.find((x) => x.id === gate.id)!.status).toBe('approved')
+    const edited = mock.sent.get(msg.message_id)!
+    expect(edited.text).toContain(`已確認，選「${gate.options[0]!.title}」`)
+    expect(edited.reply_markup).toBeNull()
+    // 同一次按只回應一次（結果在訊息上，不是第二次回應）
+    expect(mock.callsOf('answerCallbackQuery')).toHaveLength(answersBefore + 1)
+
+    // 紀錄：收到一筆、處理完一筆；只有種類、編號、結果、花多久，沒有內容
+    const item = bot.store.itemById('gate', gate.id)!
+    const got = infoLogs('Telegram：收到更新')
+    expect(got).toHaveLength(1)
+    expect(got[0]).toMatchObject({ updateType: 'callback_query', ageSec: null })
+    expect(typeof got[0]!.updateId).toBe('number')
+    const handled = infoLogs('Telegram：處理完一筆更新')
+    expect(handled).toHaveLength(1)
+    expect(handled[0]).toMatchObject({
+      updateType: 'callback_query',
+      updateId: got[0]!.updateId,
+      action: 'po',
+      ref: item.ref,
+      kind: 'plan',
+      result: 'ok',
+    })
+    expect(typeof handled[0]!.durationMs).toBe('number')
+    expect(typeof handled[0]!.waitMs).toBe('number')
+    expect(bot.status().lastHandledAt).not.toBeNull()
+
+    // 已經處理過的再按一次：回「已經回過了」，訊息還是結果、沒有按鈕，不會重複確認
+    mock.press(USER, msg.message_id, btns[1]!.callback_data)
+    await deliver()
+    expect(mock.callsOf('answerCallbackQuery').at(-1)!.params.text).toBe('已經回過了')
+    expect(mock.callsOf('answerCallbackQuery')).toHaveLength(answersBefore + 2)
+    expect(mock.sent.get(msg.message_id)!.text).toContain('已確認，選「')
+    expect(mock.sent.get(msg.message_id)!.reply_markup).toBeNull()
+    expect(h.engine.getCase(c.id).gates.find((x) => x.id === gate.id)!.chosenOptionId).toBe(
+      gate.options[0]!.id,
+    )
+    expect(infoLogs('Telegram：處理完一筆更新').at(-1)).toMatchObject({
+      action: 'po',
+      ref: item.ref,
+      result: 'already-done',
+    })
+    const text = JSON.stringify(logs)
+    expect(text).not.toContain(gate.options[0]!.title)
+    expect(text).not.toContain('記帳')
+    expect(text).not.toContain(TOKEN)
+  })
+
+  it('按鈕處理失敗：已經回過「收到，處理中…」，錯誤用回覆訊息說明；按鈕留著可以再按', async () => {
+    const { c, msg } = await toPlanGate()
+    await bot.stop()
+    logs = []
+    bot = makeBot({
+      engine: engineWith({
+        approvePlan: async () => {
+          throw new Error('存檔失敗')
+        },
+      }),
+    })
+    await bot.start()
+    const answersBefore = mock.callsOf('answerCallbackQuery').length
+    mock.press(USER, msg.message_id, buttons(msg)[0]!.callback_data)
+    await deliver()
+    expect(mock.callsOf('answerCallbackQuery')).toHaveLength(answersBefore + 1)
+    expect(mock.callsOf('answerCallbackQuery').at(-1)!.params.text).toBe('收到，處理中…')
+    const reply = mock.lastSent()!
+    expect(reply.text).toMatch(/^沒辦法處理 #\d+：存檔失敗/)
+    expect(reply.reply_to).toBe(msg.message_id)
+    expect(mock.sent.get(msg.message_id)!.edits).toHaveLength(0)
+    expect(buttons(mock.sent.get(msg.message_id)!).length).toBeGreaterThan(0)
+    expect(h.engine.getCase(c.id).gates.find((g) => g.kind === 'plan')!.status).toBe('open')
+    expect(infoLogs('Telegram：處理完一筆更新').at(-1)).toMatchObject({
+      action: 'po',
+      kind: 'plan',
+      result: 'error',
+    })
+  })
+
+  it('文字回覆也有紀錄（收到幾秒前的訊息、哪一項、結果），不記使用者打的字', async () => {
+    await openCase()
+    const qm = await questionMessage()
+    mock.userText(USER, '給家裡的人用，不要外流', qm.message_id)
+    await deliver()
+    const got = infoLogs('Telegram：收到更新')
+    expect(got).toHaveLength(1)
+    expect(got[0]!.updateType).toBe('message')
+    expect(got[0]!.ageSec).toBeGreaterThanOrEqual(0)
+    expect(got[0]!.ageSec).toBeLessThan(60)
+    expect(infoLogs('Telegram：處理完一筆更新')).toEqual([
+      expect.objectContaining({
+        updateType: 'message',
+        action: 'text:answer',
+        ref: 1,
+        kind: 'question',
+        result: 'ok',
+      }),
+    ])
+    mock.userText(USER, '/nosuchcommand 秘密')
+    await deliver()
+    expect(infoLogs('Telegram：處理完一筆更新').at(-1)).toMatchObject({
+      action: 'command:unknown',
+      result: 'invalid',
+    })
+    const text = JSON.stringify(logs)
+    expect(text).not.toContain('不要外流')
+    expect(text).not.toContain('nosuchcommand')
+    expect(text).not.toContain('秘密')
+  })
+
+  it('長輪詢卡住（連線掛著、不理中斷訊號）：超過門檻就中斷那一次、記警告、馬上重新連；狀態看得到', async () => {
+    await bot.stop()
+    logs = []
+    sleeps = []
+    let hung = 0
+    const realFetch = globalThis.fetch.bind(globalThis)
+    const api = new TelegramApi({
+      baseUrl: mock.baseUrl,
+      token: TOKEN,
+      sleep: async () => {},
+      // 第一次 getUpdates 永遠不回來，也不理 signal
+      fetch: ((url: string, init?: RequestInit) => {
+        if (String(url).endsWith('/getUpdates') && hung === 0) {
+          hung++
+          return new Promise<Response>(() => {})
+        }
+        return realFetch(url, init)
+      }) as typeof fetch,
+    })
+    let t = Date.parse('2026-11-22T01:00:00.000Z')
+    bot = makeBot({
+      poll: true,
+      pollTimeoutSec: 1,
+      pollStallSec: 60,
+      api,
+      now: () => new Date(t),
+    })
+    await bot.start()
+    await until(() => hung === 1, '第一次 getUpdates 掛著')
+    expect(bot.status()).toMatchObject({ polling: true, lastPollAt: null, stalls: 0 })
+    // 還沒到門檻：不動
+    t += 59_000
+    expect(bot.checkStall()).toBe(false)
+    t += 2_000
+    expect(bot.checkStall()).toBe(true)
+    mock.userText(USER, '/help')
+    await waitFor(() => !!mock.lastSent()?.text.startsWith('像素辦公室'), '重新連上後回 /help')
+    const warn = logs.filter((l) => l.level === 'warn' && l.message.includes('長輪詢卡住'))
+    expect(warn).toHaveLength(1)
+    expect(warn[0]!.data).toMatchObject({ waitedSec: 61, limitSec: 60, stalls: 1 })
+    // 卡住重連不退避
+    expect(sleeps).toEqual([])
+    const st = bot.status()
+    expect(st).toMatchObject({
+      polling: true,
+      stalls: 1,
+      lastStallAt: new Date(t).toISOString(),
+      consecutiveFailures: 0,
+    })
+    expect(st.lastPollAt).not.toBeNull()
+    expect(st.lastError).toContain('卡住')
+  })
+
+  it('getUpdates 連續失敗：狀態記連續幾次，成功後歸零', async () => {
+    await bot.stop()
+    mock.failNext('getUpdates', 502, { ok: false, error_code: 502, description: 'Bad Gateway' })
+    logs = []
+    bot = makeBot({ poll: true, pollTimeoutSec: 1 })
+    await bot.start()
+    await until(() => logs.some((l) => l.message.includes('收訊息失敗')), '失敗的紀錄')
+    expect(logs.find((l) => l.message.includes('收訊息失敗'))!.data).toMatchObject({
+      consecutiveFailures: 1,
+    })
+    await until(() => bot.status().lastPollAt !== null, '恢復')
+    expect(bot.status().consecutiveFailures).toBe(0)
+  })
+
+  it('Bot API 用戶端：fetch 或回應本文掛著不回來，逾時一樣會結束（不會卡死）', async () => {
+    const never = new TelegramApi({
+      baseUrl: mock.baseUrl,
+      token: TOKEN,
+      sleep: async () => {},
+      fetch: (() => new Promise<Response>(() => {})) as typeof fetch,
+    })
+    const e1 = await never
+      .call('getUpdates', {}, { maxAttempts: 1, timeoutMs: 30 })
+      .catch((e: Error) => e)
+    expect(String(e1)).toContain('連不到 Telegram')
+    const halfway = new TelegramApi({
+      baseUrl: mock.baseUrl,
+      token: TOKEN,
+      sleep: async () => {},
+      fetch: (async () =>
+        ({ ok: true, status: 200, json: () => new Promise(() => {}) }) as Response) as typeof fetch,
+    })
+    const e2 = await halfway
+      .call('getUpdates', {}, { maxAttempts: 1, timeoutMs: 30 })
+      .catch((e: Error) => e)
+    expect(String(e2)).toContain('連不到 Telegram')
+    expect(String(e1) + String(e2)).not.toContain(TOKEN)
   })
 })

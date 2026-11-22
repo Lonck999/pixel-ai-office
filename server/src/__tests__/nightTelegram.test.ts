@@ -21,6 +21,7 @@ let h: Harness
 let mock: MockBotApi
 let bot: TelegramBot
 let night: NightModeController
+let logs: Array<{ level: string; message: string; data?: object }>
 
 async function flush(): Promise<void> {
   for (let i = 0; i < 4; i++) {
@@ -31,6 +32,7 @@ async function flush(): Promise<void> {
 }
 
 beforeEach(async () => {
+  logs = []
   h = await createHarness()
   await h.companies.add('acme')
   // 台灣時間 11/26 23:30
@@ -47,6 +49,7 @@ beforeEach(async () => {
       apiBase: mock.baseUrl,
       webBaseUrl: WEB,
       pollTimeoutSec: 0,
+      pollStallSec: 120,
     },
     dataDir: h.tmp,
     engine: h.engine,
@@ -54,6 +57,7 @@ beforeEach(async () => {
     bus: h.bus,
     poll: false,
     now: h.clock.now,
+    log: (level, message, data) => logs.push(data ? { level, message, data } : { level, message }),
     deferOutgoing: () => ctl?.deferNotifications() ?? false,
   })
   night = new NightModeController({
@@ -115,6 +119,14 @@ describe('夜間通知與晨報（Telegram）', () => {
     const questionIdx = all.findIndex((x) => x.includes('這個功能給誰用？') && !x.includes('晨報'))
     expect(reportIdx).toBeGreaterThanOrEqual(0)
     expect(questionIdx).toBeGreaterThan(reportIdx)
+    // #104 補送有紀錄（幾項、什麼時候），不記內容
+    const flushed = logs.filter((l) => l.message === 'Telegram：晨報後補送夜間排著的通知')
+    expect(flushed).toHaveLength(1)
+    expect(flushed[0]).toMatchObject({
+      level: 'info',
+      data: { reportSent: true, count: 1, at: '2026-11-27T01:00:00.000Z' },
+    })
+    expect(JSON.stringify(logs)).not.toContain('這個功能給誰用')
     const report = all[reportIdx] ?? ''
     expect(report).toContain('公司 acme')
     expect(report).toContain('等你處理（1）')

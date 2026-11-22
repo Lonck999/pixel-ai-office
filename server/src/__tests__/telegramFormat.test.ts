@@ -155,6 +155,15 @@ describe('Telegram 設定', () => {
     expect(loadTelegramSettings({ PAO_TELEGRAM_BOT_TOKEN: TOKEN }).token).toBeNull()
   })
 
+  it('#104 長輪詢卡住的門檻：不設 = 長輪詢秒數 × 3 + 30；太短（比一次請求的逾時還短）拒絕', () => {
+    expect(loadTelegramSettings({}).pollStallSec).toBe(120)
+    expect(loadTelegramSettings({ PAO_TELEGRAM_POLL_TIMEOUT_SEC: '50' }).pollStallSec).toBe(180)
+    expect(loadTelegramSettings({ PAO_TELEGRAM_POLL_STALL_SEC: '300' }).pollStallSec).toBe(300)
+    expect(() => loadTelegramSettings({ PAO_TELEGRAM_POLL_STALL_SEC: '40' })).toThrow(
+      /PAO_TELEGRAM_POLL_STALL_SEC/,
+    )
+  })
+
   it('開啟：要 token 與允許的使用者；chat id 預設是使用者本人；錯誤訊息不帶 token', () => {
     const t = loadTelegramSettings({
       PAO_TELEGRAM_ENABLED: 'true',

@@ -82,17 +82,42 @@ export interface TelegramBotOptions {
    * （夜間模式自己記下來，09:00 晨報後再補送還開著的問題與確認）。不給 = 一直照常送
    */
   deferOutgoing?: () => boolean
+  /** 多久檢查一次長輪詢有沒有卡住（毫秒）；0 = 不自己檢查（測試直接叫 checkStall） */
+  stallCheckMs?: number
 }
 
 export interface TelegramStatus {
   enabled: true
   polling: boolean
+  /** 最後一次 getUpdates 成功回來的時間 */
   lastPollAt: string | null
   lastError: string | null
+  /** getUpdates 連續失敗幾次（成功一次就歸零） */
+  consecutiveFailures: number
+  /** 長輪詢卡住被中斷重連的次數（啟動以來） */
+  stalls: number
+  /** 最後一次卡住的時間 */
+  lastStallAt: string | null
+  /** 最後一次處理完使用者操作（按鈕／文字）的時間 */
+  lastHandledAt: string | null
   sent: number
   received: number
   ignored: number
 }
+
+/** 一筆更新處理完的結果（只記種類與編號，不記內容） */
+export type HandledResult =
+  'ok' | 'already-done' | 'error' | 'prompt' | 'invalid' | 'not-found' | 'ignored' | 'info'
+
+interface Outcome {
+  action: string | null
+  ref: number | null
+  kind: string | null
+  result: HandledResult
+}
+
+/** 會動到流程引擎的按鈕：按下去先回「收到，處理中…」，做完再把原訊息改成結果 */
+const ACK_TEXT = '收到，處理中…'
 
 /** 補文字的提示多久內有效（之後沒回覆對象的文字就不算它的） */
 const PENDING_MS = 60 * 60 * 1000
@@ -121,11 +146,22 @@ export class TelegramBot {
   private abort = new AbortController()
   private loop: Promise<void> | null = null
   private stopped = false
+  /** 正在等的那一次 getUpdates（卡住時只中斷這一次，不停整個機器人） */
+  private pollAbort: AbortController | null = null
+  private pollStartedAt = 0
+  /** 正在處理的那一筆更新（卡太久時紀錄用） */
+  private busy: { since: number; updateId: number; warned: boolean } | null = null
+  private outcome: Outcome | null = null
+  private stallTimer: NodeJS.Timeout | null = null
   private readonly stats: TelegramStatus = {
     enabled: true,
     polling: false,
     lastPollAt: null,
     lastError: null,
+    consecutiveFailures: 0,
+    stalls: 0,
+    lastStallAt: null,
+    lastHandledAt: null,
     sent: 0,
     received: 0,
     ignored: 0,
@@ -173,6 +209,8 @@ export class TelegramBot {
     this.stopped = true
     this.unsubscribe?.()
     this.abort.abort()
+    if (this.stallTimer) clearInterval(this.stallTimer)
+    this.stallTimer = null
     await this.loop?.catch(() => undefined)
     await this.chain.catch(() => undefined)
     await this.store.flush()
@@ -207,7 +245,13 @@ export class TelegramBot {
       const before = this.stats.lastError
       const ids = await this.sendText(text)
       const ok = ids.length > 0
-      await this.syncOpenItems()
+      const flushed = await this.syncOpenItems()
+      // 實跑時要能對出「晨報 → 補送」的順序：記件數與時間，不記內容
+      this.log('info', 'Telegram：晨報後補送夜間排著的通知', {
+        reportSent: ok,
+        count: flushed,
+        at: this.now().toISOString(),
+      })
       return {
         ok,
         error: ok ? null : this.stats.lastError !== before ? this.stats.lastError : '送不出去',
@@ -379,13 +423,13 @@ export class TelegramBot {
     caseId: string,
     id: string,
     reminderCount?: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const c = this.caseOrNull(caseId)
-    if (!c) return
+    if (!c) return false
     const item = this.ensureItem(kind, c, id)
-    if (!item) return
+    if (!item) return false
     const out = await this.render(c, item, reminderCount)
-    if (!out) return
+    if (!out) return false
     const ids = await this.sendText(out.text, out.keyboard)
     for (const mid of ids) this.store.linkMessage(mid, item.ref)
     const last = ids[ids.length - 1]
@@ -395,6 +439,7 @@ export class TelegramBot {
       item.keyboards.push({ messageId: last, text: chunks[chunks.length - 1] ?? '' })
     }
     await this.store.save()
+    return ids.length > 0
   }
 
   /** 送出（太長就切幾則，按鈕放最後一則）；回傳送出的訊息 id；失敗只記錄不丟錯 */
@@ -430,46 +475,90 @@ export class TelegramBot {
     return ids
   }
 
-  /** 已經處理完：把帶按鈕的訊息改成結果、拿掉按鈕 */
-  private async finishItem(kind: 'question' | 'gate', id: string, result: string): Promise<void> {
+  /**
+   * 已經處理完：把帶按鈕的訊息改成結果、拿掉按鈕。
+   * 回傳改成功幾則；這一項之前就改過（或找不到）回 null
+   */
+  private async finishItem(
+    kind: 'question' | 'gate',
+    id: string,
+    result: string,
+  ): Promise<number | null> {
     const item = this.store.itemById(kind, id)
-    if (!item || item.done) return
+    if (!item || item.done) return null
     item.done = true
     if (this.store.data.pendingAction?.ref === item.ref) this.store.data.pendingAction = null
+    let edited = 0
     for (const k of item.keyboards) {
-      try {
-        await this.api.call(
-          'editMessageText',
-          {
-            chat_id: this.o.settings.chatId,
-            message_id: k.messageId,
-            text: withResult(k.text, result),
-            link_preview_options: { is_disabled: true },
-          },
-          { signal: this.abort.signal },
-        )
-      } catch (err) {
-        // 訊息太舊或內容一樣改不了：不影響流程
-        this.log('warn', `Telegram 訊息改不了：${describe(err)}`)
-      }
+      if (await this.editResult(k.messageId, k.text, result)) edited++
     }
     await this.store.save()
+    return edited
   }
 
-  private async syncOpenItems(): Promise<void> {
+  private async editResult(messageId: number, text: string, result: string): Promise<boolean> {
+    try {
+      await this.api.call(
+        'editMessageText',
+        {
+          chat_id: this.o.settings.chatId,
+          message_id: messageId,
+          text: withResult(text, result),
+          link_preview_options: { is_disabled: true },
+        },
+        { signal: this.abort.signal },
+      )
+      return true
+    } catch (err) {
+      // 訊息太舊或內容一樣改不了：不影響流程
+      this.log('warn', `Telegram 訊息改不了：${describe(err)}`)
+      return false
+    }
+  }
+
+  /**
+   * 按鈕按下去之後，確定使用者在 Telegram 看得到結果：
+   * 按鈕的回應（answerCallbackQuery）一次按只能回一次、而且只閃一下，所以結果一律留在訊息上。
+   * - 這一項已經結束：原訊息改成結果、拿掉按鈕；改不了（或被按的那則還帶著按鈕）就回覆一則
+   * - 還開著（少見）：回覆一則說做了什麼
+   */
+  private async showResult(item: TelegramItem, cq: TgCallbackQuery, done: string): Promise<void> {
+    const pressed = cq.message?.message_id
+    const st = this.itemState(item, this.caseOrNull(item.caseId))
+    if (st.open) {
+      await this.sendText(`收到，#${item.ref} ${done}。`, null, pressed)
+      return
+    }
+    const edited = await this.finishItem(item.kind, item.id, st.result)
+    if (edited !== null && edited > 0) return
+    if (edited === null && pressed !== undefined) {
+      // 之前就標成處理完，但被按的那則還有按鈕（上次沒改成功）：再改一次
+      const k = item.keyboards.find((x) => x.messageId === pressed)
+      if (k && (await this.editResult(k.messageId, k.text, st.result))) return
+    }
+    await this.sendText(`#${item.ref} ${st.result}`, null, pressed)
+  }
+
+  /** 補送還開著、還沒送過的問題與確認；回傳這次送出幾項 */
+  private async syncOpenItems(): Promise<number> {
     let inbox: InboxResponse
     try {
       inbox = await this.o.engine.inbox()
     } catch {
-      return
+      return 0
     }
+    let sent = 0
     for (const q of inbox.questions) {
       const known = this.store.itemById('question', q.id)
-      if (!known || known.messageIds.length === 0) await this.sendItem('question', q.caseId, q.id)
+      if (!known || known.messageIds.length === 0) {
+        if (await this.sendItem('question', q.caseId, q.id)) sent++
+      }
     }
     for (const g of inbox.gates) {
       const known = this.store.itemById('gate', g.id)
-      if (!known || known.messageIds.length === 0) await this.sendItem('gate', g.caseId, g.id)
+      if (!known || known.messageIds.length === 0) {
+        if (await this.sendItem('gate', g.caseId, g.id)) sent++
+      }
     }
     // 存檔裡標未完成、但其實已經處理掉的（例如機器人關著時在網頁處理）：改訊息
     for (const item of Object.values(this.store.data.items)) {
@@ -479,6 +568,7 @@ export class TelegramBot {
       if (st.open) continue
       await this.finishItem(item.kind, item.id, st.result)
     }
+    return sent
   }
 
   /* ───────── 進：Telegram → 平台 ───────── */
@@ -486,6 +576,12 @@ export class TelegramBot {
   private async pollLoop(): Promise<void> {
     let backoff = this.o.pollBackoffMs ?? 1000
     this.stats.polling = true
+    const limit = this.stallMs
+    const every = this.o.stallCheckMs ?? Math.max(1000, Math.min(15_000, Math.floor(limit / 4)))
+    if (limit > 0 && every > 0) {
+      this.stallTimer = setInterval(() => this.checkStall(), every)
+      this.stallTimer.unref()
+    }
     while (!this.stopped) {
       try {
         await this.pollOnce()
@@ -493,41 +589,150 @@ export class TelegramBot {
       } catch (err) {
         if (this.stopped) break
         this.stats.lastError = describe(err)
+        this.stats.consecutiveFailures++
+        if (err instanceof PollStalledError) continue // 卡住被中斷：已經記過，馬上重新連
         this.log(
           'warn',
           `Telegram 收訊息失敗，${Math.round(backoff / 1000)} 秒後重試：${describe(err)}`,
+          { consecutiveFailures: this.stats.consecutiveFailures },
         )
         await this.sleep(backoff, this.abort.signal)
         backoff = Math.min(backoff * 2, 60_000)
       }
     }
+    if (this.stallTimer) clearInterval(this.stallTimer)
+    this.stallTimer = null
     this.stats.polling = false
+  }
+
+  /** 一次 getUpdates 等超過這麼久（毫秒）就當成卡住；0 = 不檢查 */
+  private get stallMs(): number {
+    return Math.max(0, this.o.settings.pollStallSec) * 1000
+  }
+
+  /**
+   * 長輪詢有沒有卡住（pollLoop 會定時叫；測試直接叫）。
+   * - 一次 getUpdates 等超過門檻還沒回來（連線掛著、逾時也沒生效）：中斷這一次、記警告，pollLoop 馬上重新連
+   * - 不是在等 getUpdates、而是一筆更新處理超過門檻（例如流程引擎在忙）：這段時間收不到新的按鈕，只記一次警告
+   * 回傳有沒有中斷
+   */
+  checkStall(): boolean {
+    const limit = this.stallMs
+    if (limit <= 0 || this.stopped) return false
+    const nowMs = this.now().getTime()
+    const ctl = this.pollAbort
+    if (ctl) {
+      const waited = nowMs - this.pollStartedAt
+      if (waited <= limit) return false
+      this.stats.stalls++
+      this.stats.lastStallAt = new Date(nowMs).toISOString()
+      this.log('warn', 'Telegram：長輪詢卡住，中斷後重新連', {
+        waitedSec: Math.round(waited / 1000),
+        limitSec: Math.round(limit / 1000),
+        lastPollAt: this.stats.lastPollAt,
+        stalls: this.stats.stalls,
+      })
+      ctl.abort()
+      return true
+    }
+    const busy = this.busy
+    if (busy && !busy.warned && nowMs - busy.since > limit) {
+      busy.warned = true
+      this.log('warn', 'Telegram：一筆更新處理很久還沒完，這段時間收不到新的按鈕與訊息', {
+        updateId: busy.updateId,
+        action: this.outcome?.action ?? null,
+        ref: this.outcome?.ref ?? null,
+        busySec: Math.round((nowMs - busy.since) / 1000),
+      })
+    }
+    return false
   }
 
   /** 拉一次 getUpdates 並依序處理；處理完一筆就存 offset */
   async pollOnce(timeoutSec = this.o.settings.pollTimeoutSec): Promise<number> {
-    const updates = await this.api.call<TgUpdate[]>(
-      'getUpdates',
-      {
-        offset: this.store.data.offset,
-        timeout: timeoutSec,
-        allowed_updates: ['message', 'callback_query'],
-      },
-      { signal: this.abort.signal, maxAttempts: 1, timeoutMs: (timeoutSec + 15) * 1000 },
-    )
+    const ctl = new AbortController()
+    this.pollAbort = ctl
+    this.pollStartedAt = this.now().getTime()
+    let updates: TgUpdate[]
+    try {
+      updates = await this.api.call<TgUpdate[]>(
+        'getUpdates',
+        {
+          offset: this.store.data.offset,
+          timeout: timeoutSec,
+          allowed_updates: ['message', 'callback_query'],
+        },
+        {
+          signal: AbortSignal.any([this.abort.signal, ctl.signal]),
+          maxAttempts: 1,
+          timeoutMs: (timeoutSec + 15) * 1000,
+        },
+      )
+    } catch (err) {
+      if (ctl.signal.aborted && !this.abort.signal.aborted) throw new PollStalledError()
+      throw err
+    } finally {
+      this.pollAbort = null
+    }
     this.stats.lastPollAt = this.now().toISOString()
+    this.stats.consecutiveFailures = 0
     for (const u of updates) {
       if (u.update_id < this.store.data.offset) continue
+      // 一收到就記一筆（還沒排進處理）：之後按鈕沒反應時，看得出是「沒收到」還是「收到了但還沒處理」
+      this.logReceived(u)
+      const queuedAt = performance.now()
       await this.serial(async () => {
+        const startedAt = performance.now()
+        this.outcome = null
+        this.busy = { since: this.now().getTime(), updateId: u.update_id, warned: false }
+        let failed = false
         try {
           await this.handleUpdate(u)
+        } catch (err) {
+          failed = true
+          throw err
         } finally {
+          const out = this.outcome as Outcome | null
+          this.stats.lastHandledAt = this.now().toISOString()
+          this.log('info', 'Telegram：處理完一筆更新', {
+            updateType: updateType(u),
+            updateId: u.update_id,
+            action: out?.action ?? null,
+            ref: out?.ref ?? null,
+            kind: out?.kind ?? null,
+            result: failed ? 'error' : (out?.result ?? 'info'),
+            waitMs: Math.round(startedAt - queuedAt),
+            durationMs: Math.round(performance.now() - startedAt),
+          })
+          this.busy = null
           this.store.data.offset = u.update_id + 1
           await this.store.save()
         }
       }).catch(() => undefined)
     }
     return updates.length
+  }
+
+  /** 收到一筆更新：只記種類、update_id、訊息多久前送出的（按鈕 Telegram 不給按下去的時間，記 null） */
+  private logReceived(u: TgUpdate): void {
+    const date = u.message?.date
+    this.log('info', 'Telegram：收到更新', {
+      updateType: updateType(u),
+      updateId: u.update_id,
+      ageSec:
+        typeof date === 'number' && date > 0
+          ? Math.max(0, Math.round(this.now().getTime() / 1000 - date))
+          : null,
+    })
+  }
+
+  private mark(o: Partial<Outcome> & { result: HandledResult }): void {
+    this.outcome = {
+      action: o.action ?? this.outcome?.action ?? null,
+      ref: o.ref ?? this.outcome?.ref ?? null,
+      kind: o.kind ?? this.outcome?.kind ?? null,
+      result: o.result,
+    }
   }
 
   private authorized(userId: number | undefined, chatId: number | undefined): boolean {
@@ -538,6 +743,7 @@ export class TelegramBot {
 
   private reject(kind: string, userId: number | undefined, chatId: number | undefined): void {
     this.stats.ignored++
+    this.mark({ result: 'ignored' })
     // 只記是誰、哪一種，不記內容
     this.log('warn', 'Telegram：收到非授權使用者的訊息，已忽略', {
       updateType: kind,
@@ -562,19 +768,27 @@ export class TelegramBot {
     }
     const text = m.text?.trim()
     if (!text) {
+      this.mark({ action: 'non-text', result: 'invalid' })
       await this.sendText('目前只看得懂文字訊息。打 /help 看怎麼用。', null, m.message_id)
       return
     }
     const cmd = /^\/([a-z_]+)(?:@\w+)?(?:\s|$)/i.exec(text)?.[1]?.toLowerCase()
     if (cmd) {
-      if (cmd === 'list') return this.sendList(m.message_id)
+      // 指令名稱是使用者打的字：只記認得的那幾個
+      if (cmd === 'list') {
+        this.mark({ action: 'command:list', result: 'info' })
+        return this.sendList(m.message_id)
+      }
       if (cmd === 'help' || cmd === 'start') {
+        this.mark({ action: 'command:help', result: 'info' })
         await this.sendText(HELP_TEXT, null, m.message_id)
         return
       }
+      this.mark({ action: 'command:unknown', result: 'invalid' })
       await this.sendText(`沒有這個指令：/${cmd}\n\n${HELP_TEXT}`, null, m.message_id)
       return
     }
+    this.mark({ action: 'text', result: 'info' })
     await this.routeText(m, text)
   }
 
@@ -595,51 +809,87 @@ export class TelegramBot {
     const [action = '', refStr = '', argStr] = (cq.data ?? '').split(':')
     const ref = Number(refStr)
     const item = Number.isInteger(ref) ? this.store.itemByRef(ref) : undefined
+    // 按鈕資料是我們自己放的「動作:編號:選項」，但還是只記格式對的部分
+    this.mark({
+      action: /^[a-z]{2}$/.test(action) ? action : 'unknown',
+      ref: item?.ref ?? null,
+      kind: item ? (item.kind === 'gate' ? (item.gateKind ?? 'gate') : 'question') : null,
+      result: 'info',
+    })
     if (!item) {
+      this.mark({ result: 'not-found' })
       await this.answerCallback(cq, '找不到這一項（可能是很舊的訊息）')
       return
     }
     const c = this.caseOrNull(item.caseId)
     const st = this.itemState(item, c)
     if (!st.open || !c) {
+      this.mark({ result: 'already-done' })
       await this.answerCallback(cq, '已經回過了')
-      await this.finishItem(item.kind, item.id, st.result)
+      await this.showResult(item, cq, '已經回過了')
       return
     }
     const arg = argStr === undefined ? NaN : Number(argStr)
+    /** 這一次按鈕回應過了沒（一次按只能回一次） */
+    let acked = false
+    const answer = async (text: string): Promise<void> => {
+      if (acked) return
+      acked = true
+      await this.answerCallback(cq, text)
+    }
+    const invalid = (text: string): Promise<void> => {
+      this.mark({ result: 'invalid' })
+      return answer(text)
+    }
+    /**
+     * 會動到流程引擎的動作：先回「收到，處理中…」（引擎可能要排隊、要跑一陣子，不能等它做完才回），
+     * 做完把原訊息改成結果、拿掉按鈕
+     */
+    const run = async (work: () => Promise<unknown>, done: string): Promise<void> => {
+      await answer(ACK_TEXT)
+      await work()
+      this.mark({ result: 'ok' })
+      await this.showResult(item, cq, done)
+    }
     try {
       switch (action) {
         case 'qc': {
           const q = c.questions.find((x) => x.id === item.id)
           const choice = q?.choices[arg]
-          if (!q || !choice) return this.answerCallback(cq, '沒有這個選項')
+          if (!q || !choice) return await invalid('沒有這個選項')
           if (choice.id === 'instruct') {
-            await this.answerCallback(cq, '請寫指示')
-            return this.promptText(item, 'instruct', '請寫要給部門的指示')
+            this.mark({ result: 'prompt' })
+            await answer('請寫指示')
+            return await this.promptText(item, 'instruct', '請寫要給部門的指示')
           }
-          await this.o.engine.answerQuestion(q.id, {
-            choice: choice.id,
-            ...(choice.agentId ? { agentId: choice.agentId } : {}),
-          })
-          return this.answerCallback(cq, `已選「${choice.label}」`)
+          return await run(
+            () =>
+              this.o.engine.answerQuestion(q.id, {
+                choice: choice.id,
+                ...(choice.agentId ? { agentId: choice.agentId } : {}),
+              }),
+            `已選「${choice.label}」`,
+          )
         }
         case 'po': {
           const g = c.gates.find((x) => x.id === item.id)
           const opt = g?.options[arg]
-          if (!g || !opt) return this.answerCallback(cq, '沒有這個方案')
-          await this.o.engine.approvePlan(c.id, { optionId: opt.id })
-          return this.answerCallback(cq, `已確認：${opt.title}`)
+          if (!g || !opt) return await invalid('沒有這個方案')
+          return await run(
+            () => this.o.engine.approvePlan(c.id, { optionId: opt.id }),
+            `已確認：${opt.title}`,
+          )
         }
         case 'aa': {
           const g = c.gates.find((x) => x.id === item.id)
-          if (!g || g.kind !== 'architecture') return this.answerCallback(cq, '找不到架構文件')
-          await this.o.engine.approvePlan(c.id, {})
-          return this.answerCallback(cq, '已核准架構文件')
+          if (!g || g.kind !== 'architecture') return await invalid('找不到架構文件')
+          return await run(() => this.o.engine.approvePlan(c.id, {}), '已核准架構文件')
         }
         case 'pr': {
           const g = c.gates.find((x) => x.id === item.id)
-          await this.answerCallback(cq, '請寫哪裡要改')
-          return this.promptText(
+          this.mark({ result: 'prompt' })
+          await answer('請寫哪裡要改')
+          return await this.promptText(
             item,
             'plan-return',
             g?.kind === 'architecture'
@@ -649,33 +899,47 @@ export class TelegramBot {
         }
         case 'ca':
         case 'cd': {
-          if (!item.changeRequestId) return this.answerCallback(cq, '找不到變更單')
-          if (action === 'ca') await this.o.engine.approveChange(item.changeRequestId, {})
-          else await this.o.engine.declineChange(item.changeRequestId, {})
-          return this.answerCallback(cq, action === 'ca' ? '已同意變更' : '已不同意變更')
+          const changeId = item.changeRequestId
+          if (!changeId) return await invalid('找不到變更單')
+          return await run(
+            () =>
+              action === 'ca'
+                ? this.o.engine.approveChange(changeId, {})
+                : this.o.engine.declineChange(changeId, {}),
+            action === 'ca' ? '已同意變更' : '已不同意變更',
+          )
         }
         case 'sa':
         case 'sj': {
           const g = c.gates.find((x) => x.id === item.id)
-          if (!g || g.kind !== 'skill' || !g.skillId) return this.answerCallback(cq, '找不到技能')
+          const skillId = g?.kind === 'skill' ? g.skillId : null
+          if (!g || !skillId) return await invalid('找不到技能')
           const body = g.skillVersion ? { version: g.skillVersion } : {}
-          if (action === 'sa') await this.o.engine.approveSkill(g.skillId, body)
-          else await this.o.engine.rejectSkill(g.skillId, body)
-          return this.answerCallback(cq, action === 'sa' ? '已同意技能' : '已不同意技能')
+          return await run(
+            () =>
+              action === 'sa'
+                ? this.o.engine.approveSkill(skillId, body)
+                : this.o.engine.rejectSkill(skillId, body),
+            action === 'sa' ? '已同意技能' : '已不同意技能',
+          )
         }
         case 'ce':
-          await this.o.engine.approveClose(c.id)
-          return this.answerCallback(cq, '已結案')
+          return await run(() => this.o.engine.approveClose(c.id), '已結案')
         case 'cr':
-          await this.answerCallback(cq, '請寫哪裡不對')
-          return this.promptText(item, 'close-return', '請寫試用時哪裡不對（會開新工作單給開發）')
+          this.mark({ result: 'prompt' })
+          await answer('請寫哪裡不對')
+          return await this.promptText(
+            item,
+            'close-return',
+            '請寫試用時哪裡不對（會開新工作單給開發）',
+          )
         case 'pk': {
           const pending = this.store.data.pendingText
           this.store.data.pendingText = null
           await this.store.save()
-          if (!pending) return this.answerCallback(cq, '剛才的文字已經處理過了')
-          await this.answerCallback(cq, `回答 #${item.ref}`)
-          return this.applyText(
+          if (!pending) return await invalid('剛才的文字已經處理過了')
+          await answer(`回答 #${item.ref}`)
+          return await this.applyText(
             item,
             this.defaultAction(item),
             pending.text,
@@ -683,17 +947,18 @@ export class TelegramBot {
           )
         }
         default:
-          return this.answerCallback(cq, '看不懂這個按鈕')
+          return await invalid('看不懂這個按鈕')
       }
     } catch (err) {
       const e = err as EngineError
       if (e.code && ALREADY_DONE.has(e.code)) {
-        await this.answerCallback(cq, '已經回過了')
-        const again = this.itemState(item, this.caseOrNull(item.caseId))
-        await this.finishItem(item.kind, item.id, again.result)
+        this.mark({ result: 'already-done' })
+        await answer('已經回過了')
+        await this.showResult(item, cq, '已經回過了')
         return
       }
-      await this.answerCallback(cq, '沒辦法處理')
+      this.mark({ result: 'error' })
+      await answer('沒辦法處理')
       await this.sendText(`沒辦法處理 #${item.ref}：${describe(err)}`, null, cq.message?.message_id)
     }
   }
@@ -737,6 +1002,7 @@ export class TelegramBot {
     if (explicit) {
       const item = this.store.itemByRef(Number(explicit[1]))
       if (!item) {
+        this.mark({ result: 'not-found' })
         await this.sendText(
           `沒有 #${explicit[1]} 這一項。打 /list 看待你處理的事。`,
           null,
@@ -769,6 +1035,7 @@ export class TelegramBot {
       await this.sendText(`目前沒有等你回答的問題，這段文字沒有送出。${extra}`, null, m.message_id)
       return
     }
+    this.mark({ result: 'prompt' })
     this.store.data.pendingText = { text, at: this.now().toISOString() }
     const lines = [`現在有 ${open.length} 題在等你，這段要回答哪一題？`, '']
     const rows: InlineKeyboardMarkup['inline_keyboard'] = []
@@ -795,14 +1062,22 @@ export class TelegramBot {
     text: string,
     replyTo?: number,
   ): Promise<void> {
+    this.mark({
+      action: action ? `text:${action}` : 'text',
+      ref: item.ref,
+      kind: item.kind === 'gate' ? (item.gateKind ?? 'gate') : 'question',
+      result: 'info',
+    })
     const c = this.caseOrNull(item.caseId)
     const st = this.itemState(item, c)
     if (!st.open || !c) {
+      this.mark({ result: 'already-done' })
       await this.sendText(`#${item.ref} 已經回過了（${st.result}）`, null, replyTo)
       await this.finishItem(item.kind, item.id, st.result)
       return
     }
     if (!action) {
+      this.mark({ result: 'invalid' })
       await this.sendText(
         `#${item.ref} ${item.label}要按原訊息下面的按鈕；要退回或不結案，先按那個按鈕再寫原因。`,
         null,
@@ -819,12 +1094,15 @@ export class TelegramBot {
     } catch (err) {
       const e = err as EngineError
       if (e.code && ALREADY_DONE.has(e.code)) {
+        this.mark({ result: 'already-done' })
         await this.sendText(`#${item.ref} 已經回過了`, null, replyTo)
         return
       }
+      this.mark({ result: 'error' })
       await this.sendText(`沒辦法處理 #${item.ref}：${describe(err)}`, null, replyTo)
       return
     }
+    this.mark({ result: 'ok' })
     if (this.store.data.pendingAction?.ref === item.ref) this.store.data.pendingAction = null
     await this.store.save()
     const done =
@@ -912,6 +1190,20 @@ function gateResult(g: CaseGate, c: FlowCase | null): string {
     if (g.status === 'returned') return `還不結案：${clip(g.comment ?? '', 200)}`
   }
   return '還在等你'
+}
+
+/** 長輪詢卡住、被 checkStall 中斷（pollLoop 看到就馬上重新連，不退避） */
+class PollStalledError extends Error {
+  override name = 'PollStalledError'
+  constructor() {
+    super('長輪詢卡住，已中斷重新連')
+  }
+}
+
+function updateType(u: TgUpdate): string {
+  if (u.callback_query) return 'callback_query'
+  if (u.message) return 'message'
+  return 'other'
 }
 
 function describe(err: unknown): string {
