@@ -19,6 +19,18 @@ const short = z.string().max(4000)
 const long = z.string().max(20_000)
 const nonEmpty = (max = 4000) => z.string().trim().min(1).max(max)
 const list = <T extends z.ZodType>(item: T, max = 100) => z.array(item).max(max)
+/**
+ * 可以不寫的說明欄（沒有就是空字串）：不寫、寫 null 都當成空字串。
+ * 實跑（2026-11-23）：命令列小工具沒有測試資料、沒有連接埠，agent 把這種欄位寫成 null，
+ * 整份交付被格式退回、多跑一件工作——「沒有」寫成 null 是合理的寫法，不該退
+ */
+const optionalText = (max = 4000) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .nullish()
+    .transform((v) => v ?? '')
 /** YYYY-MM-DD */
 const day = z.iso.date()
 const httpUrl = z.url({ protocol: /^https?$/, error: '要是 http(s) 網址' })
@@ -455,8 +467,8 @@ export const projectCommandsSchema = z
     build: z.string().trim().max(500).nullable().default(null),
     /** 沒有要啟動的服務（例如函式庫、命令列工具）就 null */
     start: z.string().trim().max(500).nullable().default(null),
-    /** 連接埠怎麼決定（例如「讀環境變數 PORT，沒有就 3000」） */
-    port: z.string().trim().max(500).default(''),
+    /** 連接埠怎麼決定（例如「讀環境變數 PORT，沒有就 3000」）；沒有連接埠就空字串（寫 null 也當成空字串） */
+    port: optionalText(500),
   })
   .strict()
 export type ProjectCommands = z.infer<typeof projectCommandsSchema>
@@ -469,7 +481,8 @@ export const projectCommandsPatchSchema = z
     test: nonEmpty(500).optional(),
     build: z.string().trim().max(500).nullable().optional(),
     start: z.string().trim().max(500).nullable().optional(),
-    port: z.string().trim().max(500).optional(),
+    /** null = 專案沒有連接埠（跟空字串一樣） */
+    port: z.string().trim().max(500).nullable().optional(),
   })
   .strict()
 export type ProjectCommandsPatch = z.infer<typeof projectCommandsPatchSchema>
@@ -526,7 +539,10 @@ export const architectureDetailsSchema = z
           errors: list(nonEmpty(500), 50).optional(),
           /** kind=cli 一定要寫：用法、結束代碼 */
           usage: z.string().trim().max(2000).optional(),
-          exitCodes: list(nonEmpty(500), 50).optional(),
+          /** 一項一個結束代碼；只寫成一段文字時當成只有一項（實跑 2026-11-23：寫成字串被格式退回） */
+          exitCodes: z
+            .preprocess((v) => (typeof v === 'string' ? [v] : v), list(nonEmpty(500), 50))
+            .optional(),
         })
         .strict(),
       200,
@@ -657,8 +673,9 @@ export const changeNoteDetailsSchema = z
     howToRun: z
       .object({
         start: nonEmpty(500),
-        env: short.default(''),
-        seed: short.default(''),
+        /** 沒有要設的環境變數、沒有測試資料：不寫、空字串、null 都可以 */
+        env: optionalText(),
+        seed: optionalText(),
       })
       .strict()
       .nullable()
