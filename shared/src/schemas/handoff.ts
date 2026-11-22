@@ -309,6 +309,8 @@ export const fakeResultSpecSchema = z
     scaffold: z.boolean().optional(),
     /** 假劇本：專案骨架故意不附指令（測平台會不會退回重交） */
     omitCommands: z.boolean().optional(),
+    /** #105 假劇本：不用安裝的專案——架構文件與專案骨架的指令 install 寫 null */
+    noInstall: z.boolean().optional(),
     /** #101 假劇本：需求文件與架構文件都不寫可以量的目標（測整體優化會不會略過） */
     noTargets: z.boolean().optional(),
     /** #101 基準報告：基準就失敗的測試、專案是不是裝不起來 */
@@ -491,6 +493,8 @@ export function composeFakeDetails(
       d.needsUi = spec.needsUi ?? false
       d.recommendedOptionId = options.find((o) => o.recommended)?.id ?? null
       if (spec.noTargets) d.nonFunctional = []
+      if (spec.noInstall && d.commands)
+        d.commands = { ...d.commands, install: null, test: 'node --test', build: null }
       if (spec.context) d.overview = `${d.overview}（${spec.context}）`
       return d
     }
@@ -553,13 +557,21 @@ export function composeFakeDetails(
       d.branch = `work/${spec.workItems?.[0]?.id ?? 'item'}`
       d.tests.passed = !reject
       if (spec.scaffold && !spec.omitCommands) {
-        d.commandsChanged = {
-          install: 'npm ci',
-          test: 'npm test',
-          build: 'npm run build',
-          start: 'npm start',
-          port: '讀環境變數 PORT',
-        }
+        d.commandsChanged = spec.noInstall
+          ? {
+              install: null,
+              test: 'node --test',
+              build: null,
+              start: 'npm start',
+              port: '讀環境變數 PORT',
+            }
+          : {
+              install: 'npm ci',
+              test: 'npm test',
+              build: 'npm run build',
+              start: 'npm start',
+              port: '讀環境變數 PORT',
+            }
       }
       return d
     }

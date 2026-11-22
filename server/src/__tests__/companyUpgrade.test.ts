@@ -1102,7 +1102,7 @@ describe('#103 之前的公司（v7：工作說明寫死「沒有 Python」）�
 describe('容器環境之後的公司（v8）→ #102 實跑後的整體驗收說明', () => {
   const V8_TEMPLATE_DIR = join(HISTORY_DIR, 'v8-17-agents-container-envs')
 
-  it('預覽：基準是 v8-17-agents-container-envs，只有驗證部門共同規則與畫面驗證員 2 份工作說明更新', async () => {
+  it('預覽：基準是 v8-17-agents-container-envs，只有 4 份工作說明更新（驗證部門共同規則、畫面驗證員＋#105 的架構師、開發部門共同規則）', async () => {
     await legacyCompany('c17f', V8_TEMPLATE_DIR)
     const p = await service.previewUpgrade('c17f')
     expect(p.state).toBe('available')
@@ -1114,6 +1114,8 @@ describe('容器環境之後的公司（v8）→ #102 實跑後的整體驗收�
     expect(p.deliverableFormats.added).toEqual([])
     expect(p.gates.added).toEqual([])
     expect([...p.prompts.updated].sort()).toEqual([
+      'prompts/architect.md',
+      'prompts/development.md',
       'prompts/ui-verifier.md',
       'prompts/verification.md',
     ])
@@ -1132,5 +1134,54 @@ describe('容器環境之後的公司（v8）→ #102 實跑後的整體驗收�
     await service.rollbackUpgrade('c17f')
     const back = await snapshot(dir)
     for (const [k, buf] of before) expect(back.get(k)!.equals(buf), k).toBe(true)
+  })
+})
+
+describe('#102 實跑後的公司（v9）→ #105 專案的指令哪幾欄可以是 null', () => {
+  const V9_TEMPLATE_DIR = join(HISTORY_DIR, 'v9-17-agents-acceptance-fields')
+
+  it('預覽：基準是 v9-17-agents-acceptance-fields，只有架構師與開發部門共同規則 2 份工作說明更新', async () => {
+    await legacyCompany('c17g', V9_TEMPLATE_DIR)
+    const p = await service.previewUpgrade('c17g')
+    expect(p.state).toBe('available')
+    expect(p.baseline).toBe('v9-17-agents-acceptance-fields')
+    expect(p.customised).toBe(false)
+    expect(p.agentsBefore).toBe(17)
+    expect(p.agentsAfter).toBe(17)
+    expect(p.toolProfiles.changed).toEqual([])
+    expect(p.deliverableFormats.added).toEqual([])
+    expect(p.gates.added).toEqual([])
+    expect([...p.prompts.updated].sort()).toEqual([
+      'prompts/architect.md',
+      'prompts/development.md',
+    ])
+    expect(p.blockers.ok).toBe(true)
+  })
+
+  it('升級 → 架構師知道 install 沒有這一步可以寫 null、test 不行；還原回到升級前', async () => {
+    await legacyCompany('c17g', V9_TEMPLATE_DIR)
+    const dir = store.configDir('c17g')
+    const before = await snapshot(dir)
+    const architect = () => readFile(join(dir, 'prompts', 'architect.md'), 'utf8')
+    expect(await architect()).toContain('（沒有就 null）')
+    expect((await service.upgrade('c17g')).changed).toBe(true)
+    expect(await architect()).not.toContain('（沒有就 null）')
+    expect(await architect()).toContain('`test` 一定要是指令')
+    expect((await service.previewUpgrade('c17g')).state).toBe('current')
+    await service.rollbackUpgrade('c17g')
+    const back = await snapshot(dir)
+    for (const [k, buf] of before) expect(back.get(k)!.equals(buf), k).toBe(true)
+  })
+
+  it('使用者改過架構師的工作說明：保留他的那一份，只換開發部門共同規則', async () => {
+    await legacyCompany('c17g', V9_TEMPLATE_DIR)
+    const dir = store.configDir('c17g')
+    const mine = '# 架構師\n\n我自己寫的架構師規則\n'
+    await writeFile(join(dir, 'prompts', 'architect.md'), mine)
+    const p = await service.previewUpgrade('c17g')
+    expect(p.customised).toBe(true)
+    expect(p.prompts.updated).toEqual(['prompts/development.md'])
+    await service.upgrade('c17g')
+    expect(await readFile(join(dir, 'prompts', 'architect.md'), 'utf8')).toBe(mine)
   })
 })

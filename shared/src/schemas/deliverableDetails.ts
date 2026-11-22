@@ -441,10 +441,15 @@ const coverageSchema = z
  * 專案的指令：怎麼安裝、測試、建置、啟動，連接埠怎麼決定。
  * 架構文件先定；做專案骨架與之後改到指令的工作項目在程式改動說明更新（commandsChanged）。
  * 平台把目前的版本附在工程師、驗證、整體驗收與最終文件的工作內容裡
+ *
+ * 規則（工作說明、這份格式、用到指令的地方都照這一條）：`test` 一定要是指令；
+ * `install`、`build`、`start` 專案真的沒有這一步就寫 null（用到的地方會寫「沒有這一步，跳過」）
  */
 export const projectCommandsSchema = z
   .object({
-    install: nonEmpty(500),
+    /** 不用裝任何東西的專案就 null；這一欄要寫出來（不能省略、不能是空字串），沒寫等於忘了寫 */
+    install: nonEmpty(500).nullable(),
+    /** 一定要是指令：驗證、整體驗收都靠它，不能是 null */
     test: nonEmpty(500),
     /** 沒有建置步驟就 null */
     build: z.string().trim().max(500).nullable().default(null),
@@ -459,7 +464,8 @@ export type ProjectCommands = z.infer<typeof projectCommandsSchema>
 /** 這次改動改了哪些指令（只寫有改的） */
 export const projectCommandsPatchSchema = z
   .object({
-    install: nonEmpty(500).optional(),
+    /** null = 專案沒有（不再有）安裝步驟 */
+    install: nonEmpty(500).nullable().optional(),
     test: nonEmpty(500).optional(),
     build: z.string().trim().max(500).nullable().optional(),
     start: z.string().trim().max(500).nullable().optional(),
@@ -468,7 +474,10 @@ export const projectCommandsPatchSchema = z
   .strict()
 export type ProjectCommandsPatch = z.infer<typeof projectCommandsPatchSchema>
 
-/** 把改動說明裡改過的指令套到目前的指令上（base 沒有時要至少有 install、test 才成立） */
+/**
+ * 把改動說明裡改過的指令套到目前的指令上
+ * （base 沒有時 install、test 兩欄都要有才成立；install 可以是 null = 不用安裝）
+ */
 export function applyCommandsPatch(
   base: ProjectCommands | null,
   patch: ProjectCommandsPatch | null | undefined,
@@ -1342,7 +1351,7 @@ export function checkDeliverableDetails(
         if (a.commands === null)
           add(
             ['commands'],
-            '要寫專案的指令 commands（install、test，有的話 build、start，以及 port 怎麼決定）',
+            '要寫專案的指令 commands（test 一定要是指令；install、build、start 專案沒有這一步就寫 null；以及 port 怎麼決定）',
           )
         if (a.layout.length === 0)
           add(['layout'], '要寫目錄配置 layout（最上層有哪些資料夾、各放什麼）')

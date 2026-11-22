@@ -201,6 +201,38 @@ describe('預設範本的工作說明（#99）', () => {
     }
   })
 
+  it('專案的指令哪幾欄可以是 null，工作說明寫的跟格式真的收的一樣：test 一定要是指令，install／build／start 沒有這一步就 null（#105 實跑：「沒有就 null」讀起來像四欄都可以，架構師 install 寫 null 被退回）', async () => {
+    const { agents } = await load()
+    const example = FORMAT_DETAIL_EXAMPLES['architecture-doc'] as unknown as {
+      commands: Record<string, unknown>
+    }
+    const accepts = (commands: Record<string, unknown>) =>
+      FORMAT_DETAIL_SCHEMAS['architecture-doc'].safeParse({ ...example, commands }).success
+    // 格式真的收的
+    const nullable = ['install', 'build', 'start'].filter((k) =>
+      accepts({ ...example.commands, [k]: null }),
+    )
+    expect(nullable).toEqual(['install', 'build', 'start'])
+    expect(accepts({ ...example.commands, test: null })).toBe(false)
+    // 架構師的工作說明：一句話講清楚，不再有「沒有就 null」這種四欄一起講的寫法
+    const architect = agents.find((a) => a.id === 'architect')!.text
+    expect(architect).not.toContain('（沒有就 null）')
+    const m = /`test` 一定要是指令；((?:`[a-z]+`、?)+) 專案真的沒有這一步就寫 `null`/.exec(
+      architect,
+    )
+    expect(m, '架構師的工作說明沒寫哪幾欄可以是 null').not.toBeNull()
+    expect([...m![1]!.matchAll(/`([a-z]+)`/g)].map((x) => x[1]!)).toEqual(nullable)
+    // 工作說明裡的小例子，格式真的收
+    const sample = /例如[^`]*`(\{ "install": null[^`]*\})`/.exec(architect)
+    expect(sample, '架構師的工作說明沒有 install: null 的例子').not.toBeNull()
+    expect(accepts(JSON.parse(sample![1]!) as Record<string, unknown>)).toBe(true)
+    // 做專案骨架的工程師也知道 install 可以是 null、test 不行
+    for (const id of ['backend-engineer', 'frontend-engineer', 'db-engineer']) {
+      const text = agents.find((a) => a.id === id)!.text
+      expect(text, id).toMatch(/`test` 一定要是指令，專案真的不用安裝 `install` 就寫 `null`/)
+    }
+  })
+
   it('沒有看板編號、沒有已經不成立的說法（共同規則也一樣）', async () => {
     const { cfg, preamble, agents } = await load()
     const all = [{ id: '_preamble', text: preamble }, ...agents]
